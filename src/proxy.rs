@@ -807,7 +807,7 @@ pub async fn bridge_tcp<CR, CW>(
         tg_enc,
         tg_dec,
         cancel_token,
-        Some(FIRST_RESPONSE_TIMEOUT),
+        None,
         |_| {},
     )
     .await;
@@ -826,7 +826,7 @@ enum TcpClose {
 }
 
 impl TcpClose {
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Self::UpstreamEof => "upstream_eof",
             Self::UpstreamRead => "upstream_read",
@@ -864,8 +864,11 @@ async fn bridge_tcp_observed<CR, CW>(
         loop {
             let n = match tokio::time::timeout(BRIDGE_READ_TIMEOUT, c_read.read(&mut buffer)).await {
                 Ok(Ok(0)) => {
-                    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, r_write.shutdown()).await;
-                    return Ok::<(), TcpClose>(());
+                    match tokio::time::timeout(WS_WRITE_TIMEOUT, r_write.shutdown()).await {
+                        Ok(Ok(())) => return Ok::<(), TcpClose>(()),
+                        Ok(Err(_)) => return Err(TcpClose::UpstreamWrite),
+                        Err(_) => return Err(TcpClose::UpstreamTimeout),
+                    }
                 }
                 Ok(Ok(n)) => n,
                 Ok(Err(_)) => return Err(TcpClose::ClientRead),
@@ -891,6 +894,7 @@ async fn bridge_tcp_observed<CR, CW>(
     let mut framed = false;
     let mut reported_response = false;
     let mut reported_sustained = false;
+    let mut reported_peer_failure = false;
     let mut transport_error = false;
     let down = async {
         let first_response_wait = async {
@@ -914,8 +918,32 @@ async fn bridge_tcp_observed<CR, CW>(
             };
             let n = match read_res {
                 Ok(Ok(0)) => {
-                    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, c_write.shutdown()).await;
-                    return Err(TcpClose::UpstreamEof);
+                    match tokio::time::timeout(WS_WRITE_TIMEOUT, c_write.shutdown()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            trace::event(
+                                "tcp_relay_error",
+                                format_args!(
+                                    "side=client kind={} errno={:?}",
+                                    error.kind(),
+                                    error.raw_os_error()
+                                ),
+                            );
+                            return Err(TcpClose::ClientWrite);
+                        }
+                        Err(_) => return Err(TcpClose::ClientBackpressure),
+                    }
+                    let sent = up_bytes.load(Ordering::Relaxed) > 0;
+                    if !reported_response && !transport_error && sent {
+                        if !reported_peer_failure {
+                            reported_peer_failure = true;
+                            observe(Evidence::PeerFailure);
+                        }
+                        if delivered == 0 && first_response_timeout.is_some() {
+                            return Err(TcpClose::UpstreamEof);
+                        }
+                    }
+                    return Ok(());
                 }
                 Ok(Ok(n)) => n,
                 Ok(Err(error)) => {
@@ -977,7 +1005,11 @@ async fn bridge_tcp_observed<CR, CW>(
             Err(close) => close.as_str(),
         },
     };
-    if !reported_response && !transport_error && up_bytes.load(Ordering::Relaxed) > 0 {
+    if !reported_response
+        && !transport_error
+        && !reported_peer_failure
+        && up_bytes.load(Ordering::Relaxed) > 0
+    {
         match ended {
             "first_response_timeout" | "upstream_timeout" => observe(Evidence::ResponseTimeout),
             "upstream_eof" | "upstream_read" | "upstream_write" => observe(Evidence::PeerFailure),
@@ -2263,6 +2295,159 @@ mod route_policy_tests {
         };
         tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(relay, exchange); })
             .await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_half_close_after_upstream_fin_delivers_21_client_bytes() {
+        use tokio::io::duplex;
+
+        for with_first_response_timeout in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (remote, upstream) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            let (mut upstream, _) = upstream.unwrap();
+            let (mut client, proxy) = duplex(64);
+            let (read, write) = tokio::io::split(proxy);
+            let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+            let timeout = with_first_response_timeout.then_some(Duration::from_secs(5));
+            let mut events = Vec::new();
+            let relay = bridge_tcp_observed(
+                read,
+                write,
+                remote.unwrap(),
+                cipher(),
+                cipher(),
+                cipher(),
+                cipher(),
+                CancellationToken::new(),
+                timeout,
+                |evidence| events.push(evidence),
+            );
+            let payload = b"012345678901234567890";
+            assert_eq!(payload.len(), 21);
+            let exchange = async {
+                upstream.write_all(b"prefix").await.unwrap();
+                upstream.shutdown().await.unwrap();
+
+                let mut from_upstream = Vec::new();
+                client.read_to_end(&mut from_upstream).await.unwrap();
+                assert_eq!(from_upstream, b"prefix");
+
+                client.write_all(payload).await.unwrap();
+                client.shutdown().await.unwrap();
+
+                let mut from_client = Vec::new();
+                upstream.read_to_end(&mut from_client).await.unwrap();
+                assert_eq!(from_client, payload);
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(relay, exchange);
+            })
+            .await
+            .unwrap();
+            assert!(
+                events.is_empty(),
+                "clean half-close without prior client request must not emit failure: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_half_close_parallel_close_and_normal_eof() {
+        use tokio::io::duplex;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (remote, upstream) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut upstream, _) = upstream.unwrap();
+        let (client, proxy) = duplex(64);
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let relay = bridge_tcp(
+            read,
+            write,
+            remote.unwrap(),
+            cipher(),
+            cipher(),
+            cipher(),
+            cipher(),
+            CancellationToken::new(),
+        );
+        let exchange = async {
+            let (mut c_read, mut c_write) = tokio::io::split(client);
+            let (mut u_read, mut u_write) = upstream.split();
+            let (c_send, u_send, c_recv, u_recv) = tokio::join!(
+                async {
+                    c_write.write_all(b"from-client-123456789").await?;
+                    c_write.shutdown().await
+                },
+                async {
+                    u_write.write_all(b"from-upstream-987654321").await?;
+                    u_write.shutdown().await
+                },
+                async {
+                    let mut buf = Vec::new();
+                    c_read.read_to_end(&mut buf).await?;
+                    Ok::<_, std::io::Error>(buf)
+                },
+                async {
+                    let mut buf = Vec::new();
+                    u_read.read_to_end(&mut buf).await?;
+                    Ok::<_, std::io::Error>(buf)
+                }
+            );
+            c_send.unwrap();
+            u_send.unwrap();
+            assert_eq!(c_recv.unwrap(), b"from-upstream-987654321");
+            assert_eq!(u_recv.unwrap(), b"from-client-123456789");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(relay, exchange);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_relay_cancellation_closes_both_sides() {
+        use tokio::io::duplex;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (remote, upstream) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut upstream, _) = upstream.unwrap();
+        let (mut client, proxy) = duplex(64);
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let cancel = CancellationToken::new();
+        let relay = bridge_tcp(
+            read,
+            write,
+            remote.unwrap(),
+            cipher(),
+            cipher(),
+            cipher(),
+            cipher(),
+            cancel.clone(),
+        );
+        let cancel_soon = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_soon.cancel();
+        });
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap();
+        let mut c_buf = Vec::new();
+        let mut u_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut c_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), upstream.read_to_end(&mut u_buf))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
