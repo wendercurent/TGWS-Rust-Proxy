@@ -83,3 +83,44 @@
 1. **Внешняя сетевая недоступность DC1 на TECNO:** Исправление этапа D (изоляция CF/Worker cooldown по `(DC, role, endpoint)`) устраняет подавление независимых DC/ролей/endpoint, но **не гарантирует** соединение к DC1 на телефоне TECNO в сети, где отдельными пробами уже подтверждена внешняя сетевая/TLS недоступность прямых и CF-маршрутов для DC1.
 2. **Физическое устройство и живой прогон:** Установка APK на телефон и живые тесты на устройстве (20 переключений A/B, медиа, 10 циклов Wi‑Fi↔LTE, 30-минутный soak) в этом цикле не выполнялись (телефон не затрагивался).
 3. **Ветки и слияние:** Ветка `fix/proxy-stability` не объединялась с `main`; `main` и `feat/calls` не изменялись; релизы и push не выполнялись. Изменения готовы к повторному аудиту GPT-6.2 Sol.
+
+---
+
+## 6. Закрытие 4 финальных блокеров аудита Sol и интеграция экспериментальных транспортов (поверх `3c11c98`)
+
+### 6.1. Исправление 4 оставшихся замечаний аудита
+
+| Блокер | Причина | Исправление | Тест | Результат |
+| --- | --- | --- | --- | --- |
+| **1. Worker Circuit Breaker** | `Route::WorkerWss` использовал общий Telegram target IP вместо фактического Worker host, из-за чего независимые Worker-инстансы делили cooldown и half-open probe. | В `src/routing.rs` `BreakerKey` расширен полем `secure: bool`, а для `Route::WorkerWss` endpoint формируется по фактическому `candidate.host.to_ascii_lowercase()`. Независимые Worker-хосты, DC, роли (`main`/`media`/`test`) и TLS/WS80 изолированы; глобальные dial limits сохранены. | `worker_circuit_breaker_isolates_distinct_worker_hosts_sharing_same_ip`, `breaker_key_separates_tls443_and_ws80_on_same_endpoint` | **PASS** |
+| **2. Breaker Storage (TTL + cap)** | `Manager::family` не очищал устаревшие записи в пределах одного network epoch, что допускало неограниченный рост карты. | В `src/routing.rs` добавлены `MAX_BREAKERS = 256`, `Family.updated`, `Family.generation`, `prune_breakers()`, `start_with_gen()` и `finish_family_gen()`. Просроченные неактивные записи удаляются в рамках одного epoch; активные cooldown и `half_open_owner` сохраняются; запоздавшие завершения вытеснённых записей не мутируют новые. | `breaker_storage_prunes_stale_entries_and_caps_size_preserving_active_cooldowns`, `stale_evicted_breaker_completion_does_not_mutate_recreated_entry` | **PASS** |
+| **3. Native Stop (`ProxyService.kt`)** | `queueNativeStop`/`requestNativeStop` не различали причины неудачи, а restart мог выполняться при недоказанном останове старого Rust-инстанса. | Добавлен `NativeStopCoordinator.kt` с `NativeStopOutcome { SUCCESS, FAILED, TIMEOUT, CANCELLED }` (`allowsRestart = (this == SUCCESS)`). `ProxyService.kt` запускает restart строго при `SUCCESS`, сохраняя неблокирующий `NetworkCallback`. | `NativeStopCoordinatorTest` (6 JVM-тестов) | **PASS** |
+| **4. Network Test False Pass** | `cf_wss443_and_plain_ws80_return_res_pq` мог завершиться успешно без подтверждённого MTProto `resPQ` на обоих обязательных маршрутах. | В `src/proxy.rs` тест усилен до строгой проверки валидного nonce-matched MTProto `resPQ` на `wss443` и `ws80` (сетевая проба остаётся `#[ignore]`). Отдельно добавлен управляемый детерминированный unit-тест `controlled_cf_res_pq_probe_matrix_never_false_passes`. | `controlled_cf_res_pq_probe_matrix_never_false_passes` | **PASS** |
+
+### 6.2. Экспериментальные транспорты и 7-транспортная диагностика
+
+Подробная спецификация, лицензии, матрица A/B/C/D и критерии перехода в AUTO вынесены в [`docs/transport-experiments.md`](../transport-experiments.md).
+
+- **Cloudflare HTTP/2 Media (`src/cf_h2.rs`, `src/proxy.rs`, `src/lib.rs`)**: TLS/443 + строгая проверка сертификатов (`webpki_roots`) + обязательный ALPN `h2`, Flowseal-совместимый `/api` POST/HEAD framing, мультиплексирование `H2Lane`/`H2Pool`, bounded concurrency/backpressure/retry/replay, HTTP 429 cooldown, network-epoch eviction и idle pruning. По умолчанию **ВЫКЛ** (`SetCfH2MediaEnabled`, переключатель «Медиа через HTTP/2 (эксперимент)»).
+- **Cloudflare / Worker WS/80 на Wi-Fi (`src/config.rs`, `src/proxy.rs`, `src/lib.rs`, Android UI/SettingsStore)**: отдельный флаг `CF_WS80_WIFI` (по умолчанию **ВЫКЛ**), независимый от cellular WS/80, никогда не применяется к `DirectWss` и `CfH2Media`, требует явного подтверждения через диалог предупреждения при первом включении.
+- **7-транспортная диагностика (`GetRouteDiagnostics()`)**: `DirectWss`, `CfWss443`, `CfWs80`, `WorkerWss443`, `WorkerWs80`, `CfH2Media`, `TcpFallback` — с полями `available`, `last_protocol_response_age_s`, `verified_responses`, `failure_class`, `latency_ms`, `cooldown_s`, `dc`, `role`, `epoch`, `active_connections`, `auto_eligible` (без утечки MTProto secrets/PII).
+
+### 6.3. Новые коммиты поверх `3c11c98`
+
+13. `efc6518` — `fix(routing): isolate Worker circuit breakers by host and prune stale breaker entries`
+14. `6835ec6` — `fix(lifecycle,tests): distinguish native stop outcomes and prevent false-pass CF resPQ probe`
+15. `c1a3c2b` — `feat(h2): add experimental Cloudflare HTTP/2 media transport core`
+16. `12c0cb9` — `feat(h2): integrate experimental HTTP/2 media transport into proxy bridge and FFI`
+17. `dc5d60b` — `feat(routing): add opt-in CF/Worker WS/80 Wi-Fi fallback and A/B/C/D matrix tests`
+18. `1f44c6c` — `feat(ui,diag): add H2 media & Wi-Fi WS/80 opt-in settings with consent and 7-transport diagnostics`
+19. `a152d9e` — `test(regression): add H2 pool eviction/idle pruning and 7-transport diagnostics tests`
+20. *(текущий коммит)* — `docs(audits,transports): update proxy fix report and add transport experiments doc`
+
+### 6.4. Актуальные результаты тестов и контрольные суммы артефактов
+
+- **Rust unit & integration suite** (`cargo test --locked --offline --lib -- --test-threads=1`): **PASS — 94 passed, 0 failed, 11 ignored**.
+- **Android Kotlin JVM unit tests** (`.\gradlew.bat :app:testArm64DebugUnitTest --no-configuration-cache`): **PASS — 23 passed, 0 failed (`BUILD SUCCESSFUL`)**.
+- **Fresh ARM64 `.so`** (`build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so`): `2,515,000` bytes, SHA-256 `205A8374E639C39A8B2DB87EDD49DE4773AC9DAEC6EF75E2195CD2592F7731A7`.
+- **Embedded `lib/arm64-v8a/libtgwsproxy.so` внутри APK**: SHA-256 `205A8374E639C39A8B2DB87EDD49DE4773AC9DAEC6EF75E2195CD2592F7731A7` (**точное побайтовое совпадение: `True`**).
+- **ARM64 Debug APK** (`app\build\outputs\apk\arm64\debug\app-arm64-debug.apk`): `20,619,118` bytes, SHA-256 `438362E01B5E2C91E0AD1C6EA460D3BCACF1313B6B9916AC955C0237DB6CD460`.
+- **TECNO CI8n (Android 13, `<device-serial>`, Wi-Fi `<local-wifi>`)**: подтверждены установка APK (`adb install -r`), запуск `MainActivity` без крашей (`AndroidRuntime:E` пуст), загрузка `arm64-v8a` `.so` (`TOTAL PSS: 55188 KB`, `Native Heap: 18252 KB`). Интерактивные полевые испытания 3-х аккаунтов Telegram и A/B/C/D сравнение фото/видео/файлов на живых аккаунтах **не проводились** и остаются гипотезой до ручного прогона.
