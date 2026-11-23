@@ -2079,11 +2079,182 @@ mod route_policy_tests {
         (request, nonce)
     }
 
+    pub(super) fn build_valid_res_pq_frame(nonce: &[u8; 16]) -> Vec<u8> {
+        build_valid_res_pq_frame_parts(nonce, &[0x17, 0xED, 0x48, 0x94, 0x1A, 0x08, 0xF9, 0x81], &[0xC3B4_2B02_6CE8_6B21])
+    }
+
+    pub(super) fn build_valid_res_pq_frame_parts(
+        nonce: &[u8; 16],
+        pq: &[u8],
+        fingerprints: &[u64],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x05162463u32.to_le_bytes());
+        body.extend_from_slice(nonce);
+        body.extend_from_slice(&[0xA5u8; 16]); // server_nonce
+        if pq.len() < 254 {
+            body.push(pq.len() as u8);
+            body.extend_from_slice(pq);
+            let pad = (4 - ((1 + pq.len()) % 4)) % 4;
+            body.resize(body.len() + pad, 0);
+        } else {
+            body.push(254);
+            let len_bytes = (pq.len() as u32).to_le_bytes();
+            body.extend_from_slice(&len_bytes[..3]);
+            body.extend_from_slice(pq);
+            let pad = (4 - ((4 + pq.len()) % 4)) % 4;
+            body.resize(body.len() + pad, 0);
+        }
+        body.extend_from_slice(&0x1cb5c415u32.to_le_bytes());
+        body.extend_from_slice(&(fingerprints.len() as u32).to_le_bytes());
+        for fp in fingerprints {
+            body.extend_from_slice(&fp.to_le_bytes());
+        }
+
+        let frame_len = (20 + body.len()) as u32;
+        let mut frame = Vec::with_capacity(4 + frame_len as usize);
+        frame.extend_from_slice(&frame_len.to_le_bytes());
+        frame.extend_from_slice(&[0u8; 8]); // auth_key_id = 0
+        frame.extend_from_slice(&0x6000_0000_0000_0001u64.to_le_bytes()); // non-zero message_id
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
     pub(super) fn reply_is_res_pq(reply: &[u8], nonce: &[u8; 16]) -> bool {
-        reply.len() >= 44
-            && reply[4..12] == [0; 8]
-            && LittleEndian::read_u32(&reply[24..28]) == 0x05162463
-            && &reply[28..44] == nonce
+        if reply.len() < 80 {
+            return false;
+        }
+        let raw_len = LittleEndian::read_u32(&reply[0..4]);
+        if (raw_len & 0x8000_0000) != 0 || raw_len == 4 {
+            return false;
+        }
+        let frame_len = raw_len as usize;
+        if frame_len < 76 || frame_len % 4 != 0 || reply.len() != 4 + frame_len {
+            return false;
+        }
+        // Unencrypted MTProto header: auth_key_id == 0, non-zero message_id, exact message_data_length.
+        if reply[4..12] != [0; 8] {
+            return false;
+        }
+        if LittleEndian::read_u64(&reply[12..20]) == 0 {
+            return false;
+        }
+        let msg_len = LittleEndian::read_u32(&reply[20..24]) as usize;
+        if msg_len != frame_len - 20 || msg_len % 4 != 0 {
+            return false;
+        }
+        // resPQ#05162463 nonce:int128 server_nonce:int128 pq:string server_public_key_fingerprints:Vector<long>
+        if LittleEndian::read_u32(&reply[24..28]) != 0x05162463 {
+            return false;
+        }
+        if &reply[28..44] != nonce {
+            return false;
+        }
+        // server_nonce occupies [44..60]. Parse TL string `pq` starting at offset 60.
+        let mut pos = 60usize;
+        let Some(&first) = reply.get(pos) else {
+            return false;
+        };
+        let (header_len, pq_len) = if first < 254 {
+            (1usize, first as usize)
+        } else if first == 254 {
+            if pos + 4 > reply.len() {
+                return false;
+            }
+            let len = u32::from_le_bytes([reply[pos + 1], reply[pos + 2], reply[pos + 3], 0]) as usize;
+            if len < 254 {
+                return false;
+            }
+            (4usize, len)
+        } else {
+            return false;
+        };
+        if pq_len == 0 || pq_len > 64 {
+            return false;
+        }
+        let Some(data_end) = pos.checked_add(header_len).and_then(|s| s.checked_add(pq_len)) else {
+            return false;
+        };
+        let pad = (4 - ((header_len + pq_len) % 4)) % 4;
+        let Some(next_pos) = data_end.checked_add(pad) else {
+            return false;
+        };
+        if next_pos > reply.len() || reply[data_end..next_pos].iter().any(|&b| b != 0) {
+            return false;
+        }
+        pos = next_pos;
+
+        // Parse TL Vector<long> server_public_key_fingerprints.
+        if pos + 8 > reply.len() {
+            return false;
+        }
+        if LittleEndian::read_u32(&reply[pos..pos + 4]) != 0x1cb5c415 {
+            return false;
+        }
+        let count = LittleEndian::read_u32(&reply[pos + 4..pos + 8]) as usize;
+        if count == 0 || count > 64 {
+            return false;
+        }
+        let Some(end) = (pos + 8).checked_add(count.saturating_mul(8)) else {
+            return false;
+        };
+        end == reply.len()
+    }
+
+    async fn read_full_intermediate_frame_tcp(
+        socket: &mut TcpStream,
+        down: &mut TrackedStream,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut hdr = [0u8; 4];
+        socket.read_exact(&mut hdr).await?;
+        down.xor(&mut hdr);
+        let raw_len = LittleEndian::read_u32(&hdr);
+        if (raw_len & 0x8000_0000) != 0 || raw_len == 4 || raw_len > 4096 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid intermediate frame len={raw_len}"),
+            ));
+        }
+        let mut frame = vec![0u8; 4 + raw_len as usize];
+        frame[..4].copy_from_slice(&hdr);
+        socket.read_exact(&mut frame[4..]).await?;
+        down.xor(&mut frame[4..]);
+        Ok(frame)
+    }
+
+    async fn read_full_intermediate_frame_ws(
+        ws: &RawWebSocket,
+        down: &mut TrackedStream,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<u8>, String> {
+        let mut reply = Vec::new();
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let mut chunk = tokio::time::timeout_at(deadline, ws.recv())
+                .await
+                .map_err(|_| "reply_timeout".to_string())?
+                .map_err(|e| format!("reply {} bytes={}", e.compact(), reply.len()))?;
+            down.xor(&mut chunk);
+            reply.extend_from_slice(&chunk);
+            if expected_total.is_none() && reply.len() >= 4 {
+                let raw_len = LittleEndian::read_u32(&reply[..4]);
+                if raw_len == 4 && reply.len() >= 8 {
+                    let code = LittleEndian::read_i32(&reply[4..8]);
+                    return Err(format!("transport_error={code}"));
+                }
+                if (raw_len & 0x8000_0000) != 0 || raw_len > 4096 {
+                    return Err(format!("invalid_frame_len={raw_len}"));
+                }
+                expected_total = Some(4 + raw_len as usize);
+            }
+            if let Some(total) = expected_total {
+                if reply.len() >= total {
+                    reply.truncate(total);
+                    return Ok(reply);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2138,9 +2309,7 @@ mod route_policy_tests {
                         up.xor(&mut request);
                         socket.write_all(&init).await?;
                         socket.write_all(&request).await?;
-                        let mut reply = [0; 44];
-                        socket.read_exact(&mut reply).await?;
-                        down.xor(&mut reply);
+                        let reply = read_full_intermediate_frame_tcp(&mut socket, &mut down).await?;
                         Ok::<_, std::io::Error>(reply_is_res_pq(&reply, &nonce))
                     }).await;
                     println!("local_proxy dc={dc} elapsed_ms={} result={result:?}", started.elapsed().as_millis());
@@ -2174,16 +2343,8 @@ mod route_policy_tests {
         let (mut request, nonce) = request_pq();
         up.xor(&mut request);
         ws.send(&request).await.map_err(|e| format!("send {}", e.compact()))?;
-        let mut reply = Vec::new();
-        loop {
-            let mut chunk = ws.recv().await.map_err(|e| format!("reply {} bytes={}", e.compact(), reply.len()))?;
-            down.xor(&mut chunk);
-            reply.extend_from_slice(&chunk);
-            if reply.len() >= 44 { break; }
-            if reply.len() == 4 && LittleEndian::read_i32(&reply) < 0 {
-                return Err(format!("transport_error={}", LittleEndian::read_i32(&reply)));
-            }
-        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let reply = read_full_intermediate_frame_ws(&ws, &mut down, deadline).await?;
         if !reply_is_res_pq(&reply, &nonce) {
             return Err(format!("invalid_resPQ bytes={}", reply.len()));
         }
@@ -2342,16 +2503,6 @@ mod route_policy_tests {
         }
     }
 
-    fn build_valid_res_pq_frame(nonce: &[u8; 16]) -> Vec<u8> {
-        let mut frame = vec![0u8; 44];
-        LittleEndian::write_u32(&mut frame[0..4], 40);
-        frame[4..12].copy_from_slice(&[0u8; 8]);
-        LittleEndian::write_u32(&mut frame[20..24], 20);
-        LittleEndian::write_u32(&mut frame[24..28], 0x05162463);
-        frame[28..44].copy_from_slice(nonce);
-        frame
-    }
-
     #[tokio::test]
     async fn controlled_cf_res_pq_probe_matrix_never_false_passes() {
         assert!(evaluate_cf_res_pq_probe_results(Ok(()), Ok(())).is_ok());
@@ -2359,20 +2510,63 @@ mod route_policy_tests {
         assert!(evaluate_cf_res_pq_probe_results(Err("tls_timeout".into()), Ok(())).is_err());
         assert!(evaluate_cf_res_pq_probe_results(Err("tls_timeout".into()), Err("tcp_error".into())).is_err());
 
-        // Verify MTProto resPQ validation rejects wrong-nonce, wrong-constructor, and short replies.
+        // Verify full MTProto resPQ validation accepts variable valid sizes (1 and 3 fingerprints).
         let (_, nonce) = request_pq();
-        let valid = build_valid_res_pq_frame(&nonce);
-        assert!(reply_is_res_pq(&valid, &nonce));
+        let valid_1fp = build_valid_res_pq_frame(&nonce);
+        assert!(reply_is_res_pq(&valid_1fp, &nonce));
+        let valid_3fp = build_valid_res_pq_frame_parts(
+            &nonce,
+            &[0x17, 0xED, 0x48, 0x94, 0x1A, 0x08, 0xF9, 0x81],
+            &[0x1111, 0x2222, 0x3333],
+        );
+        assert_ne!(valid_1fp.len(), valid_3fp.len());
+        assert!(reply_is_res_pq(&valid_3fp, &nonce));
 
-        let mut wrong_nonce = valid.clone();
+        // Truncated 44-byte prefix with matching nonce MUST be rejected!
+        let mut truncated_44 = vec![0u8; 44];
+        LittleEndian::write_u32(&mut truncated_44[0..4], 40);
+        LittleEndian::write_u64(&mut truncated_44[12..20], 1);
+        LittleEndian::write_u32(&mut truncated_44[20..24], 20);
+        LittleEndian::write_u32(&mut truncated_44[24..28], 0x05162463);
+        truncated_44[28..44].copy_from_slice(&nonce);
+        assert!(!reply_is_res_pq(&truncated_44, &nonce));
+
+        // Truncated full frame (missing last byte).
+        assert!(!reply_is_res_pq(&valid_1fp[..valid_1fp.len() - 1], &nonce));
+
+        // Wrong nonce.
+        let mut wrong_nonce = valid_1fp.clone();
         wrong_nonce[28] ^= 0xff;
         assert!(!reply_is_res_pq(&wrong_nonce, &nonce));
 
-        let mut wrong_ctor = valid.clone();
+        // Wrong constructor.
+        let mut wrong_ctor = valid_1fp.clone();
         LittleEndian::write_u32(&mut wrong_ctor[24..28], 0xdeadbeef);
         assert!(!reply_is_res_pq(&wrong_ctor, &nonce));
 
-        assert!(!reply_is_res_pq(&valid[..43], &nonce));
+        // Non-zero auth_key_id.
+        let mut bad_auth_key = valid_1fp.clone();
+        bad_auth_key[4] = 1;
+        assert!(!reply_is_res_pq(&bad_auth_key, &nonce));
+
+        // Invalid TL string length (0 or 255) and bad vector constructor / trailing garbage bytes.
+        let mut bad_pq_len = valid_1fp.clone();
+        bad_pq_len[60] = 255;
+        assert!(!reply_is_res_pq(&bad_pq_len, &nonce));
+
+        let mut bad_vec_ctor = valid_1fp.clone();
+        LittleEndian::write_u32(&mut bad_vec_ctor[72..76], 0x11223344);
+        assert!(!reply_is_res_pq(&bad_vec_ctor, &nonce));
+
+        let mut trailing_bytes = valid_1fp.clone();
+        trailing_bytes.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(!reply_is_res_pq(&trailing_bytes, &nonce));
+
+        // 4-byte terminal MTProto transport error (-404).
+        let mut transport_err = Vec::new();
+        transport_err.extend_from_slice(&4u32.to_le_bytes());
+        transport_err.extend_from_slice(&(-404i32).to_le_bytes());
+        assert!(!reply_is_res_pq(&transport_err, &nonce));
     }
 
     #[tokio::test]
@@ -2392,16 +2586,9 @@ mod route_policy_tests {
                 up.xor(&mut request);
                 ws.send(&init).await.map_err(|e| e.compact())?;
                 ws.send(&request).await.map_err(|e| e.compact())?;
-                let mut reply = Vec::new();
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-                while reply.len() < 44 {
-                    let frame = tokio::time::timeout_at(deadline, ws.recv()).await
-                        .map_err(|_| "reply_timeout".to_string())?
-                        .map_err(|e| e.compact())?;
-                    reply.extend_from_slice(&frame);
-                }
-                down.xor(&mut reply[..44]);
-                if reply_is_res_pq(&reply[..44], &nonce) {
+                let reply = read_full_intermediate_frame_ws(&ws, &mut down, deadline).await?;
+                if reply_is_res_pq(&reply, &nonce) {
                     Ok(())
                 } else {
                     Err(format!("invalid_resPQ bytes={}", reply.len()))
@@ -2435,9 +2622,9 @@ mod route_policy_tests {
                         up.xor(&mut request);
                         socket.write_all(&init).await.map_err(|_| "init_write_error")?;
                         socket.write_all(&request).await.map_err(|_| "request_write_error")?;
-                        let mut reply = [0; 44];
-                        socket.read_exact(&mut reply).await.map_err(|_| "reply_read_error")?;
-                        down.xor(&mut reply);
+                        let reply = read_full_intermediate_frame_tcp(&mut socket, &mut down)
+                            .await
+                            .map_err(|_| "reply_read_error")?;
                         reply_is_res_pq(&reply, &nonce).then_some(()).ok_or("invalid_resPQ")
                     }).await.map_err(|_| "reply_timeout")?
                 }.await;

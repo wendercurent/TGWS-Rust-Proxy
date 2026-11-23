@@ -23,12 +23,68 @@ class NativeStopCoordinatorTest {
         try {
             val coordinator = NativeStopCoordinator(
                 executor = executor,
-                stopAction = { },
+                stopAction = { 0 },
                 timeout = 500.milliseconds,
             )
             val outcome = coordinator.requestStop("restart")
             assertEquals(NativeStopOutcome.SUCCESS, outcome)
             assertTrue(outcome.allowsRestart)
+            assertTrue(outcome.isCleanStop)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun minusOneWithConfirmedStoppedReturnsAlreadyStoppedAndAllowsRestart() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val coordinator = NativeStopCoordinator(
+                executor = executor,
+                stopAction = { -1 },
+                isStoppedCheck = { true },
+                timeout = 500.milliseconds,
+            )
+            val outcome = coordinator.requestStop("restart")
+            assertEquals(NativeStopOutcome.ALREADY_STOPPED, outcome)
+            assertTrue(outcome.allowsRestart)
+            assertTrue(outcome.isCleanStop)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun minusOneWhileStillActiveReturnsFailedAndBlocksRestart() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val coordinator = NativeStopCoordinator(
+                executor = executor,
+                stopAction = { -1 },
+                isStoppedCheck = { false },
+                timeout = 500.milliseconds,
+            )
+            val outcome = coordinator.requestStop("restart")
+            assertEquals(NativeStopOutcome.FAILED, outcome)
+            assertFalse(outcome.allowsRestart)
+            assertFalse(outcome.isCleanStop)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun unexpectedNonZeroReturnCodeReturnsFailedAndBlocksRestart() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val coordinator = NativeStopCoordinator(
+                executor = executor,
+                stopAction = { -2 },
+                timeout = 500.milliseconds,
+            )
+            val outcome = coordinator.requestStop("restart")
+            assertEquals(NativeStopOutcome.FAILED, outcome)
+            assertFalse(outcome.allowsRestart)
         } finally {
             executor.shutdownNow()
         }
@@ -75,7 +131,10 @@ class NativeStopCoordinatorTest {
         try {
             val coordinator = NativeStopCoordinator(
                 executor = executor,
-                stopAction = { release.await(2, TimeUnit.SECONDS) },
+                stopAction = {
+                    release.await(2, TimeUnit.SECONDS)
+                    0
+                },
                 timeout = 80.milliseconds,
             )
             val outcome = coordinator.requestStop("restart")
@@ -99,6 +158,7 @@ class NativeStopCoordinatorTest {
                 stopAction = {
                     started.countDown()
                     release.await(2, TimeUnit.SECONDS)
+                    0
                 },
                 timeout = 2_000.milliseconds,
             )
@@ -130,6 +190,7 @@ class NativeStopCoordinatorTest {
                     calls.incrementAndGet()
                     started.countDown()
                     release.await(2, TimeUnit.SECONDS)
+                    0
                 },
                 timeout = 2_000.milliseconds,
             )
@@ -143,6 +204,61 @@ class NativeStopCoordinatorTest {
             assertEquals(1, calls.get())
         } finally {
             release.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun serviceRestartWiringBlocksStartOnNonZeroOrExceptionAndAllowsOnSuccessOrAlreadyStopped() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            // 1. Non-zero return code -> restart blocked, startNewInstance NOT called.
+            var startedCount = 0
+            var blockedOutcome: NativeStopOutcome? = null
+            var cleanedUp = 0
+            val failingCoordinator = NativeStopCoordinator(executor = executor, stopAction = { -2 })
+            val resFail = ProxyServiceStopWiring.executeRestart(
+                coordinator = failingCoordinator,
+                isDestroyed = { false },
+                onStoppedCleanup = { cleanedUp++ },
+                onRestartBlocked = { blockedOutcome = it },
+                onStartNewInstance = { startedCount++ },
+            )
+            assertEquals(NativeStopOutcome.FAILED, resFail)
+            assertEquals(NativeStopOutcome.FAILED, blockedOutcome)
+            assertEquals(1, cleanedUp)
+            assertEquals(0, startedCount)
+
+            // 2. Already stopped (-1 with confirmed stopped) -> restart allowed.
+            blockedOutcome = null
+            val alreadyStoppedCoordinator = NativeStopCoordinator(
+                executor = executor,
+                stopAction = { -1 },
+                isStoppedCheck = { true },
+            )
+            val resAlready = ProxyServiceStopWiring.executeRestart(
+                coordinator = alreadyStoppedCoordinator,
+                isDestroyed = { false },
+                onStoppedCleanup = { cleanedUp++ },
+                onRestartBlocked = { blockedOutcome = it },
+                onStartNewInstance = { startedCount++ },
+            )
+            assertEquals(NativeStopOutcome.ALREADY_STOPPED, resAlready)
+            assertEquals(null, blockedOutcome)
+            assertEquals(1, startedCount)
+
+            // 3. Success (0) -> restart allowed.
+            val okCoordinator = NativeStopCoordinator(executor = executor, stopAction = { 0 })
+            val resOk = ProxyServiceStopWiring.executeRestart(
+                coordinator = okCoordinator,
+                isDestroyed = { false },
+                onStoppedCleanup = { cleanedUp++ },
+                onRestartBlocked = { blockedOutcome = it },
+                onStartNewInstance = { startedCount++ },
+            )
+            assertEquals(NativeStopOutcome.SUCCESS, resOk)
+            assertEquals(2, startedCount)
+        } finally {
             executor.shutdownNow()
         }
     }

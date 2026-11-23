@@ -1,4 +1,4 @@
-use super::route_policy_tests::{client_init, reply_is_res_pq, request_pq};
+use super::route_policy_tests::{build_valid_res_pq_frame, client_init, reply_is_res_pq, request_pq};
 use super::*;
 use rand::SeedableRng;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -210,11 +210,8 @@ async fn fixture_peer<S: AsyncRead + AsyncWrite + Unpin>(
                     stream.flush().await?;
                     return Ok(());
                 }
-                let mut reply = [0; 44];
-                reply[..4].copy_from_slice(&40u32.to_le_bytes());
-                reply[20..24].copy_from_slice(&20u32.to_le_bytes());
-                reply[24..28].copy_from_slice(&0x05162463u32.to_le_bytes());
-                reply[28..].copy_from_slice(&body[28..]);
+                let nonce: [u8; 16] = body[28..44].try_into().unwrap();
+                let mut reply = build_valid_res_pq_frame(&nonce);
                 write_cipher.xor(&mut reply);
                 stream
                     .write_all(&build_frame(OP_BINARY, &reply, false))
@@ -298,16 +295,18 @@ async fn client_reply_with_budget(stream: &mut TcpStream, dc: i16, budget: Durat
         tx.xor(&mut request);
         stream.write_all(&init).await?;
         stream.write_all(&request).await?;
-        let mut response = [0; 44];
+        let mut hdr = [0u8; 4];
         for _ in 0..2 {
-            stream.read_exact(&mut response[..4]).await?;
-            rx.xor(&mut response[..4]);
-            let size = u32::from_le_bytes(response[..4].try_into().unwrap()) as usize;
-            if !matches!(size, 8 | 40) {
+            stream.read_exact(&mut hdr).await?;
+            rx.xor(&mut hdr);
+            let size = u32::from_le_bytes(hdr) as usize;
+            if size < 8 || size > 4096 {
                 break;
             }
-            stream.read_exact(&mut response[4..4 + size]).await?;
-            rx.xor(&mut response[4..4 + size]);
+            let mut response = vec![0u8; 4 + size];
+            response[..4].copy_from_slice(&hdr);
+            stream.read_exact(&mut response[4..]).await?;
+            rx.xor(&mut response[4..]);
             if size == 8 {
                 let control = i32::from_le_bytes(response[4..8].try_into().unwrap());
                 if control == -1 {

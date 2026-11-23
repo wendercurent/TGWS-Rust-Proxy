@@ -67,6 +67,7 @@ class ProxyService : Service() {
     private val nativeStopCoordinator = NativeStopCoordinator(
         executor = nativeExecutor,
         stopAction = { NativeProxy.stopProxy() },
+        isStoppedCheck = { NativeProxy.connectionState() == ProxyConnectionState.STOPPED },
         timeout = NATIVE_STOP_WAIT_MS.milliseconds,
         onFailure = { reason, error ->
             if (error is LinkageError) {
@@ -485,31 +486,37 @@ class ProxyService : Service() {
             statsJob?.cancel()
             statsJob = null
 
-            val stopOutcome = requestNativeStop("restart")
-            releaseWakeLock()
-            updateRunningState(false)
-            restartJob = null
-            if (!stopOutcome.allowsRestart || destroyed) {
-                Log.w(TAG, "Skipping proxy restart because native stop outcome was $stopOutcome")
-                if (!destroyed && stopOutcome != NativeStopOutcome.CANCELLED) {
-                    _startupError.value = getString(R.string.notification_start_failed)
-                }
-                return@launch
-            }
-            startProxy(
-                bindIp = lastBindIp,
-                port = lastPort,
-                ips = lastIps,
-                poolSize = lastPoolSize,
-                cfEnabled = lastCfEnabled,
-                bufferKb = lastBufferKb,
-                cfPlainWs80 = lastCfPlainWs80,
-                cfWs80Wifi = lastCfWs80Wifi,
-                cfH2Media = lastCfH2Media,
-                workerDomains = lastWorkerDomains,
-                cfPriority = lastCfPriority,
-                cfDomain = lastCfDomain,
-                secretKey = lastSecretKey
+            ProxyServiceStopWiring.executeRestart(
+                coordinator = nativeStopCoordinator,
+                isDestroyed = { destroyed },
+                onStoppedCleanup = {
+                    releaseWakeLock()
+                    updateRunningState(false)
+                    restartJob = null
+                },
+                onRestartBlocked = { stopOutcome ->
+                    Log.w(TAG, "Skipping proxy restart because native stop outcome was $stopOutcome")
+                    if (stopOutcome != NativeStopOutcome.CANCELLED) {
+                        _startupError.value = getString(R.string.notification_start_failed)
+                    }
+                },
+                onStartNewInstance = {
+                    startProxy(
+                        bindIp = lastBindIp,
+                        port = lastPort,
+                        ips = lastIps,
+                        poolSize = lastPoolSize,
+                        cfEnabled = lastCfEnabled,
+                        bufferKb = lastBufferKb,
+                        cfPlainWs80 = lastCfPlainWs80,
+                        cfWs80Wifi = lastCfWs80Wifi,
+                        cfH2Media = lastCfH2Media,
+                        workerDomains = lastWorkerDomains,
+                        cfPriority = lastCfPriority,
+                        cfDomain = lastCfDomain,
+                        secretKey = lastSecretKey
+                    )
+                },
             )
         }
     }
@@ -526,7 +533,7 @@ class ProxyService : Service() {
             try {
                 updateNotification(getString(R.string.notification_stopping), force = true)
                 val stopOutcome = requestNativeStop("stop")
-                if (stopOutcome != NativeStopOutcome.SUCCESS) {
+                if (!stopOutcome.isCleanStop) {
                     Log.w(TAG, "Proceeding with service teardown after native stop outcome=$stopOutcome")
                 }
                 releaseWakeLock()
