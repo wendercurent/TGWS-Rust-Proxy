@@ -189,10 +189,14 @@ impl WsPool {
             let now = now_monotonic();
             let candidate = {
                 let mut q = state.queue.lock().await;
+                let live_epoch = trace::network();
+                if live_epoch != epoch {
+                    break;
+                }
                 q.retain(|entry| {
                     now - entry.created < WS_POOL_REUSE_MAX_AGE
                         && !entry.ws.is_closed()
-                        && entry.ws.network == epoch
+                        && entry.ws.network == live_epoch
                 });
                 let index = q
                     .iter()
@@ -203,7 +207,16 @@ impl WsPool {
             let Some(ws) = candidate else {
                 break;
             };
-            if ws.check_idle().await && ws.network == trace::network() {
+            let Some(remaining) = CHECKOUT_BUDGET.checked_sub(started.elapsed()) else {
+                stale_skipped += 1;
+                drop(ws);
+                break;
+            };
+            let healthy = matches!(
+                tokio::time::timeout(remaining, ws.check_idle()).await,
+                Ok(true)
+            );
+            if healthy && ws.network == trace::network() {
                 trace::event(
                     "pool_checkout",
                     format_args!(
@@ -234,18 +247,32 @@ impl WsPool {
     }
 
     pub async fn evict_stale_epoch(&self, epoch: u64) {
+        let target_gen = trace::NetworkKind::generation(epoch);
         let slots: Vec<Arc<SlotState>> = {
             let map = self.slots.lock().await;
             map.values().cloned().collect()
         };
         for state in slots {
             let mut q = state.queue.lock().await;
-            q.retain(|entry| entry.ws.network == epoch && !entry.ws.is_closed());
+            let live_epoch = trace::network();
+            let live_gen = trace::NetworkKind::generation(live_epoch);
+            if target_gen < live_gen {
+                q.retain(|entry| {
+                    trace::NetworkKind::generation(entry.ws.network) >= target_gen
+                        && !entry.ws.is_closed()
+                });
+            } else {
+                q.retain(|entry| entry.ws.network == live_epoch && !entry.ws.is_closed());
+            }
         }
-        self.refill_failures
-            .lock()
-            .await
-            .retain(|(seen, _), _| *seen == epoch);
+        let mut failures = self.refill_failures.lock().await;
+        let live_epoch = trace::network();
+        let live_gen = trace::NetworkKind::generation(live_epoch);
+        if target_gen < live_gen {
+            failures.retain(|(seen, _), _| trace::NetworkKind::generation(*seen) >= target_gen);
+        } else {
+            failures.retain(|(seen, _), _| *seen == live_epoch);
+        }
     }
 
     async fn schedule_refill(
@@ -315,10 +342,13 @@ impl WsPool {
                 ws = connect_one_ws(&target_ip, &domains) => ws,
             };
             let Some(ws) = ws else { break };
-            if ws.network != epoch || epoch != trace::network() {
-                return;
+            {
+                let mut queue = state.queue.lock().await;
+                if ws.network != epoch || epoch != trace::network() {
+                    return;
+                }
+                queue.push_back(PoolEntry { ws, created: now_monotonic() });
             }
-            state.queue.lock().await.push_back(PoolEntry { ws, created: now_monotonic() });
             connected += 1;
         }
 
@@ -331,6 +361,9 @@ impl WsPool {
         } else {
             // Экспоненциальный backoff 1s..3600s как в оригинале.
             let mut failures = self.refill_failures.lock().await;
+            if trace::network() != epoch {
+                return;
+            }
             failures.retain(|(network, _), _| *network == epoch);
             let key = (epoch, slot);
             let count = failures.get(&key).map(|(c, _)| *c).unwrap_or(0) + 1;
@@ -2720,6 +2753,110 @@ mod route_policy_tests {
         let q = state.queue.lock().await;
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].ws.network, current_epoch);
+    }
+
+    #[tokio::test]
+    async fn ws_pool_stale_epoch_eviction_does_not_remove_newer_epoch_entries_or_backoff() {
+        let pool = Arc::new(WsPool::new(CancellationToken::new()));
+        let older_epoch = trace::change_network(1, 5001, true);
+        let old_epoch = trace::change_network(1, 5002, true);
+        let current_epoch = trace::change_network(2, 5003, true);
+
+        let (mut older_ws, _older_peer) = crate::ws::tests::loopback_ws().await;
+        older_ws.network = older_epoch;
+        let (mut cur_ws, _cur_peer) = crate::ws::tests::loopback_ws().await;
+        cur_ws.network = current_epoch;
+
+        let slot = DcSlot { dc: 2, is_media: 0 };
+        let state = pool.get_slot(slot).await;
+        {
+            let mut q = state.queue.lock().await;
+            q.push_back(PoolEntry { ws: older_ws, created: now_monotonic() });
+            q.push_back(PoolEntry { ws: cur_ws, created: now_monotonic() });
+        }
+        {
+            let mut failures = pool.refill_failures.lock().await;
+            failures.insert((older_epoch, slot), (1, now_monotonic() + 10.0));
+            failures.insert((current_epoch, slot), (2, now_monotonic() + 20.0));
+        }
+
+        // A delayed sweep from `old_epoch` must not delete `current_epoch` sockets or backoff.
+        pool.evict_stale_epoch(old_epoch).await;
+
+        let q = state.queue.lock().await;
+        assert_eq!(q.len(), 1, "stale epoch sweep must keep newer epoch socket");
+        assert_eq!(q[0].ws.network, current_epoch);
+        drop(q);
+
+        let failures = pool.refill_failures.lock().await;
+        assert!(
+            failures.contains_key(&(current_epoch, slot)),
+            "stale epoch sweep must keep newer epoch backoff"
+        );
+        assert!(
+            !failures.contains_key(&(older_epoch, slot)),
+            "stale epoch sweep may still clean strictly older epoch entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_pool_concurrent_evict_under_handover_preserves_new_epoch() {
+        let pool = Arc::new(WsPool::new(CancellationToken::new()));
+        let epoch_n = trace::change_network(1, 6001, true);
+        let slot = DcSlot { dc: 4, is_media: 0 };
+        let state = pool.get_slot(slot).await;
+
+        // Hold queue lock while spawning an eviction task for epoch_n.
+        let lock_guard = state.queue.lock().await;
+        let pool_for_evict = pool.clone();
+        let evict_task = tokio::spawn(async move {
+            pool_for_evict.evict_stale_epoch(epoch_n).await;
+        });
+        // Yield so evict_task reaches the queue lock wait.
+        tokio::task::yield_now().await;
+
+        // Network advances to epoch N+1 and a fresh socket is queued before releasing lock.
+        let epoch_n_plus_1 = trace::change_network(2, 6002, true);
+        let (mut new_ws, _new_peer) = crate::ws::tests::loopback_ws().await;
+        new_ws.network = epoch_n_plus_1;
+        let mut q = lock_guard;
+        q.push_back(PoolEntry { ws: new_ws, created: now_monotonic() });
+        drop(q);
+
+        evict_task.await.unwrap();
+        let q = state.queue.lock().await;
+        assert_eq!(q.len(), 1, "epoch N sweep waiting on lock must not delete epoch N+1 socket");
+        assert_eq!(q[0].ws.network, epoch_n_plus_1);
+    }
+
+    #[tokio::test]
+    async fn ws_pool_get_enforces_total_checkout_budget_across_silent_peers() {
+        let pool = Arc::new(WsPool::new(CancellationToken::new()));
+        let current_epoch = trace::network();
+        let (mut ws1, _peer1) = crate::ws::tests::loopback_ws().await;
+        let (mut ws2, _peer2) = crate::ws::tests::loopback_ws().await;
+        let (mut ws3, _peer3) = crate::ws::tests::loopback_ws().await;
+        ws1.network = current_epoch;
+        ws2.network = current_epoch;
+        ws3.network = current_epoch;
+
+        let slot = DcSlot { dc: 2, is_media: 1 };
+        let state = pool.get_slot(slot).await;
+        {
+            let mut q = state.queue.lock().await;
+            q.push_back(PoolEntry { ws: ws1, created: now_monotonic() });
+            q.push_back(PoolEntry { ws: ws2, created: now_monotonic() });
+            q.push_back(PoolEntry { ws: ws3, created: now_monotonic() });
+        }
+
+        let started = std::time::Instant::now();
+        let got = pool.get(2, true, Some("loopback")).await;
+        let elapsed = started.elapsed();
+        assert!(got.is_none(), "silent peers must return miss");
+        assert!(
+            elapsed <= Duration::from_millis(1280),
+            "WsPool::get exceeded 1200ms total checkout budget: {elapsed:?}"
+        );
     }
 
     #[test]
