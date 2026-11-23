@@ -80,9 +80,12 @@ pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
 // Plaintext WS/80 is opt-in. Flowseal disable_secure defaults to false, and
 // the Android service never calls SetDisableSecure, so this default is live.
 pub static DISABLE_SECURE: AtomicBool = AtomicBool::new(false);
-/// Cloudflare-only plaintext WebSocket on port 80. Direct WSS stays on 443.
+/// Cloudflare-only plaintext WebSocket on port 80 (cellular). Direct WSS stays on 443.
 /// Default is off. This transport has no TLS and no server authentication.
 pub static CFPROXY_PLAIN_WS80: AtomicBool = AtomicBool::new(false);
+/// Experimental opt-in flag: allow Cloudflare/Worker plaintext WS/80 on Wi-Fi
+/// when TLS/443 is unavailable. Default is off. Never applies to DirectWss or H2.
+pub static CF_WS80_WIFI: AtomicBool = AtomicBool::new(false);
 
 pub fn secure_transport_enabled() -> bool {
     !DISABLE_SECURE.load(Ordering::Relaxed)
@@ -94,6 +97,10 @@ pub fn direct_websocket_secure() -> bool {
 
 pub fn cloudflare_websocket_secure() -> bool {
     secure_transport_enabled() && !CFPROXY_PLAIN_WS80.load(Ordering::Relaxed)
+}
+
+pub fn cloudflare_wifi_ws80_enabled() -> bool {
+    CF_WS80_WIFI.load(Ordering::Relaxed)
 }
 
 pub fn upstream_ws_port(secure: bool) -> u16 {

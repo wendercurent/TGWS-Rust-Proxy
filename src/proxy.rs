@@ -1189,12 +1189,14 @@ fn route_candidates(scope: Scope) -> Vec<Candidate> {
     let media = dc_key.is_media != 0;
     let test = dc_key.is_test != 0;
     let secure = direct_websocket_secure();
-    let cf_secure = match trace::NetworkKind::from_epoch(scope.epoch) {
-        // Plaintext WS/80 is strictly mobile-only; Wi-Fi, Ethernet, Other, and Unknown
-        // always stay on verified TLS/443 even when cellular WS/80 consent is saved.
+    let net_kind = trace::NetworkKind::from_epoch(scope.epoch);
+    let cf_secure = match net_kind {
         trace::NetworkKind::Cellular => cloudflare_websocket_secure(),
         _ => true,
     };
+    let wifi_ws80_fallback = net_kind == trace::NetworkKind::Wifi
+        && cloudflare_wifi_ws80_enabled()
+        && secure;
     let mut candidates = Vec::new();
     if let Some(target) = resolve_configured_target(dc_key) {
         candidates.extend(direct_ws_domains(dc_key, &target, secure).into_iter()
@@ -1206,15 +1208,29 @@ fn route_candidates(scope: Scope) -> Vec<Candidate> {
         if !fallback.is_empty() && !workers.is_empty() {
             use rand::seq::SliceRandom;
             workers.shuffle(&mut rand::thread_rng());
-            candidates.extend(workers.into_iter()
-                .take(CF_ATTEMPTS_PER_SESSION)
-                .map(|host| Candidate::new(Route::WorkerWss, host, fallback.clone(), secure)));
+            let selected: Vec<String> = workers.into_iter().take(CF_ATTEMPTS_PER_SESSION).collect();
+            for host in &selected {
+                candidates.push(Candidate::new(Route::WorkerWss, host.clone(), fallback.clone(), secure));
+            }
+            if wifi_ws80_fallback {
+                for host in &selected {
+                    candidates.push(Candidate::new(Route::WorkerWss, host.clone(), fallback.clone(), false));
+                }
+            }
         }
         if CFPROXY_ENABLED.load(Ordering::Relaxed) {
             let signed_dc = if media { -dc } else { dc };
-            candidates.extend(crate::balancer::BALANCER.read().get_domains_for_dc(signed_dc)
+            let domains: Vec<String> = crate::balancer::BALANCER.read().get_domains_for_dc(signed_dc)
                 .into_iter().filter(|domain| cfproxy_429_cooldown_remaining(scope.epoch, domain).is_zero())
-                .map(|domain| Candidate::new(Route::CfWss, format!("kws{dc}.{domain}"), domain, cf_secure)));
+                .collect();
+            for domain in &domains {
+                candidates.push(Candidate::new(Route::CfWss, format!("kws{dc}.{domain}"), domain.clone(), cf_secure));
+            }
+            if wifi_ws80_fallback {
+                for domain in &domains {
+                    candidates.push(Candidate::new(Route::CfWss, format!("kws{dc}.{domain}"), domain.clone(), false));
+                }
+            }
         }
     }
     if tcp_fallback_allowed(TCP_FALLBACK_ENABLED.load(Ordering::Relaxed), &fallback) {
@@ -1595,7 +1611,8 @@ async fn serve_core<R, W>(
     trace::event("candidate_plan", format_args!("automatic={automatic} first={:?} count={}",
         candidates.first().map(|candidate| candidate.kind), candidates.len()));
 
-    let mut cf_attempts = 0;
+    let mut cf_tls_attempts = 0;
+    let mut cf_ws80_attempts = 0;
     let mut dial_attempts = 0u32;
     let mut route_cooling = 0u32;
     let mut route_probing = 0u32;
@@ -1614,8 +1631,11 @@ async fn serve_core<R, W>(
         };
         for idx in indices {
             let candidate = &candidates[idx];
-            if candidate.kind == Route::CfWss && cf_attempts >= CF_ATTEMPTS_PER_SESSION {
-                continue;
+            if candidate.kind == Route::CfWss {
+                let attempts = if candidate.secure { cf_tls_attempts } else { cf_ws80_attempts };
+                if attempts >= CF_ATTEMPTS_PER_SESSION {
+                    continue;
+                }
             }
             let mut route_use = match RouteUse::start(&pools.routes, scope, candidate) {
                 Ok(route_use) => route_use,
@@ -1668,7 +1688,11 @@ async fn serve_core<R, W>(
                     dial_attempts += 1;
                     dial_failed += 1;
                     if candidate.kind == Route::CfWss {
-                        cf_attempts += 1;
+                        if candidate.secure {
+                            cf_tls_attempts += 1;
+                        } else {
+                            cf_ws80_attempts += 1;
+                        }
                     }
                     STATS.ws_errors.fetch_add(i64::from(candidate.kind != Route::Tcp), Ordering::Relaxed);
                     trace::event("candidate_failed", format_args!("kind={:?} host={} error={} class={}",
@@ -3100,6 +3124,82 @@ mod route_policy_tests {
 
         crate::balancer::BALANCER.write().update_domains_list(&prev_domains);
         crate::config::CFPROXY_PLAIN_WS80.store(prev_plain, Ordering::Relaxed);
+        crate::config::CFPROXY_ENABLED.store(prev_cf, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn wifi_ws80_opt_in_and_abcd_transport_matrix() {
+        static MATRIX_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+        let _guard = MATRIX_LOCK.lock();
+
+        let prev_cell = crate::config::CFPROXY_PLAIN_WS80.swap(false, Ordering::Relaxed);
+        let prev_wifi = crate::config::CF_WS80_WIFI.swap(false, Ordering::Relaxed);
+        let prev_h2 = crate::cf_h2::CF_H2_MEDIA_ENABLED.swap(false, Ordering::Relaxed);
+        let prev_cf = crate::config::CFPROXY_ENABLED.swap(true, Ordering::Relaxed);
+        let prev_domains = crate::balancer::BALANCER.read().get_domains_for_dc(2);
+        let prev_workers = crate::config::CF_WORKER_DOMAINS.read().clone();
+        crate::balancer::BALANCER.write().update_domains_list(&["cf.example".into()]);
+        *crate::config::CF_WORKER_DOMAINS.write() = vec!["worker-a.example".into()];
+
+        let wifi_epoch = trace::change_network(1, 5001, true);
+        let lte_epoch = trace::change_network(2, 5002, true);
+        let wifi_epoch_2 = trace::change_network(1, 5003, true);
+        assert_ne!(wifi_epoch, lte_epoch);
+        assert_ne!(wifi_epoch, wifi_epoch_2);
+
+        // Mode A: H2 OFF, Wi-Fi WS/80 OFF -> baseline TLS/443 everywhere on Wi-Fi
+        assert!(!crate::cf_h2::h2_media_enabled());
+        for (dc, media) in [(1, false), (2, false), (2, true)] {
+            let cands = route_candidates(Scope { epoch: wifi_epoch, dc: DcKey::new(dc, media, false) });
+            assert!(cands.iter().filter(|c| c.kind == Route::DirectWss).all(|c| c.secure));
+            assert!(cands.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
+            assert!(cands.iter().filter(|c| c.kind == Route::WorkerWss).all(|c| c.secure));
+        }
+
+        // Mode B: H2 ON, Wi-Fi WS/80 OFF -> H2 enabled for media, WS/80 still OFF on Wi-Fi
+        crate::cf_h2::set_h2_media_enabled(true);
+        assert!(crate::cf_h2::h2_media_enabled());
+        let cands_b = route_candidates(Scope { epoch: wifi_epoch, dc: DcKey::new(2, true, false) });
+        assert!(cands_b.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
+        assert!(cands_b.iter().filter(|c| c.kind == Route::WorkerWss).all(|c| c.secure));
+
+        // Mode C: H2 OFF, Wi-Fi WS/80 ON -> CF & Worker get TLS/443 + WS/80 fallback on Wi-Fi,
+        // DirectWss stays strictly TLS/443, LTE stays strictly TLS/443 when cellular WS/80 is OFF.
+        crate::cf_h2::set_h2_media_enabled(false);
+        crate::config::CF_WS80_WIFI.store(true, Ordering::Relaxed);
+        assert!(!crate::cf_h2::h2_media_enabled());
+        for (dc, media) in [(1, false), (2, false), (2, true)] {
+            let cands = route_candidates(Scope { epoch: wifi_epoch, dc: DcKey::new(dc, media, false) });
+            assert!(cands.iter().filter(|c| c.kind == Route::DirectWss).all(|c| c.secure), "DirectWss must stay TLS/443");
+            let cf: Vec<_> = cands.iter().filter(|c| c.kind == Route::CfWss).collect();
+            assert!(cf.iter().any(|c| c.secure) && cf.iter().any(|c| !c.secure), "Wi-Fi CF must offer TLS/443 + WS/80 fallback");
+            let workers: Vec<_> = cands.iter().filter(|c| c.kind == Route::WorkerWss).collect();
+            assert!(workers.iter().any(|c| c.secure) && workers.iter().any(|c| !c.secure), "Wi-Fi Worker must offer TLS/443 + WS/80 fallback");
+        }
+        // LTE with cellular WS/80 OFF must NOT inherit Wi-Fi WS/80
+        let cands_lte_off = route_candidates(Scope { epoch: lte_epoch, dc: DcKey::new(2, false, false) });
+        assert!(cands_lte_off.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
+
+        // Mode D: H2 ON, Wi-Fi WS/80 ON -> both enabled independently, H2 still requires TLS/443 + ALPN h2
+        crate::cf_h2::set_h2_media_enabled(true);
+        assert!(crate::cf_h2::h2_media_enabled());
+        assert_eq!(crate::cf_h2::verifying_h2_tls_config().alpn_protocols, vec![b"h2".to_vec()]);
+        let cands_d = route_candidates(Scope { epoch: wifi_epoch_2, dc: DcKey::new(2, true, false) });
+        assert!(cands_d.iter().filter(|c| c.kind == Route::DirectWss).all(|c| c.secure));
+        assert!(cands_d.iter().filter(|c| c.kind == Route::CfWss).any(|c| !c.secure));
+
+        // Disabling Wi-Fi WS/80 returns new sessions immediately to strict TLS/443.
+        crate::config::CF_WS80_WIFI.store(false, Ordering::Relaxed);
+        let cands_after_off = route_candidates(Scope { epoch: wifi_epoch_2, dc: DcKey::new(2, false, false) });
+        assert!(cands_after_off.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
+        assert!(cands_after_off.iter().filter(|c| c.kind == Route::WorkerWss).all(|c| c.secure));
+
+        // Restore global state
+        crate::balancer::BALANCER.write().update_domains_list(&prev_domains);
+        *crate::config::CF_WORKER_DOMAINS.write() = prev_workers;
+        crate::config::CFPROXY_PLAIN_WS80.store(prev_cell, Ordering::Relaxed);
+        crate::config::CF_WS80_WIFI.store(prev_wifi, Ordering::Relaxed);
+        crate::cf_h2::CF_H2_MEDIA_ENABLED.store(prev_h2, Ordering::Relaxed);
         crate::config::CFPROXY_ENABLED.store(prev_cf, Ordering::Relaxed);
     }
 }

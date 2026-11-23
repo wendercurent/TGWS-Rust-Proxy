@@ -498,12 +498,22 @@ pub extern "C" fn SetCfH2MediaEnabled(enabled: c_int) {
     }
 }
 
-/// Cloudflare-only plaintext WebSocket on port 80. Direct WSS is unchanged.
+/// Cloudflare-only plaintext WebSocket on port 80 (cellular). Direct WSS is unchanged.
 #[unsafe(no_mangle)]
 pub extern "C" fn SetCfPlainWs80(enabled: c_int) {
     CFPROXY_PLAIN_WS80.store(enabled != 0, Ordering::Relaxed);
     if enabled != 0 {
-        log_warn("CF WS/80 enabled: plaintext, no TLS, no server authentication");
+        log_warn("CF WS/80 (cellular) enabled: plaintext, no TLS, no server authentication");
+    }
+}
+
+/// Experimental opt-in Cloudflare/Worker plaintext WS/80 fallback on Wi-Fi.
+/// DirectWss and HTTP/2 always stay on verified TLS/443.
+#[unsafe(no_mangle)]
+pub extern "C" fn SetCfWs80Wifi(enabled: c_int) {
+    CF_WS80_WIFI.store(enabled != 0, Ordering::Relaxed);
+    if enabled != 0 {
+        log_warn("CF WS/80 (Wi-Fi) enabled by user consent: plaintext fallback, no TLS, no server authentication");
     }
 }
 
