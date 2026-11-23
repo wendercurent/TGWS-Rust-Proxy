@@ -329,6 +329,7 @@ pub extern "C" fn NotifyDefaultNetworkWithIdentity(kind: c_int, identity: i64) {
 pub extern "C" fn NotifyDefaultNetworkState(kind: c_int, identity: i64, replaced: c_int) {
     let epoch = trace::change_network(kind.clamp(0, 4) as u8, identity as u64, replaced != 0);
     cfproxy::prune_cfproxy_429_cooldowns(epoch);
+    cf_h2::GLOBAL_H2_POOL.evict_stale_epoch(epoch);
     let _ = network_epoch_tx().send(epoch);
 }
 
@@ -391,6 +392,7 @@ pub extern "C" fn StopProxy() -> c_int {
     STATS.reset();
     trace::reset_status();
     cfproxy::clear_cfproxy_429_cooldowns();
+    cf_h2::reset_h2_state();
 
     linfo!("StopProxy: exit");
     0
@@ -485,6 +487,15 @@ pub unsafe extern "C" fn SetFakeTlsDomain(c_domain: *const c_char) {
 pub extern "C" fn SetDisableSecure(v: c_int) {
     // --no-secure: порт 80 для CF proxy/worker.
     DISABLE_SECURE.store(v != 0, Ordering::Relaxed);
+}
+
+/// Experimental Cloudflare HTTP/2 media transport (TLS/443 + ALPN h2 only). Default: OFF.
+#[unsafe(no_mangle)]
+pub extern "C" fn SetCfH2MediaEnabled(enabled: c_int) {
+    cf_h2::set_h2_media_enabled(enabled != 0);
+    if enabled != 0 {
+        linfo!("CF HTTP/2 media transport enabled (experimental, TLS/443 + ALPN h2)");
+    }
 }
 
 /// Cloudflare-only plaintext WebSocket on port 80. Direct WSS is unchanged.

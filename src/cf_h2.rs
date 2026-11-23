@@ -760,6 +760,104 @@ impl H2Pool {
 pub static GLOBAL_H2_POOL: Lazy<H2Pool> = Lazy::new(H2Pool::new);
 
 // ---------------------------------------------------------------------------
+// Per-transport diagnostics for CfH2Media (never stores MTProto secrets)
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Clone)]
+struct H2DiagState {
+    epoch: u64,
+    last_dc: i32,
+    last_host: String,
+    last_failure: FailureClass,
+    last_latency_ms: Option<u64>,
+    last_protocol_response_at: Option<Instant>,
+    verified_responses: u64,
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+static H2_DIAG: Lazy<Mutex<H2DiagState>> = Lazy::new(|| Mutex::new(H2DiagState::default()));
+
+pub(crate) fn record_h2_success(epoch: u64, dc: i32, host: &str, latency: Duration, verified: bool) {
+    let mut diag = H2_DIAG.lock();
+    if diag.epoch != epoch {
+        *diag = H2DiagState { epoch, ..Default::default() };
+    }
+    diag.last_dc = dc;
+    diag.last_host = host.to_string();
+    diag.last_latency_ms = Some(latency.as_millis() as u64);
+    diag.last_failure = FailureClass::None;
+    diag.consecutive_failures = 0;
+    diag.cooldown_until = None;
+    if verified {
+        diag.last_protocol_response_at = Some(Instant::now());
+        diag.verified_responses += 1;
+    }
+}
+
+pub(crate) fn record_h2_failure(epoch: u64, dc: i32, host: &str, err: &H2Error) {
+    let class = err.failure_class();
+    if class == FailureClass::None {
+        return;
+    }
+    let mut diag = H2_DIAG.lock();
+    if diag.epoch != epoch {
+        *diag = H2DiagState { epoch, ..Default::default() };
+    }
+    diag.last_dc = dc;
+    if !host.is_empty() {
+        diag.last_host = host.to_string();
+    }
+    diag.last_failure = class;
+    diag.consecutive_failures = diag.consecutive_failures.saturating_add(1);
+    let cd = match err {
+        H2Error::RateLimited { retry_after } => retry_after.unwrap_or(DOMAIN_FAIL_COOLDOWN),
+        _ => DOMAIN_FAIL_COOLDOWN,
+    };
+    diag.cooldown_until = Some(Instant::now() + cd);
+}
+
+pub(crate) fn diagnostics_json(epoch: u64, now: Instant) -> serde_json::Value {
+    let diag = H2_DIAG.lock();
+    let active = GLOBAL_H2_POOL.active_connections(epoch);
+    let same_epoch = diag.epoch == epoch;
+    let cooldown_s = if same_epoch {
+        diag.cooldown_until
+            .and_then(|u| u.checked_duration_since(now))
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let last_ok_age_s = if same_epoch {
+        diag.last_protocol_response_at
+            .map(|t| now.saturating_duration_since(t).as_secs())
+    } else {
+        None
+    };
+    serde_json::json!({
+        "transport": "CfH2Media",
+        "enabled": h2_media_enabled(),
+        "secure": true,
+        "available": h2_media_enabled() && cooldown_s == 0,
+        "last_protocol_response_age_s": last_ok_age_s,
+        "verified_responses": if same_epoch { diag.verified_responses } else { 0 },
+        "failure_class": if same_epoch { diag.last_failure.as_str() } else { "none" },
+        "latency_ms": if same_epoch { diag.last_latency_ms } else { None },
+        "cooldown_s": cooldown_s,
+        "dc": if same_epoch { diag.last_dc } else { 0 },
+        "role": "media",
+        "epoch": epoch,
+        "active_connections": active,
+    })
+}
+
+pub fn reset_h2_state() {
+    GLOBAL_H2_POOL.evict_stale_epoch(u64::MAX);
+    *H2_DIAG.lock() = H2DiagState::default();
+}
+
+// ---------------------------------------------------------------------------
 // MTProto packet framing for HTTP transport (Abridged / Intermediate / Padded)
 // ---------------------------------------------------------------------------
 

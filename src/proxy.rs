@@ -1513,6 +1513,70 @@ async fn serve_core<R, W>(
     let clt_encryptor = new_aes_ctr(&hash_enc.finalize(), &clt_enc_prekey_and_iv[32..]);
 
     let scope = Scope { epoch: trace::session_network(), dc: dc_key };
+
+    // Experimental Cloudflare HTTP/2 media transport:
+    // - Only for eligible media sessions (not main DC, not test DC) when explicitly enabled.
+    // - Always requires TLS/443 + ALPN h2 + certificate verification.
+    // - If opening the H2 lane fails before reading any client payload after handshake,
+    //   fall through cleanly to the existing WS/CF/TCP routing plan without touching their breakers.
+    // - Once the H2 lane is opened and bridge_h2_media starts reading client packets,
+    //   the session is pinned to H2 and never replayed to another upstream.
+    if is_media
+        && !is_test_dc
+        && crate::cf_h2::h2_media_enabled()
+        && crate::cf_h2::is_supported_media_proto(proto_int)
+    {
+        let h2_started = Instant::now();
+        match crate::cf_h2::GLOBAL_H2_POOL
+            .open_for_dc(dc, scope.epoch, cancel_token.clone())
+            .await
+        {
+            Ok(lane) => {
+                let host = lane.host.clone();
+                trace::event(
+                    "route_pinned",
+                    format_args!("kind=CfH2Media host={host} dc={dc} media=true test=false"),
+                );
+                STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+                match crate::cf_h2::bridge_h2_media(
+                    conn_read,
+                    conn_write,
+                    lane,
+                    proto_int,
+                    clt_decryptor,
+                    clt_encryptor,
+                    cancel_token.clone(),
+                )
+                .await
+                {
+                    Ok(stats) => {
+                        STATS.bytes_up.fetch_add(stats.bytes_up as i64, Ordering::Relaxed);
+                        STATS.bytes_down.fetch_add(stats.bytes_down as i64, Ordering::Relaxed);
+                        crate::cf_h2::record_h2_success(
+                            scope.epoch,
+                            dc,
+                            &host,
+                            h2_started.elapsed(),
+                            stats.protocol_response_verified,
+                        );
+                    }
+                    Err(err) => {
+                        crate::cf_h2::record_h2_failure(scope.epoch, dc, &host, &err);
+                        lwarn!("[{}] CfH2Media bridge ended: {}", label, err);
+                    }
+                }
+                return;
+            }
+            Err(crate::cf_h2::H2Error::Cancelled | crate::cf_h2::H2Error::NetworkChanged) => {
+                return;
+            }
+            Err(err) => {
+                crate::cf_h2::record_h2_failure(scope.epoch, dc, "", &err);
+                lwarn!("[{}] CfH2Media unavailable ({}), falling back to WS/CF/TCP", label, err);
+            }
+        }
+    }
+
     let failed_session_deadline = tokio::time::Instant::now() + MIN_FAILED_SESSION_TIME;
     let ws_path = ws_path_for(is_test_dc);
     let mut candidates = route_candidates(scope);
