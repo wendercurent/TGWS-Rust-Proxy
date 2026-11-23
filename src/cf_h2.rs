@@ -662,7 +662,7 @@ struct H2DomainState {
     consecutive_failures: u32,
 }
 
-struct PoolState {
+pub(crate) struct PoolState {
     highest_epoch: u64,
     slots: HashMap<(u64, String), Arc<tokio::sync::Mutex<LaneSlot>>>,
     domain_health: HashMap<(u64, String), H2DomainState>,
@@ -904,6 +904,11 @@ impl H2Pool {
         total
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_state_for_test(&self) -> parking_lot::MutexGuard<'_, PoolState> {
+        self.state.lock()
+    }
+
     pub async fn open_for_dc(
         &self,
         dc: i32,
@@ -1106,14 +1111,19 @@ pub(crate) fn record_h2_failure(epoch: u64, dc: i32, host: &str, err: &H2Error) 
 pub(crate) fn diagnostics_json(epoch: u64, now: Instant) -> serde_json::Value {
     let diag = H2_DIAG.lock();
     let active = GLOBAL_H2_POOL.active_connections(epoch);
+    let active_lanes = GLOBAL_H2_POOL.active_lanes(epoch);
     let same_epoch = diag.epoch == epoch;
-    let cooldown_s = if same_epoch {
+    let cooldown_rem = if same_epoch {
         diag.cooldown_until
             .and_then(|u| u.checked_duration_since(now))
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
+            .unwrap_or(Duration::ZERO)
     } else {
+        Duration::ZERO
+    };
+    let cooldown_s = if cooldown_rem.is_zero() {
         0
+    } else {
+        cooldown_rem.as_secs().max(1)
     };
     let last_ok_age_s = if same_epoch {
         diag.last_protocol_response_at
@@ -1121,20 +1131,31 @@ pub(crate) fn diagnostics_json(epoch: u64, now: Instant) -> serde_json::Value {
     } else {
         None
     };
+    let signed_dc = if same_epoch && diag.last_dc != 0 {
+        -diag.last_dc.abs()
+    } else {
+        0
+    };
     serde_json::json!({
         "transport": "CfH2Media",
+        "endpoint": if same_epoch { crate::trace::allowlisted_host(&diag.last_host) } else { "" },
         "enabled": h2_media_enabled(),
         "secure": true,
-        "available": h2_media_enabled() && cooldown_s == 0,
+        "available": h2_media_enabled() && cooldown_rem.is_zero(),
         "last_protocol_response_age_s": last_ok_age_s,
+        "evidence_age_s": last_ok_age_s,
         "verified_responses": if same_epoch { diag.verified_responses } else { 0 },
         "failure_class": if same_epoch { diag.last_failure.as_str() } else { "none" },
         "latency_ms": if same_epoch { diag.last_latency_ms } else { None },
         "cooldown_s": cooldown_s,
+        "cooldown_ms": cooldown_rem.as_millis() as u64,
         "dc": if same_epoch { diag.last_dc } else { 0 },
+        "signed_dc": signed_dc,
         "role": "media",
+        "test": false,
         "epoch": epoch,
         "active_connections": active,
+        "active_lanes": active_lanes,
     })
 }
 

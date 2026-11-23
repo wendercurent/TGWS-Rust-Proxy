@@ -1121,11 +1121,15 @@ impl Manager {
         user_allowed: bool,
     ) -> serde_json::Value {
         let mut verified_responses: u64 = 0;
+        let mut max_single_context_responses: u64 = 0;
         let mut last_ok_at: Option<Instant> = None;
         let mut latency_ms: Option<u32> = None;
-        let mut max_cooldown_s: u64 = 0;
+        let mut max_cooldown: Duration = Duration::ZERO;
         let mut last_dc: i32 = 0;
+        let mut last_signed_dc: i32 = 0;
         let mut last_role: &'static str = "any";
+        let mut last_test: bool = false;
+        let mut last_endpoint: String = String::new();
         let mut active_routes: usize = 0;
 
         for ((scope, cand), health) in &self.health {
@@ -1133,11 +1137,30 @@ impl Manager {
                 continue;
             }
             if health.response {
-                verified_responses = verified_responses.saturating_add(u64::from(health.sustained.max(1)));
+                let ctx_count = u64::from(health.sustained.max(1));
+                verified_responses = verified_responses.saturating_add(ctx_count);
+                if !health.probation
+                    && now.saturating_duration_since(health.updated) <= self.policy.preference_ttl
+                {
+                    max_single_context_responses = max_single_context_responses.max(ctx_count);
+                }
                 if last_ok_at.is_none_or(|prev| health.updated > prev) {
                     last_ok_at = Some(health.updated);
                     last_dc = scope.dc.dc;
-                    last_role = if scope.dc.is_media != 0 { "media" } else { "main" };
+                    last_signed_dc = if scope.dc.is_media != 0 {
+                        -scope.dc.dc
+                    } else {
+                        scope.dc.dc
+                    };
+                    last_role = if scope.dc.is_test != 0 {
+                        "test"
+                    } else if scope.dc.is_media != 0 {
+                        "media"
+                    } else {
+                        "main"
+                    };
+                    last_test = scope.dc.is_test != 0;
+                    last_endpoint = crate::trace::allowlisted_host(&cand.host).to_string();
                 }
                 if !health.probation {
                     active_routes += 1;
@@ -1147,44 +1170,59 @@ impl Manager {
                 latency_ms = Some(latency_ms.map_or(lat, |cur| cur.min(lat)));
             }
             if let Some(until) = health.cooldown.filter(|u| *u > now) {
-                max_cooldown_s = max_cooldown_s.max(until.saturating_duration_since(now).as_secs());
+                max_cooldown = max_cooldown.max(until.saturating_duration_since(now));
             }
         }
 
         let mut last_failure = FailureClass::None;
         let mut active_in_flight: usize = 0;
+        let mut breaker_count: usize = 0;
         for (key, fam) in &self.family {
             if key.scope.epoch != epoch || key.kind != kind || key.secure != secure {
                 continue;
             }
+            breaker_count += 1;
             active_in_flight = active_in_flight.saturating_add(usize::from(fam.in_flight));
             if fam.last_failure != FailureClass::None {
                 last_failure = fam.last_failure;
             }
             if let Some(until) = fam.open_until.filter(|u| *u > now) {
-                max_cooldown_s = max_cooldown_s.max(until.saturating_duration_since(now).as_secs());
+                max_cooldown = max_cooldown.max(until.saturating_duration_since(now));
             }
         }
 
-        let available = user_allowed && max_cooldown_s == 0;
-        // Future AUTO-mode readiness: require >= 2 confirmed protocol responses (never a single probe)
-        // and respect explicit user consent for plaintext WS/80 routes.
-        let auto_eligible = available && verified_responses >= 2;
+        let max_cooldown_s = if max_cooldown.is_zero() {
+            0
+        } else {
+            max_cooldown.as_secs().max(1)
+        };
+        let available = user_allowed && max_cooldown.is_zero();
+        // Future AUTO-mode readiness: require >= 2 confirmed protocol responses for the
+        // SAME (endpoint, signed DC, role, test, transport, epoch) — never summed across
+        // different DCs — and respect explicit user consent for plaintext WS/80 routes.
+        let auto_eligible = available && max_single_context_responses >= 2;
+        let evidence_age_s = last_ok_at.map(|t| now.saturating_duration_since(t).as_secs());
 
         serde_json::json!({
             "transport": name,
+            "endpoint": last_endpoint,
             "secure": secure,
             "enabled": user_allowed,
             "available": available,
-            "last_protocol_response_age_s": last_ok_at.map(|t| now.saturating_duration_since(t).as_secs()),
+            "last_protocol_response_age_s": evidence_age_s,
+            "evidence_age_s": evidence_age_s,
             "verified_responses": verified_responses,
             "failure_class": last_failure.as_str(),
             "latency_ms": latency_ms,
             "cooldown_s": max_cooldown_s,
+            "cooldown_ms": max_cooldown.as_millis() as u64,
             "dc": last_dc,
+            "signed_dc": last_signed_dc,
             "role": last_role,
+            "test": last_test,
             "epoch": epoch,
             "active_connections": active_in_flight.max(active_routes),
+            "breaker_count": breaker_count,
             "auto_eligible": auto_eligible,
         })
     }
@@ -1276,6 +1314,8 @@ impl Manager {
             "cfWs80Wifi": ws80_wifi,
             "cfH2Media": crate::cf_h2::h2_media_enabled(),
             "cfEnabled": cf_enabled,
+            "activeH2Lanes": crate::cf_h2::GLOBAL_H2_POOL.active_lanes(epoch),
+            "breakerCount": self.family.len(),
             "transports": transports,
         })
     }
@@ -2419,5 +2459,42 @@ mod tests {
         assert_eq!(cands_e2[0], direct2);
 
         crate::config::CF_WS80_WIFI.store(prev, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn auto_eligible_requires_same_context_responses_not_summed_across_dcs() {
+        let now = Instant::now();
+        let epoch = (51u64 << 3) | 1;
+        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let dc2 = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let direct1 = route(Route::DirectWss, "kws1.web.telegram.org");
+        let direct2 = route(Route::DirectWss, "kws2.web.telegram.org");
+
+        let mut routes = manager();
+        // 1 response on DC1 + 1 response on DC2 (total verified_responses == 2 across different DCs).
+        let _ = routes.start(dc1, &direct1, now).unwrap();
+        routes.record(dc1, &direct1, Evidence::ProtocolResponse, None, now);
+        let _ = routes.start(dc2, &direct2, now).unwrap();
+        routes.record(dc2, &direct2, Evidence::ProtocolResponse, None, now);
+
+        let diag1 = routes.diagnostics(epoch, now);
+        let t1 = diag1["transports"].as_array().unwrap().iter().find(|t| t["transport"] == "DirectWss").unwrap();
+        assert_eq!(t1["verified_responses"], 2);
+        assert_eq!(
+            t1["auto_eligible"], false,
+            "auto_eligible must NEVER become true from two single responses across different DCs"
+        );
+        assert!(diag1.get("activeH2Lanes").is_some());
+        assert!(diag1.get("breakerCount").is_some());
+        assert!(t1.get("signed_dc").is_some());
+        assert!(t1.get("evidence_age_s").is_some());
+        assert!(t1.get("cooldown_ms").is_some());
+
+        // Second sustained confirmation on the SAME context (DC2) makes auto_eligible true.
+        routes.record(dc2, &direct2, Evidence::Sustained, None, now + Duration::from_secs(1));
+        routes.record(dc2, &direct2, Evidence::Sustained, None, now + Duration::from_secs(2));
+        let diag2 = routes.diagnostics(epoch, now + Duration::from_secs(2));
+        let t2 = diag2["transports"].as_array().unwrap().iter().find(|t| t["transport"] == "DirectWss").unwrap();
+        assert_eq!(t2["auto_eligible"], true);
     }
 }

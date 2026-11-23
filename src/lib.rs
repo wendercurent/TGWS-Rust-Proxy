@@ -204,6 +204,27 @@ mod lifecycle_tests {
             "NotifyDefaultNetworkState blocked during StopProxy: max_elapsed={max_elapsed:?}"
         );
     }
+
+    #[test]
+    fn notify_default_network_state_never_blocks_when_h2_pool_mutex_is_held() {
+        let _h2_guard = cf_h2::GLOBAL_H2_POOL.lock_state_for_test();
+        let before = trace::network();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            NotifyDefaultNetworkState(2, 9911, 1);
+            let _ = tx.send(started.elapsed());
+        });
+        let elapsed = rx
+            .recv_timeout(Duration::from_millis(200))
+            .expect("NotifyDefaultNetworkState blocked while H2Pool mutex was held!");
+        handle.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "NotifyDefaultNetworkState took too long with H2Pool mutex held: {elapsed:?}"
+        );
+        assert_ne!(trace::network(), before);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -301,6 +322,8 @@ pub unsafe extern "C" fn StartProxy(
                     }
                     let latest = *epoch_rx.borrow_and_update();
                     pools_evict.ws.evict_stale_epoch(latest).await;
+                    cfproxy::prune_cfproxy_429_cooldowns(latest);
+                    cf_h2::GLOBAL_H2_POOL.evict_stale_epoch(latest);
                 }
             }
         }
@@ -328,8 +351,8 @@ pub extern "C" fn NotifyDefaultNetworkWithIdentity(kind: c_int, identity: i64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn NotifyDefaultNetworkState(kind: c_int, identity: i64, replaced: c_int) {
     let epoch = trace::change_network(kind.clamp(0, 4) as u8, identity as u64, replaced != 0);
-    cfproxy::prune_cfproxy_429_cooldowns(epoch);
-    cf_h2::GLOBAL_H2_POOL.evict_stale_epoch(epoch);
+    // All pool / cooldown / H2 evictions happen asynchronously on the background
+    // epoch_rx worker so Android main / ConnectivityManager callback threads never block.
     let _ = network_epoch_tx().send(epoch);
 }
 
