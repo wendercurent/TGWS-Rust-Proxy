@@ -666,7 +666,14 @@ impl Manager {
         let steps = u32::from(family.consecutive - FAMILY_THRESHOLD).min(4);
         let delay = FAMILY_BACKOFF.saturating_mul(1u32 << steps);
         let jitter = Duration::from_millis(rand::thread_rng().gen_range(0..=self.policy.jitter_ms));
-        family.open_until = Some(now + (delay + jitter).min(Duration::from_secs(64)));
+        // Cap DNS-induced breaker cooldown at 15s so recovery after a transient DNS outage
+        // completes well within the 30s target without requiring manual restart.
+        let max_backoff = if class == FailureClass::Dns {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(64)
+        };
+        family.open_until = Some(now + (delay + jitter).min(max_backoff));
         let failures = family.consecutive;
         let backoff_s = delay.as_secs();
         crate::config::log_warn(&format!(

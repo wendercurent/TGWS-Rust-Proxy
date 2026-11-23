@@ -90,10 +90,12 @@ pub fn merge_cfproxy_domains(lists: &[Vec<String>]) -> Vec<String> {
 
 pub fn clear_cfproxy_429_cooldowns() {
     CFPROXY_429.write().clear();
+    clear_dns_state();
 }
 
 pub fn prune_cfproxy_429_cooldowns(epoch: u64) {
     CFPROXY_429.write().retain(|(network, _), _| *network >= epoch);
+    prune_dns_state(epoch);
 }
 
 pub fn clear_cfproxy_429_cooldown(epoch: u64, domain: &str) {
@@ -448,12 +450,290 @@ struct DohAnswer {
 }
 #[derive(Deserialize)]
 struct DohResponse {
+    #[serde(rename = "Status", default)]
+    status: i32,
     #[serde(rename = "Answer", default)]
     answer: Vec<DohAnswer>,
 }
 
-static DOH_CACHE: Lazy<parking_lot::RwLock<std::collections::HashMap<(u64, String), (String, Instant)>>> =
-    Lazy::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DnsErrorKind {
+    SystemResolver,
+    DohFallback,
+    NxDomain,
+    ServFail,
+    Timeout,
+    NoPublicIp,
+    NegativeCached,
+}
+
+impl DnsErrorKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemResolver => "system_resolver",
+            Self::DohFallback => "doh_fallback",
+            Self::NxDomain => "nxdomain",
+            Self::ServFail => "servfail",
+            Self::Timeout => "dns_timeout",
+            Self::NoPublicIp => "no_public_ip",
+            Self::NegativeCached => "dns_negative_cached",
+        }
+    }
+
+    pub(crate) fn classify_error_message(msg: &str) -> Self {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("timed out") || lower.contains("timeout") {
+            Self::Timeout
+        } else if lower.contains("nxdomain")
+            || lower.contains("no such host")
+            || lower.contains("name or service not known")
+            || lower.contains("nodename nor servname")
+            || lower.contains("no address associated")
+        {
+            Self::NxDomain
+        } else if lower.contains("servfail")
+            || lower.contains("temporary failure")
+            || lower.contains("try again")
+        {
+            Self::ServFail
+        } else {
+            Self::SystemResolver
+        }
+    }
+}
+
+const DNS_CACHE_MAX_ENTRIES: usize = 128;
+const DNS_POSITIVE_TTL: Duration = Duration::from_secs(300);
+const DNS_DOMAIN_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const DNS_OUTAGE_THRESHOLD: u8 = 4;
+const DNS_OUTAGE_BACKOFF_INITIAL: Duration = Duration::from_secs(3);
+// Capped at 15s so DNS/CF recovery completes well within the 30s target without service restart.
+const DNS_MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug)]
+struct DnsNegativeEntry {
+    failures: u8,
+    retry_after: Instant,
+    kind: DnsErrorKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DnsOutageState {
+    epoch: u64,
+    consecutive_failures: u8,
+    open_until: Option<Instant>,
+    probing: bool,
+    last_kind: DnsErrorKind,
+}
+
+impl Default for DnsOutageState {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            consecutive_failures: 0,
+            open_until: None,
+            probing: false,
+            last_kind: DnsErrorKind::SystemResolver,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DnsRecoveryState {
+    positive: std::collections::HashMap<(u64, String), (String, Instant)>,
+    negative: std::collections::HashMap<(u64, String), DnsNegativeEntry>,
+    outage: DnsOutageState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DnsLookupDecision {
+    CachedIp,
+    Proceed { is_half_open_probe: bool },
+    Cooldown(DnsErrorKind),
+}
+
+impl DnsRecoveryState {
+    pub(crate) fn prune(&mut self, epoch: u64, now: Instant) {
+        self.positive
+            .retain(|(seen, _), (_, exp)| *seen == epoch && *exp > now);
+        self.negative
+            .retain(|(seen, _), entry| *seen == epoch && entry.retry_after > now);
+        if self.outage.epoch != epoch {
+            self.outage = DnsOutageState {
+                epoch,
+                ..DnsOutageState::default()
+            };
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.positive.clear();
+        self.negative.clear();
+        self.outage = DnsOutageState::default();
+    }
+
+    pub(crate) fn cached_ip(&self, epoch: u64, domain: &str, now: Instant) -> Option<String> {
+        self.positive
+            .get(&(epoch, domain.to_ascii_lowercase()))
+            .filter(|(_, exp)| now < *exp)
+            .map(|(ip, _)| ip.clone())
+    }
+
+    pub(crate) fn begin_lookup(
+        &mut self,
+        epoch: u64,
+        domain: &str,
+        now: Instant,
+    ) -> (DnsLookupDecision, Option<String>) {
+        if self.outage.epoch != epoch {
+            self.prune(epoch, now);
+        }
+        let key = (epoch, domain.to_ascii_lowercase());
+        if let Some((ip, exp)) = self.positive.get(&key) {
+            if now < *exp {
+                return (DnsLookupDecision::CachedIp, Some(ip.clone()));
+            }
+        }
+        if let Some(until) = self.outage.open_until {
+            if now < until || self.outage.probing {
+                return (DnsLookupDecision::Cooldown(DnsErrorKind::NegativeCached), None);
+            }
+            self.outage.probing = true;
+            return (DnsLookupDecision::Proceed { is_half_open_probe: true }, None);
+        }
+        if let Some(entry) = self.negative.get(&key) {
+            if now < entry.retry_after {
+                return (DnsLookupDecision::Cooldown(entry.kind), None);
+            }
+        }
+        (DnsLookupDecision::Proceed { is_half_open_probe: false }, None)
+    }
+
+    pub(crate) fn release_probe(&mut self, epoch: u64) {
+        if self.outage.epoch == epoch {
+            self.outage.probing = false;
+        }
+    }
+
+    pub(crate) fn record_success(&mut self, epoch: u64, domain: &str, ip: Option<&str>, now: Instant) {
+        if self.outage.epoch != epoch {
+            return;
+        }
+        let key = (epoch, domain.to_ascii_lowercase());
+        self.negative.remove(&key);
+        self.outage.consecutive_failures = 0;
+        self.outage.open_until = None;
+        self.outage.probing = false;
+        if let Some(ip) = ip {
+            self.positive
+                .retain(|(seen, _), (_, exp)| *seen == epoch && *exp > now);
+            if self.positive.len() >= DNS_CACHE_MAX_ENTRIES && !self.positive.contains_key(&key) {
+                if let Some(oldest) = self
+                    .positive
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.positive.remove(&oldest);
+                }
+            }
+            self.positive.insert(key, (ip.to_owned(), now + DNS_POSITIVE_TTL));
+        }
+    }
+
+    pub(crate) fn record_failure(
+        &mut self,
+        epoch: u64,
+        domain: &str,
+        kind: DnsErrorKind,
+        now: Instant,
+    ) {
+        if self.outage.epoch != epoch {
+            return;
+        }
+        let key = (epoch, domain.to_ascii_lowercase());
+        self.negative
+            .retain(|(seen, _), entry| *seen == epoch && entry.retry_after > now);
+        if self.negative.len() >= DNS_CACHE_MAX_ENTRIES && !self.negative.contains_key(&key) {
+            if let Some(oldest) = self
+                .negative
+                .iter()
+                .min_by_key(|(_, entry)| entry.retry_after)
+                .map(|(k, _)| k.clone())
+            {
+                self.negative.remove(&oldest);
+            }
+        }
+        let failures = self
+            .negative
+            .get(&key)
+            .map(|e| e.failures.saturating_add(1).min(8))
+            .unwrap_or(1);
+        let dom_delay = DNS_DOMAIN_BACKOFF_INITIAL
+            .saturating_mul(1u32 << u32::from(failures.saturating_sub(1).min(3)))
+            .min(DNS_MAX_BACKOFF);
+        self.negative.insert(
+            key,
+            DnsNegativeEntry {
+                failures,
+                retry_after: now + dom_delay,
+                kind,
+            },
+        );
+
+        self.outage.probing = false;
+        self.outage.last_kind = kind;
+        self.outage.consecutive_failures = self.outage.consecutive_failures.saturating_add(1).min(12);
+        if self.outage.consecutive_failures >= DNS_OUTAGE_THRESHOLD {
+            let steps = u32::from(self.outage.consecutive_failures - DNS_OUTAGE_THRESHOLD).min(3);
+            let delay = DNS_OUTAGE_BACKOFF_INITIAL
+                .saturating_mul(1u32 << steps)
+                .min(DNS_MAX_BACKOFF);
+            self.outage.open_until = Some(now + delay);
+        }
+    }
+}
+
+static DNS_STATE: Lazy<parking_lot::Mutex<DnsRecoveryState>> =
+    Lazy::new(|| parking_lot::Mutex::new(DnsRecoveryState::default()));
+
+static DOH_CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .pool_max_idle_per_host(2)
+        .build()
+        .ok()
+});
+
+struct DnsProbeGuard {
+    epoch: u64,
+    active: bool,
+}
+
+impl DnsProbeGuard {
+    fn new(epoch: u64, active: bool) -> Self {
+        Self { epoch, active }
+    }
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DnsProbeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            DNS_STATE.lock().release_probe(self.epoch);
+        }
+    }
+}
+
+pub fn clear_dns_state() {
+    DNS_STATE.lock().clear();
+}
+
+pub fn prune_dns_state(epoch: u64) {
+    DNS_STATE.lock().prune(epoch, Instant::now());
+}
 
 pub(crate) fn public_fallback_ip(ip: std::net::IpAddr) -> bool {
     use std::net::{IpAddr, Ipv4Addr};
@@ -504,27 +784,29 @@ fn pick_preferred_ip(candidates: &[String]) -> String {
 }
 
 pub async fn resolve_doh(domain: &str) -> Option<String> {
+    resolve_doh_classified(domain).await.ok()
+}
+
+async fn resolve_doh_classified(domain: &str) -> Result<String, DnsErrorKind> {
     let epoch = crate::trace::network();
-    let key = (epoch, domain.to_owned());
-    if let Some((ip, exp)) = DOH_CACHE.read().get(&key).cloned() {
-        if Instant::now() < exp {
-            return Some(ip);
-        }
+    let now = Instant::now();
+    if let Some(ip) = DNS_STATE.lock().cached_ip(epoch, domain, now) {
+        return Ok(ip);
     }
 
+    let Some(client) = DOH_CLIENT.as_ref().cloned() else {
+        return Err(DnsErrorKind::DohFallback);
+    };
+
+    // Include IP-literal DoH endpoints first so resolution still succeeds if the OS DNS resolver is down.
     let endpoints = [
+        "https://1.1.1.1/dns-query",
+        "https://8.8.8.8/dns-query",
         "https://cloudflare-dns.com/dns-query",
         "https://dns.google/dns-query",
-        "https://dns.quad9.net/dns-query",
-        "https://dns.adguard-dns.com/dns-query",
     ];
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1500))
-        .build()
-        .ok()?;
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel(endpoints.len() + 1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, DnsErrorKind>>(endpoints.len() + 1);
     let mut tasks = tokio::task::JoinSet::new();
 
     for u in endpoints {
@@ -533,24 +815,45 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
         let tx = tx.clone();
         tasks.spawn(async move {
             let full = format!("{}?name={}&type=A", u, domain);
-            if let Ok(resp) = client
+            match client
                 .get(&full)
                 .header("Accept", "application/dns-json")
                 .send()
                 .await
             {
-                if resp.status().as_u16() == 200 {
+                Ok(resp) if resp.status().as_u16() == 200 => {
                     if let Ok(r) = resp.json::<DohResponse>().await {
+                        if r.status == 3 {
+                            let _ = tx.send(Err(DnsErrorKind::NxDomain)).await;
+                            return;
+                        }
+                        if r.status == 2 {
+                            let _ = tx.send(Err(DnsErrorKind::ServFail)).await;
+                            return;
+                        }
                         for ans in r.answer {
-                            if ans.type_ == 1 && ans.data.parse::<std::net::IpAddr>().is_ok_and(public_fallback_ip) {
-                                let _ = tx.send(Some(ans.data)).await;
+                            if ans.type_ == 1
+                                && ans.data.parse::<std::net::IpAddr>().is_ok_and(public_fallback_ip)
+                            {
+                                let _ = tx.send(Ok(ans.data)).await;
                                 return;
                             }
                         }
+                        let _ = tx.send(Err(DnsErrorKind::NoPublicIp)).await;
+                        return;
                     }
+                    let _ = tx.send(Err(DnsErrorKind::DohFallback)).await;
+                }
+                Ok(_) => {
+                    let _ = tx.send(Err(DnsErrorKind::ServFail)).await;
+                }
+                Err(e) if e.is_timeout() => {
+                    let _ = tx.send(Err(DnsErrorKind::Timeout)).await;
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(DnsErrorKind::DohFallback)).await;
                 }
             }
-            let _ = tx.send(None).await;
         });
     }
 
@@ -560,62 +863,74 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
         let tx = tx.clone();
         tasks.spawn(async move {
             let host = format!("{}:443", domain2);
-            if let Ok(Ok(addrs)) = tokio::time::timeout(
+            match tokio::time::timeout(
                 Duration::from_millis(1500),
                 tokio::net::lookup_host(host),
             )
             .await
             {
-                let ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
-                let p = pick_preferred_ip(&ips);
-                if !p.is_empty() {
-                    let _ = tx.send(Some(p)).await;
-                    return;
+                Ok(Ok(addrs)) => {
+                    let ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
+                    let p = pick_preferred_ip(&ips);
+                    if !p.is_empty() {
+                        let _ = tx.send(Ok(p)).await;
+                        return;
+                    }
+                    let _ = tx.send(Err(DnsErrorKind::NoPublicIp)).await;
+                }
+                Ok(Err(e)) => {
+                    let _ = tx
+                        .send(Err(DnsErrorKind::classify_error_message(&e.to_string())))
+                        .await;
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(DnsErrorKind::Timeout)).await;
                 }
             }
-            let _ = tx.send(None).await;
         });
     }
 
-    drop(tx); // Чтобы rx.recv() завершился, когда все таски завершатся
+    drop(tx);
 
     let deadline = tokio::time::sleep(Duration::from_millis(1500));
     tokio::pin!(deadline);
 
     let mut final_ip = None;
+    let mut last_err = DnsErrorKind::DohFallback;
     loop {
         tokio::select! {
             _ = &mut deadline => {
+                last_err = DnsErrorKind::Timeout;
                 break;
             }
             msg = rx.recv() => {
                 match msg {
-                    Some(Some(ip)) => {
+                    Some(Ok(ip)) => {
                         final_ip = Some(ip);
                         break;
                     }
-                    Some(None) => {} // Таска ничего не нашла
-                    None => break,   // Все таски завершились
+                    Some(Err(kind)) => {
+                        last_err = kind;
+                    }
+                    None => break,
                 }
             }
         }
     }
 
-    // Отменяем все незавершенные фоновые таски (исправление утечки)
     tasks.shutdown().await;
 
-    let mut cache = DOH_CACHE.write();
     if epoch != crate::trace::network() {
-        return None;
+        return Err(DnsErrorKind::Timeout);
     }
-    if let Some(ip) = &final_ip {
-        let now = Instant::now();
-        cache.retain(|(seen, _), (_, expires)| *seen == epoch && *expires > now);
-        if cache.len() < 128 {
-            cache.insert(key, (ip.clone(), now + Duration::from_secs(300)));
-        }
+    if let Some(ip) = final_ip {
+        DNS_STATE
+            .lock()
+            .record_success(epoch, domain, Some(&ip), Instant::now());
+        Ok(ip)
+    } else {
+        Err(last_err)
     }
-    final_ip
 }
 
 // ---------------------------------------------------------------------------
@@ -624,13 +939,62 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
 
 pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result<RawWebSocket, WsError> {
     let timeout = CFPROXY_DIAL_PHASE_TIMEOUT;
-    match ws_connect_once(domain, domain, path, timeout, secure).await {
-        Err(error @ WsError::Dns(_)) => {
-            let Some(ip) = resolve_doh(domain).await else { return Err(error) };
-            ws_connect_once(&ip, domain, path, timeout, secure).await
+    let epoch = crate::trace::network();
+    let now = Instant::now();
+    let (decision, cached_ip) = DNS_STATE.lock().begin_lookup(epoch, domain, now);
+
+    match decision {
+        DnsLookupDecision::Cooldown(kind) => {
+            crate::trace::event(
+                "dns_cooldown_skip",
+                format_args!("kind={} secure={secure}", kind.as_str()),
+            );
+            return Err(WsError::Dns(std::io::Error::other(kind.as_str())));
         }
-        result => result,
+        DnsLookupDecision::CachedIp => {
+            if let Some(ip) = cached_ip {
+                return ws_connect_once(&ip, domain, path, timeout, secure).await;
+            }
+        }
+        DnsLookupDecision::Proceed { is_half_open_probe } => {
+            let mut guard = DnsProbeGuard::new(epoch, is_half_open_probe);
+            match ws_connect_once(domain, domain, path, timeout, secure).await {
+                Err(error @ WsError::Dns(_)) => {
+                    let sys_kind = DnsErrorKind::classify_error_message(&error.compact());
+                    match resolve_doh_classified(domain).await {
+                        Ok(ip) => {
+                            guard.disarm();
+                            return ws_connect_once(&ip, domain, path, timeout, secure).await;
+                        }
+                        Err(doh_kind) => {
+                            guard.disarm();
+                            DNS_STATE.lock().record_failure(epoch, domain, doh_kind, Instant::now());
+                            crate::trace::event(
+                                "dns_failed",
+                                format_args!(
+                                    "sys={} doh={} secure={secure}",
+                                    sys_kind.as_str(),
+                                    doh_kind.as_str()
+                                ),
+                            );
+                            return Err(WsError::Dns(std::io::Error::other(format!(
+                                "sys={} doh={}",
+                                sys_kind.as_str(),
+                                doh_kind.as_str()
+                            ))));
+                        }
+                    }
+                }
+                result => {
+                    guard.disarm();
+                    // System DNS resolved (whether TCP/TLS succeeded or failed later).
+                    DNS_STATE.lock().record_success(epoch, domain, None, Instant::now());
+                    return result;
+                }
+            }
+        }
     }
+    ws_connect_once(domain, domain, path, timeout, secure).await
 }
 
 // активный домен set/save
@@ -681,5 +1045,157 @@ mod rate_limit_tests {
         clear_cfproxy_429_cooldown(old, domain);
         assert!(cfproxy_429_cooldown_remaining(current, domain) > Duration::ZERO);
         clear_cfproxy_429_cooldown(current, domain);
+    }
+
+    #[test]
+    fn dns_outage_bounds_reconnect_storm_and_recovers_within_30s_without_restart() {
+        let mut dns = DnsRecoveryState::default();
+        let wifi_epoch = (10u64 << 3) | 1;
+        let start = Instant::now();
+
+        // Phase 1: Healthy initial resolution on validated Wi-Fi.
+        assert_eq!(
+            dns.begin_lookup(wifi_epoch, "kws1.cf1.example", start).0,
+            DnsLookupDecision::Proceed { is_half_open_probe: false }
+        );
+        dns.record_success(wifi_epoch, "kws1.cf1.example", Some("198.51.100.10"), start);
+        assert_eq!(
+            dns.begin_lookup(wifi_epoch, "kws1.cf1.example", start + Duration::from_secs(1)),
+            (DnsLookupDecision::CachedIp, Some("198.51.100.10".to_string()))
+        );
+
+        // Phase 2: Cache expires -> DNS outage hits across multiple CF domains with 500 rapid inits.
+        let outage_start = start + DNS_POSITIVE_TTL + Duration::from_secs(1);
+        let domains = [
+            "kws1.cf1.example",
+            "kws1.cf2.example",
+            "kws5.cf1.example",
+            "kws5.cf2.example",
+            "kws2.cf3.example",
+        ];
+        let mut actual_lookups = 0usize;
+        let mut cooled_skips = 0usize;
+        for i in 0..500usize {
+            let domain = domains[i % domains.len()];
+            let now = outage_start + Duration::from_millis(i as u64 * 2);
+            match dns.begin_lookup(wifi_epoch, domain, now).0 {
+                DnsLookupDecision::Proceed { .. } => {
+                    actual_lookups += 1;
+                    let kind = match i % 3 {
+                        0 => DnsErrorKind::ServFail,
+                        1 => DnsErrorKind::Timeout,
+                        _ => DnsErrorKind::NxDomain,
+                    };
+                    dns.record_failure(wifi_epoch, domain, kind, now);
+                }
+                DnsLookupDecision::Cooldown(_) => {
+                    cooled_skips += 1;
+                }
+                DnsLookupDecision::CachedIp => panic!("stale positive cache should have expired"),
+            }
+        }
+        assert_eq!(actual_lookups, usize::from(DNS_OUTAGE_THRESHOLD));
+        assert_eq!(cooled_skips, 500 - actual_lookups);
+        assert!(dns.negative.len() <= DNS_CACHE_MAX_ENTRIES);
+
+        // Prolonged 120s outage with 600 bursts keeps half-open probes strictly bounded.
+        let mut prolonged_probes = 0usize;
+        for sec in 1..=120u64 {
+            let now = outage_start + Duration::from_secs(sec);
+            for d in &domains {
+                if let DnsLookupDecision::Proceed { is_half_open_probe } =
+                    dns.begin_lookup(wifi_epoch, d, now).0
+                {
+                    assert!(is_half_open_probe);
+                    prolonged_probes += 1;
+                    assert_eq!(
+                        dns.begin_lookup(wifi_epoch, d, now).0,
+                        DnsLookupDecision::Cooldown(DnsErrorKind::NegativeCached)
+                    );
+                    dns.record_failure(wifi_epoch, d, DnsErrorKind::Timeout, now);
+                }
+            }
+        }
+        assert!(
+            prolonged_probes <= 15,
+            "prolonged 120s outage must bound half-open probes, got {prolonged_probes}"
+        );
+
+        // Phase 3: DNS recovers at t = outage_start + 125s (same Wi-Fi epoch, NO restart).
+        let recovery_time = outage_start + Duration::from_secs(125);
+        let mut recovered_at = None;
+        for offset in 0..=30u64 {
+            let now = recovery_time + Duration::from_secs(offset);
+            if let DnsLookupDecision::Proceed { .. } =
+                dns.begin_lookup(wifi_epoch, "kws1.cf1.example", now).0
+            {
+                dns.record_success(wifi_epoch, "kws1.cf1.example", Some("198.51.100.20"), now);
+                recovered_at = Some(offset);
+                break;
+            }
+        }
+        let elapsed_recovery = recovered_at.expect("DNS must recover automatically within 30s");
+        assert!(
+            elapsed_recovery <= 15,
+            "expected recovery within 15s max backoff, got {elapsed_recovery}s"
+        );
+        assert_eq!(
+            dns.begin_lookup(
+                wifi_epoch,
+                "kws5.cf2.example",
+                recovery_time + Duration::from_secs(elapsed_recovery)
+            )
+            .0,
+            DnsLookupDecision::Proceed { is_half_open_probe: false }
+        );
+
+        // Phase 4: Cross-epoch isolation & cancellation releasing probe permit.
+        let next_epoch = (11u64 << 3) | 2;
+        dns.prune(next_epoch, recovery_time + Duration::from_secs(31));
+        assert!(dns.positive.is_empty());
+        assert!(dns.negative.is_empty());
+        let t2 = recovery_time + Duration::from_secs(32);
+        for i in 0..DNS_OUTAGE_THRESHOLD {
+            dns.record_failure(
+                next_epoch,
+                &format!("d{i}.example"),
+                DnsErrorKind::SystemResolver,
+                t2,
+            );
+        }
+        let probe_t = t2 + Duration::from_secs(20);
+        assert_eq!(
+            dns.begin_lookup(next_epoch, "d0.example", probe_t).0,
+            DnsLookupDecision::Proceed { is_half_open_probe: true }
+        );
+        dns.release_probe(next_epoch);
+        assert_eq!(
+            dns.begin_lookup(next_epoch, "d0.example", probe_t).0,
+            DnsLookupDecision::Proceed { is_half_open_probe: true }
+        );
+    }
+
+    #[test]
+    fn dns_error_classification_distinguishes_nxdomain_servfail_timeout_and_system() {
+        assert_eq!(
+            DnsErrorKind::classify_error_message("failed to lookup: NXDOMAIN"),
+            DnsErrorKind::NxDomain
+        );
+        assert_eq!(
+            DnsErrorKind::classify_error_message("No such host is known"),
+            DnsErrorKind::NxDomain
+        );
+        assert_eq!(
+            DnsErrorKind::classify_error_message("SERVFAIL temporary failure"),
+            DnsErrorKind::ServFail
+        );
+        assert_eq!(
+            DnsErrorKind::classify_error_message("dns lookup timed out"),
+            DnsErrorKind::Timeout
+        );
+        assert_eq!(
+            DnsErrorKind::classify_error_message("unknown os resolver error"),
+            DnsErrorKind::SystemResolver
+        );
     }
 }
