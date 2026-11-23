@@ -186,6 +186,10 @@ fn unix_time() -> u64 {
         .as_secs()
 }
 
+pub(crate) fn unix_time_for_probe() -> u64 {
+    unix_time()
+}
+
 fn read_hints(path: &std::path::Path, now: u64) -> Vec<Hint> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -324,6 +328,7 @@ pub(crate) struct Manager {
     family: HashMap<BreakerKey, Family>,
     next_breaker_generation: u64,
     exhausted: HashMap<Scope, ExhaustedEntry>,
+    wifi_tls_probe_at: HashMap<Scope, Instant>,
 }
 
 impl Default for Manager {
@@ -342,6 +347,7 @@ impl Default for Manager {
             family: HashMap::new(),
             next_breaker_generation: 1,
             exhausted: HashMap::new(),
+            wifi_tls_probe_at: HashMap::new(),
             ..Self::with_policy(Policy::default())
         }
     }
@@ -361,6 +367,7 @@ impl Manager {
             family: HashMap::new(),
             next_breaker_generation: 1,
             exhausted: HashMap::new(),
+            wifi_tls_probe_at: HashMap::new(),
         }
     }
 
@@ -390,25 +397,46 @@ impl Manager {
         if !automatic {
             return;
         }
+        let net_kind = crate::trace::NetworkKind::from_epoch(scope.epoch);
+        let wifi_ws80_opt_in = net_kind == crate::trace::NetworkKind::Wifi
+            && crate::config::CF_WS80_WIFI.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(first) = candidates.iter().position(|candidate| candidate.kind == Route::CfWss) {
             let count = candidates[first..].iter()
                 .take_while(|candidate| candidate.kind == Route::CfWss)
                 .count();
             candidates[first..first + count].sort_by_cached_key(|candidate| {
-                // Share CF domain discovery and latency across DCs and main/media roles
-                // on the same network epoch while keeping per-DC MTProto health separate.
                 let mut usable = false;
                 let mut degraded = false;
                 let mut best_latency_ms = u32::MAX;
                 let mut last_attempt: Option<Instant> = None;
                 let domain_key = Self::cf_domain_key(candidate);
                 for ((key, seen), state) in &self.health {
-                    if key.epoch == scope.epoch
+                    // On Wi-Fi, never sum successes of different DCs into one
+                    // availability signal: require same epoch and same DC.
+                    let scope_match = if net_kind == crate::trace::NetworkKind::Wifi {
+                        key.epoch == scope.epoch
+                            && key.dc.dc == scope.dc.dc
+                            && key.dc.is_test == scope.dc.is_test
+                    } else {
+                        key.epoch == scope.epoch
+                    };
+                    if scope_match
                         && seen.kind == Route::CfWss
                         && Self::cf_domain_key(seen) == domain_key
                         && seen.secure == candidate.secure
                     {
-                        if (state.verified || state.response) && !state.probation {
+                        // For plaintext WS/80, only confirmed MTProto protocol responses
+                        // (never TCP connect or HTTP 101 alone) establish usability.
+                        let confirmed = if candidate.secure {
+                            state.verified || state.response
+                        } else {
+                            state.response
+                        };
+                        if confirmed
+                            && !state.probation
+                            && now.saturating_duration_since(state.updated)
+                                <= self.policy.preference_ttl
+                        {
                             usable = true;
                             if let Some(ms) = state.latency_ms {
                                 best_latency_ms = best_latency_ms.min(ms);
@@ -422,6 +450,24 @@ impl Manager {
                 (!usable, !usable && degraded, best_latency_ms, last_attempt)
             });
         }
+
+        // Wi-Fi opt-in WS/80 priority:
+        // When the user explicitly opted into Wi-Fi WS/80, and TLS/443 is known-failing
+        // for THIS EXACT (epoch, signed DC, role, test), prioritize a freshly confirmed
+        // WS/80 candidate for THIS EXACT scope ahead of failing TLS/443 so warm
+        // connections avoid repeating ~5-6s TLS timeouts.
+        // Never sums across different DCs, never carries across network epochs, and
+        // never disables TLS for DirectWss or HTTP/2.
+        if wifi_ws80_opt_in && self.scope_tls_failing(scope, now) {
+            if let Some(ws80_idx) = candidates
+                .iter()
+                .position(|candidate| self.has_fresh_scope_ws80_proof(scope, candidate, now))
+            {
+                candidates[..=ws80_idx].rotate_right(1);
+                return;
+            }
+        }
+
         let identity = network_identity(scope.epoch);
         let hint_host = self
             .hints
@@ -460,7 +506,7 @@ impl Manager {
                     .map_or(0, |previous| previous + 1);
                 candidates[first..=index].rotate_right(1);
             }
-        } else if direct_degraded {
+        } else if direct_degraded && net_kind != crate::trace::NetworkKind::Wifi {
             // Even for a newly contacted DC or media role on a cellular network where
             // DirectWss is already known failing, try a proven healthy CF domain first.
             if let Some(cf_idx) = candidates.iter().position(|candidate| {
@@ -469,6 +515,85 @@ impl Manager {
                 candidates[..=cf_idx].rotate_right(1);
             }
         }
+    }
+
+    /// True when TLS/443 routes (`DirectWss` or secure `CfWss`/`WorkerWss`) for this
+    /// exact `(epoch, signed DC, role, test)` have failed and no TLS/443 route for this
+    /// scope is currently confirmed healthy.
+    fn scope_tls_failing(&self, scope: Scope, now: Instant) -> bool {
+        let mut any_tls_failed = false;
+        for ((key, candidate), state) in &self.health {
+            if *key != scope || !candidate.secure {
+                continue;
+            }
+            if state.response
+                && !state.probation
+                && now.saturating_duration_since(state.updated) <= self.policy.preference_ttl
+            {
+                return false;
+            }
+            if state.failures > 0
+                || state.probation
+                || state.cooldown.is_some_and(|until| until > now)
+            {
+                any_tls_failed = true;
+            }
+        }
+        any_tls_failed
+    }
+
+    /// True when this exact `(scope, candidate)` is an unencrypted WS/80 route with a
+    /// fresh confirmed MTProto `ProtocolResponse` (never TCP connect or HTTP 101 alone).
+    fn has_fresh_scope_ws80_proof(&self, scope: Scope, candidate: &Candidate, now: Instant) -> bool {
+        if candidate.secure || !matches!(candidate.kind, Route::CfWss | Route::WorkerWss) {
+            return false;
+        }
+        self.health.get(&(scope, candidate.clone())).is_some_and(|state| {
+            state.response
+                && !state.probation
+                && now.saturating_duration_since(state.updated) <= self.policy.preference_ttl
+        })
+    }
+
+    /// Periodically selects one bounded TLS/443 candidate for a background safe probe
+    /// when Wi-Fi WS/80 opt-in is actively bypassing failing TLS/443 for this scope.
+    /// Returns `None` if probing is not due, not on Wi-Fi opt-in, or TLS is already healthy.
+    pub(crate) fn take_wifi_tls_probe_candidate(
+        &mut self,
+        scope: Scope,
+        candidates: &[Candidate],
+        now: Instant,
+    ) -> Option<Candidate> {
+        const WIFI_TLS_PROBE_INTERVAL: Duration = Duration::from_secs(120);
+        if crate::trace::NetworkKind::from_epoch(scope.epoch) != crate::trace::NetworkKind::Wifi
+            || !crate::config::CF_WS80_WIFI.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        self.wifi_tls_probe_at.retain(|k, _| k.epoch == scope.epoch);
+        if !self.scope_tls_failing(scope, now) {
+            return None;
+        }
+        if self
+            .wifi_tls_probe_at
+            .get(&scope)
+            .is_some_and(|last| now.saturating_duration_since(*last) < WIFI_TLS_PROBE_INTERVAL)
+        {
+            return None;
+        }
+        let tls_candidate = candidates
+            .iter()
+            .find(|c| {
+                c.secure
+                    && matches!(c.kind, Route::DirectWss | Route::CfWss)
+                    && self
+                        .health
+                        .get(&(scope, (*c).clone()))
+                        .is_none_or(|h| !h.probing)
+            })?
+            .clone();
+        self.wifi_tls_probe_at.insert(scope, now);
+        Some(tls_candidate)
     }
 
     fn cf_domain_key(candidate: &Candidate) -> &str {
@@ -2228,5 +2353,71 @@ mod tests {
         }
         m.prune_breakers(epoch, after + Duration::from_secs(3600));
         assert_eq!(m.family.len(), 0);
+    }
+
+    #[test]
+    fn wifi_ws80_opt_in_prioritizes_exact_scope_verified_route_without_cross_dc_or_epoch_leak() {
+        let now = Instant::now();
+        let wifi_epoch1 = (31u64 << 3) | 1; // Wi-Fi epoch 1
+        let wifi_epoch2 = (32u64 << 3) | 1; // Wi-Fi epoch 2 (new network)
+        let dc2_main = Scope { epoch: wifi_epoch1, dc: DcKey::new(2, false, false) };
+        let dc4_main = Scope { epoch: wifi_epoch1, dc: DcKey::new(4, false, false) };
+        let dc2_epoch2 = Scope { epoch: wifi_epoch2, dc: DcKey::new(2, false, false) };
+
+        let direct2 = route(Route::DirectWss, "kws2.web.telegram.org");
+        let cf_tls2 = Candidate::new(Route::CfWss, "kws2.fast.example".into(), "fast.example".into(), true);
+        let cf_ws80_2 = Candidate::new(Route::CfWss, "kws2.fast.example".into(), "fast.example".into(), false);
+        let direct4 = route(Route::DirectWss, "kws4.web.telegram.org");
+        let cf_ws80_4 = Candidate::new(Route::CfWss, "kws4.fast.example".into(), "fast.example".into(), false);
+
+        let mut routes = manager();
+        let prev = crate::config::CF_WS80_WIFI.swap(false, std::sync::atomic::Ordering::Relaxed);
+
+        // TLS/443 fails on DC2; WS/80 gets only Reachable (HTTP 101 / TCP) — NOT ProtocolResponse.
+        let _ = routes.start(dc2_main, &direct2, now).unwrap();
+        routes.record(dc2_main, &direct2, Evidence::ResponseTimeout, None, now);
+        let _ = routes.start(dc2_main, &cf_tls2, now).unwrap();
+        routes.record(dc2_main, &cf_tls2, Evidence::ResponseTimeout, None, now);
+        let _ = routes.start(dc2_main, &cf_ws80_2, now).unwrap();
+        routes.record(dc2_main, &cf_ws80_2, Evidence::Reachable, None, now);
+
+        // With opt-in OFF: DirectWss stays first.
+        let mut cands = vec![direct2.clone(), cf_tls2.clone(), cf_ws80_2.clone()];
+        routes.order(dc2_main, &mut cands, now, true);
+        assert_eq!(cands[0], direct2);
+
+        // With opt-in ON, Reachable alone (no MTProto ProtocolResponse) MUST NOT promote WS/80.
+        crate::config::CF_WS80_WIFI.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut cands = vec![direct2.clone(), cf_tls2.clone(), cf_ws80_2.clone()];
+        routes.order(dc2_main, &mut cands, now, true);
+        assert_eq!(cands[0], direct2);
+
+        // Now record a real MTProto ProtocolResponse on DC2 WS/80.
+        routes.record(dc2_main, &cf_ws80_2, Evidence::ProtocolResponse, None, now);
+
+        // Warm DC2 connection immediately prioritizes verified WS/80 ahead of failing TLS/443.
+        let mut cands = vec![direct2.clone(), cf_tls2.clone(), cf_ws80_2.clone()];
+        routes.order(dc2_main, &mut cands, now + Duration::from_secs(1), true);
+        assert_eq!(cands[0], cf_ws80_2);
+
+        // DC4 (different DC, untested) MUST NOT inherit DC2's WS/80 priority on Wi-Fi!
+        let mut cands_dc4 = vec![direct4.clone(), cf_ws80_4.clone()];
+        routes.order(dc4_main, &mut cands_dc4, now + Duration::from_secs(1), true);
+        assert_eq!(cands_dc4[0], direct4);
+
+        // Periodic bounded TLS probe returns DirectWss once, then rate-limits for 120s.
+        let probe1 = routes.take_wifi_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(1));
+        assert_eq!(probe1, Some(direct2.clone()));
+        let probe2 = routes.take_wifi_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(30));
+        assert_eq!(probe2, None);
+        let probe3 = routes.take_wifi_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(125));
+        assert_eq!(probe3, Some(direct2.clone()));
+
+        // New Wi-Fi epoch MUST NOT carry WS/80 preference across network change.
+        let mut cands_e2 = vec![direct2.clone(), cf_tls2.clone(), cf_ws80_2.clone()];
+        routes.order(dc2_epoch2, &mut cands_e2, now + Duration::from_secs(2), true);
+        assert_eq!(cands_e2[0], direct2);
+
+        crate::config::CF_WS80_WIFI.store(prev, std::sync::atomic::Ordering::Relaxed);
     }
 }

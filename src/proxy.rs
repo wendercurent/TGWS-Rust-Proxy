@@ -1183,6 +1183,227 @@ async fn acquire_candidate(
     }
 }
 
+/// Validates a complete unencrypted MTProto Intermediate `resPQ#05162463` frame.
+/// Never accepts truncated prefixes, wrong constructors/nonces, invalid TL lengths,
+/// transport errors (`raw_len == 4`), or trailing bytes.
+pub(crate) fn reply_is_res_pq(reply: &[u8], nonce: &[u8; 16]) -> bool {
+    if reply.len() < 80 {
+        return false;
+    }
+    let raw_len = LittleEndian::read_u32(&reply[0..4]);
+    if (raw_len & 0x8000_0000) != 0 || raw_len == 4 {
+        return false;
+    }
+    let frame_len = raw_len as usize;
+    if frame_len < 76 || frame_len % 4 != 0 || reply.len() != 4 + frame_len {
+        return false;
+    }
+    // Unencrypted MTProto header: auth_key_id == 0, non-zero message_id, exact message_data_length.
+    if reply[4..12] != [0; 8] {
+        return false;
+    }
+    if LittleEndian::read_u64(&reply[12..20]) == 0 {
+        return false;
+    }
+    let msg_len = LittleEndian::read_u32(&reply[20..24]) as usize;
+    if msg_len != frame_len - 20 || msg_len % 4 != 0 {
+        return false;
+    }
+    // resPQ#05162463 nonce:int128 server_nonce:int128 pq:string server_public_key_fingerprints:Vector<long>
+    if LittleEndian::read_u32(&reply[24..28]) != 0x05162463 {
+        return false;
+    }
+    if &reply[28..44] != nonce {
+        return false;
+    }
+    // server_nonce occupies [44..60]. Parse TL string `pq` starting at offset 60.
+    let mut pos = 60usize;
+    let Some(&first) = reply.get(pos) else {
+        return false;
+    };
+    let (header_len, pq_len) = if first < 254 {
+        (1usize, first as usize)
+    } else if first == 254 {
+        if pos + 4 > reply.len() {
+            return false;
+        }
+        let len = u32::from_le_bytes([reply[pos + 1], reply[pos + 2], reply[pos + 3], 0]) as usize;
+        if len < 254 {
+            return false;
+        }
+        (4usize, len)
+    } else {
+        return false;
+    };
+    if pq_len == 0 || pq_len > 64 {
+        return false;
+    }
+    let Some(data_end) = pos.checked_add(header_len).and_then(|s| s.checked_add(pq_len)) else {
+        return false;
+    };
+    let pad = (4 - ((header_len + pq_len) % 4)) % 4;
+    let Some(next_pos) = data_end.checked_add(pad) else {
+        return false;
+    };
+    if next_pos > reply.len() || reply[data_end..next_pos].iter().any(|&b| b != 0) {
+        return false;
+    }
+    pos = next_pos;
+
+    // Parse TL Vector<long> server_public_key_fingerprints.
+    if pos + 8 > reply.len() {
+        return false;
+    }
+    if LittleEndian::read_u32(&reply[pos..pos + 4]) != 0x1cb5c415 {
+        return false;
+    }
+    let count = LittleEndian::read_u32(&reply[pos + 4..pos + 8]) as usize;
+    if count == 0 || count > 64 {
+        return false;
+    }
+    let Some(end) = (pos + 8).checked_add(count.saturating_mul(8)) else {
+        return false;
+    };
+    end == reply.len()
+}
+
+/// Detached, bounded, cancellation-aware background TLS/443 probe triggered periodically
+/// while Wi-Fi WS/80 opt-in is serving a scope whose TLS/443 previously failed.
+/// Only promotes TLS/443 on a complete validated MTProto `resPQ` response.
+async fn run_background_wifi_tls_probe(
+    pools: Arc<ProxyPools>,
+    scope: Scope,
+    candidate: Candidate,
+    ws_path: &'static str,
+    cancel_token: CancellationToken,
+) {
+    if !candidate.secure || scope.epoch != trace::network() {
+        return;
+    }
+    let mut route_use = match RouteUse::start(&pools.routes, scope, &candidate) {
+        Ok(ru) => ru,
+        Err(_) => return,
+    };
+    let acquired = tokio::select! {
+        _ = cancel_token.cancelled() => return,
+        _ = trace::network_changed(scope.epoch) => return,
+        res = tokio::time::timeout(Duration::from_secs(6), acquire_candidate(&pools, scope, &candidate, ws_path)) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => {
+                    route_use.observe_connect_failure(crate::routing::FailureClass::Timeout);
+                    return;
+                }
+            }
+        }
+    };
+    let ws = match acquired {
+        Ok(Upstream::WebSocket(ws)) if ws.secure && ws.network == scope.epoch => ws,
+        Ok(_) => return,
+        Err(err) => {
+            route_use.observe_connect_failure(connect_failure_class(&err));
+            return;
+        }
+    };
+    let peer = ws.peer;
+    route_use.observe(Evidence::TransportVerified, peer);
+
+    // Build an unauthenticated MTProto Intermediate obfuscated2 init + req_pq_multi.
+    let mut init = [0u8; 64];
+    loop {
+        rand::thread_rng().fill_bytes(&mut init);
+        let first4 = &init[..4];
+        if init[0] == 0xef
+            || first4 == b"HEAD"
+            || first4 == b"POST"
+            || first4 == b"GET "
+            || first4 == b"OPTI"
+            || first4 == [0xee, 0xee, 0xee, 0xee]
+            || first4 == [0xdd, 0xdd, 0xdd, 0xdd]
+            || first4 == [0x16, 0x03, 0x01, 0x02]
+            || init[4..8] == [0, 0, 0, 0]
+        {
+            continue;
+        }
+        break;
+    }
+    init[56..60].copy_from_slice(&[0xee, 0xee, 0xee, 0xee]);
+    let raw_dc = if scope.dc.is_media != 0 {
+        -scope.dc.dc
+    } else {
+        scope.dc.dc
+    };
+    init[60..62].copy_from_slice(&(raw_dc as i16).to_le_bytes());
+
+    let mut enc = new_aes_ctr(&init[8..40], &init[40..56]);
+    let mut rev = [0u8; 48];
+    for i in 0..48 {
+        rev[i] = init[8 + 47 - i];
+    }
+    let mut dec = new_aes_ctr(&rev[..32], &rev[32..]);
+
+    let mut wire_init = init;
+    enc.xor(&mut wire_init);
+    wire_init[..56].copy_from_slice(&init[..56]);
+
+    let mut nonce = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let mut req = Vec::with_capacity(44);
+    req.extend_from_slice(&40u32.to_le_bytes()); // frame len
+    req.extend_from_slice(&[0u8; 8]); // auth_key_id = 0
+    let msg_id = (crate::routing::unix_time_for_probe().max(1) << 32) & !3u64;
+    req.extend_from_slice(&msg_id.to_le_bytes());
+    req.extend_from_slice(&20u32.to_le_bytes()); // message_data_length
+    req.extend_from_slice(&0xbe7e8ef1u32.to_le_bytes()); // req_pq_multi
+    req.extend_from_slice(&nonce);
+    enc.xor(&mut req);
+
+    let mut payload = Vec::with_capacity(64 + req.len());
+    payload.extend_from_slice(&wire_init);
+    payload.extend_from_slice(&req);
+
+    if ws.send(&payload).await.is_err() {
+        route_use.observe(Evidence::PeerFailure, peer);
+        return;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut buf = Vec::new();
+    let ok = loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remain.is_zero() {
+            break false;
+        }
+        let chunk = tokio::select! {
+            _ = cancel_token.cancelled() => return,
+            _ = trace::network_changed(scope.epoch) => return,
+            res = tokio::time::timeout(remain, ws.recv()) => match res {
+                Ok(Ok(data)) => data,
+                _ => break false,
+            }
+        };
+        let mut plain = chunk;
+        dec.xor(&mut plain);
+        buf.extend_from_slice(&plain);
+        if buf.len() >= 4 {
+            let raw_len = LittleEndian::read_u32(&buf[0..4]);
+            if (raw_len & 0x8000_0000) != 0 || raw_len == 4 || raw_len > 4096 {
+                break false;
+            }
+            let total = 4 + raw_len as usize;
+            if buf.len() >= total {
+                break reply_is_res_pq(&buf[..total], &nonce);
+            }
+        }
+    };
+    let _ = ws.close().await;
+    if ok {
+        route_use.observe(Evidence::ProtocolResponse, peer);
+    } else {
+        route_use.observe(Evidence::ResponseTimeout, peer);
+    }
+}
+
 fn route_candidates(scope: Scope) -> Vec<Candidate> {
     let dc_key = scope.dc;
     let dc = dc_key.dc;
@@ -1437,7 +1658,7 @@ fn relay_init(proto_tag: [u8; 4], dc_idx: i16) -> ([u8; 64], TrackedStream, Trac
 /// Ядро обслуживания соединения: 64-байтный handshake → маршрут → bridge.
 /// Generic над транспортом (TcpStream-halves или FakeTLS-duplex-halves).
 async fn serve_core<R, W>(
-    pools: &ProxyPools,
+    pools: &Arc<ProxyPools>,
     mut conn_read: R,
     mut conn_write: W,
     label: String,
@@ -1728,6 +1949,8 @@ async fn serve_core<R, W>(
                         STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
                     }
                     let probe_timeout = Some(FIRST_RESPONSE_TIMEOUT);
+                    let bg_cancel = cancel_token.clone();
+                    let bg_pools_handle = Arc::clone(pools);
                     bridge_ws(conn_read, conn_write, ws, label, dc, is_media, splitter,
                         clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token, probe_timeout,
                         |evidence| {
@@ -1743,6 +1966,30 @@ async fn serve_core<R, W>(
                                             pool.clear_refill_failure(scope.epoch, slot).await;
                                             pool.schedule_refill(slot, target, vec![host], MAX_POOL_SIZE as usize).await;
                                         }
+                                    });
+                                }
+                            } else if evidence == Evidence::ProtocolResponse
+                                && !candidate.secure
+                                && matches!(candidate.kind, Route::CfWss | Route::WorkerWss)
+                                && scope.epoch == trace::network()
+                            {
+                                let tls_probe = pools.routes.lock().take_wifi_tls_probe_candidate(
+                                    scope,
+                                    &candidates,
+                                    Instant::now(),
+                                );
+                                if let Some(tls_candidate) = tls_probe {
+                                    let bg_pools = Arc::clone(&bg_pools_handle);
+                                    let bg_cancel = bg_cancel.clone();
+                                    tokio::spawn(async move {
+                                        run_background_wifi_tls_probe(
+                                            bg_pools,
+                                            scope,
+                                            tls_candidate,
+                                            ws_path,
+                                            bg_cancel,
+                                        )
+                                        .await;
                                     });
                                 }
                             }
@@ -2121,86 +2368,7 @@ mod route_policy_tests {
         frame
     }
 
-    pub(super) fn reply_is_res_pq(reply: &[u8], nonce: &[u8; 16]) -> bool {
-        if reply.len() < 80 {
-            return false;
-        }
-        let raw_len = LittleEndian::read_u32(&reply[0..4]);
-        if (raw_len & 0x8000_0000) != 0 || raw_len == 4 {
-            return false;
-        }
-        let frame_len = raw_len as usize;
-        if frame_len < 76 || frame_len % 4 != 0 || reply.len() != 4 + frame_len {
-            return false;
-        }
-        // Unencrypted MTProto header: auth_key_id == 0, non-zero message_id, exact message_data_length.
-        if reply[4..12] != [0; 8] {
-            return false;
-        }
-        if LittleEndian::read_u64(&reply[12..20]) == 0 {
-            return false;
-        }
-        let msg_len = LittleEndian::read_u32(&reply[20..24]) as usize;
-        if msg_len != frame_len - 20 || msg_len % 4 != 0 {
-            return false;
-        }
-        // resPQ#05162463 nonce:int128 server_nonce:int128 pq:string server_public_key_fingerprints:Vector<long>
-        if LittleEndian::read_u32(&reply[24..28]) != 0x05162463 {
-            return false;
-        }
-        if &reply[28..44] != nonce {
-            return false;
-        }
-        // server_nonce occupies [44..60]. Parse TL string `pq` starting at offset 60.
-        let mut pos = 60usize;
-        let Some(&first) = reply.get(pos) else {
-            return false;
-        };
-        let (header_len, pq_len) = if first < 254 {
-            (1usize, first as usize)
-        } else if first == 254 {
-            if pos + 4 > reply.len() {
-                return false;
-            }
-            let len = u32::from_le_bytes([reply[pos + 1], reply[pos + 2], reply[pos + 3], 0]) as usize;
-            if len < 254 {
-                return false;
-            }
-            (4usize, len)
-        } else {
-            return false;
-        };
-        if pq_len == 0 || pq_len > 64 {
-            return false;
-        }
-        let Some(data_end) = pos.checked_add(header_len).and_then(|s| s.checked_add(pq_len)) else {
-            return false;
-        };
-        let pad = (4 - ((header_len + pq_len) % 4)) % 4;
-        let Some(next_pos) = data_end.checked_add(pad) else {
-            return false;
-        };
-        if next_pos > reply.len() || reply[data_end..next_pos].iter().any(|&b| b != 0) {
-            return false;
-        }
-        pos = next_pos;
-
-        // Parse TL Vector<long> server_public_key_fingerprints.
-        if pos + 8 > reply.len() {
-            return false;
-        }
-        if LittleEndian::read_u32(&reply[pos..pos + 4]) != 0x1cb5c415 {
-            return false;
-        }
-        let count = LittleEndian::read_u32(&reply[pos + 4..pos + 8]) as usize;
-        if count == 0 || count > 64 {
-            return false;
-        }
-        let Some(end) = (pos + 8).checked_add(count.saturating_mul(8)) else {
-            return false;
-        };
-        end == reply.len()
-    }
+    pub(super) use super::reply_is_res_pq;
 
     async fn read_full_intermediate_frame_tcp(
         socket: &mut TcpStream,
@@ -3388,6 +3556,223 @@ mod route_policy_tests {
         crate::config::CF_WS80_WIFI.store(prev_wifi, Ordering::Relaxed);
         crate::cf_h2::CF_H2_MEDIA_ENABLED.store(prev_h2, Ordering::Relaxed);
         crate::config::CFPROXY_ENABLED.store(prev_cf, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn wifi_ws80_cold_tls_timeout_then_warm_priority_returns_full_res_pq() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let prev_wifi = crate::config::CF_WS80_WIFI.swap(true, Ordering::Relaxed);
+        let wifi_epoch = trace::change_network(1, 7701, true);
+        let scope = Scope { epoch: wifi_epoch, dc: DcKey::new(2, false, false) };
+
+        // Stub 1: stalling TLS/443 listener (simulates TLS timeout on Wi-Fi).
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let tls_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tls_attempts_srv = tls_attempts.clone();
+        let tls_task = tokio::spawn(async move {
+            loop {
+                let Ok((_sock, _)) = tls_listener.accept().await else { break };
+                tls_attempts_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        // Stub 2: plain WS/80 listener that upgrades HTTP 101 and answers MTProto req_pq_multi
+        // with a full valid Intermediate resPQ frame.
+        let ws80_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws80_addr = ws80_listener.local_addr().unwrap();
+        let ws80_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = ws80_listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 2048];
+                    let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let key = req_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("Sec-WebSocket-Key").then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let accept = crate::ws::expected_ws_accept(&key);
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    if stream.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Read masked client binary WS frame containing 64-byte obfuscated2 init + 44-byte req_pq_multi.
+                    let mut hdr = [0u8; 2];
+                    if stream.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let masked = (hdr[1] & 0x80) != 0;
+                    let len7 = (hdr[1] & 0x7f) as usize;
+                    let payload_len = if len7 == 126 {
+                        let mut b = [0u8; 2];
+                        if stream.read_exact(&mut b).await.is_err() { return; }
+                        u16::from_be_bytes(b) as usize
+                    } else {
+                        len7
+                    };
+                    let mut mask = [0u8; 4];
+                    if masked && stream.read_exact(&mut mask).await.is_err() {
+                        return;
+                    }
+                    let mut payload = vec![0u8; payload_len];
+                    if stream.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    if masked {
+                        for (i, b) in payload.iter_mut().enumerate() {
+                            *b ^= mask[i % 4];
+                        }
+                    }
+                    if payload.len() < 64 + 44 {
+                        return;
+                    }
+                    let init = &payload[..64];
+                    let mut dec = new_aes_ctr(&init[8..40], &init[40..56]);
+                    let mut skip = [0u8; 64];
+                    dec.xor(&mut skip);
+                    let mut req_plain = payload[64..].to_vec();
+                    dec.xor(&mut req_plain);
+                    let mut nonce = [0u8; 16];
+                    nonce.copy_from_slice(&req_plain[28..44]);
+
+                    let mut rev = [0u8; 48];
+                    for i in 0..48 {
+                        rev[i] = init[8 + 47 - i];
+                    }
+                    let mut enc = new_aes_ctr(&rev[..32], &rev[32..]);
+                    let mut reply = build_valid_res_pq_frame(&nonce);
+                    enc.xor(&mut reply);
+
+                    // Write unmasked server binary WS frame.
+                    let mut frame = Vec::with_capacity(4 + reply.len());
+                    frame.push(0x82);
+                    if reply.len() < 126 {
+                        frame.push(reply.len() as u8);
+                    } else {
+                        frame.push(126);
+                        frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                    }
+                    frame.extend_from_slice(&reply);
+                    let _ = stream.write_all(&frame).await;
+                });
+            }
+        });
+
+        let routes = parking_lot::Mutex::new(crate::routing::Manager::default());
+        let tls_cand = Candidate::new(Route::CfWss, "kws2.test.example".into(), "test.example".into(), true);
+        let ws80_cand = Candidate::new(Route::CfWss, "kws2.test.example".into(), "test.example".into(), false);
+
+        async fn run_one_session(
+            routes: &parking_lot::Mutex<crate::routing::Manager>,
+            scope: Scope,
+            base_candidates: &[Candidate],
+            tls_addr: std::net::SocketAddr,
+            ws80_addr: std::net::SocketAddr,
+        ) -> (bool, Duration) {
+            let started = Instant::now();
+            let mut candidates = base_candidates.to_vec();
+            routes.lock().order(scope, &mut candidates, Instant::now(), true);
+
+            for cand in &candidates {
+                let mut ru = match RouteUse::start(routes, scope, cand) {
+                    Ok(ru) => ru,
+                    Err(_) => continue,
+                };
+                if cand.secure {
+                    // Simulate TLS handshake timeout (250ms in deterministic unit test).
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        async {
+                            if let Ok(mut s) = TcpStream::connect(tls_addr).await {
+                                let mut b = [0u8; 1];
+                                let _ = s.read(&mut b).await;
+                            }
+                        },
+                    )
+                    .await;
+                    ru.observe_connect_failure(crate::routing::FailureClass::Timeout);
+                    continue;
+                } else {
+                    let ws = crate::ws::tests::connect_plain_loopback(
+                        ws80_addr,
+                        &cand.host,
+                        "/apiws",
+                    )
+                    .await
+                    .unwrap();
+                    ru.observe(Evidence::Reachable, ws.peer);
+
+                    let mut init = [0u8; 64];
+                    init[0] = 0x11;
+                    init[4] = 0x22;
+                    init[56..60].copy_from_slice(&[0xee, 0xee, 0xee, 0xee]);
+                    init[60..62].copy_from_slice(&2i16.to_le_bytes());
+                    let mut enc = new_aes_ctr(&init[8..40], &init[40..56]);
+                    let mut rev = [0u8; 48];
+                    for i in 0..48 {
+                        rev[i] = init[8 + 47 - i];
+                    }
+                    let mut dec = new_aes_ctr(&rev[..32], &rev[32..]);
+                    let mut wire_init = init;
+                    enc.xor(&mut wire_init);
+                    wire_init[..56].copy_from_slice(&init[..56]);
+
+                    let nonce = [0x5Au8; 16];
+                    let mut req = Vec::with_capacity(44);
+                    req.extend_from_slice(&40u32.to_le_bytes());
+                    req.extend_from_slice(&[0u8; 8]);
+                    req.extend_from_slice(&0x6000_0000_0000_0004u64.to_le_bytes());
+                    req.extend_from_slice(&20u32.to_le_bytes());
+                    req.extend_from_slice(&0xbe7e8ef1u32.to_le_bytes());
+                    req.extend_from_slice(&nonce);
+                    enc.xor(&mut req);
+
+                    let mut payload = Vec::with_capacity(64 + req.len());
+                    payload.extend_from_slice(&wire_init);
+                    payload.extend_from_slice(&req);
+                    ws.send(&payload).await.unwrap();
+
+                    let mut plain = ws.recv().await.unwrap();
+                    dec.xor(&mut plain);
+                    let valid = reply_is_res_pq(&plain, &nonce);
+                    assert!(valid, "WS/80 must return a complete validated MTProto resPQ");
+                    ru.observe(Evidence::ProtocolResponse, ws.peer);
+                    return (cand.secure, started.elapsed());
+                }
+            }
+            panic!("expected WS/80 candidate to succeed");
+        }
+
+        let base = vec![tls_cand, ws80_cand];
+        // Cold connection: tries TLS/443 (times out ~250ms) -> falls back to WS/80 -> valid resPQ.
+        let (cold_secure, cold_elapsed) = run_one_session(&routes, scope, &base, tls_addr, ws80_addr).await;
+        assert!(!cold_secure);
+        assert_eq!(tls_attempts.load(Ordering::Relaxed), 1, "cold start should attempt TLS once before WS/80");
+        assert!(cold_elapsed >= Duration::from_millis(220), "cold elapsed={cold_elapsed:?}");
+
+        // Warm connection: prioritizes confirmed WS/80 immediately without repeating TLS timeout.
+        let (warm_secure, warm_elapsed) = run_one_session(&routes, scope, &base, tls_addr, ws80_addr).await;
+        assert!(!warm_secure);
+        assert_eq!(tls_attempts.load(Ordering::Relaxed), 1, "warm start must skip failing TLS/443 and go straight to WS/80");
+        assert!(
+            warm_elapsed < Duration::from_millis(150),
+            "warm WS/80 should be fast without TLS timeout: warm={warm_elapsed:?}, cold={cold_elapsed:?}"
+        );
+
+        tls_task.abort();
+        ws80_task.abort();
+        crate::config::CF_WS80_WIFI.store(prev_wifi, Ordering::Relaxed);
     }
 }
 

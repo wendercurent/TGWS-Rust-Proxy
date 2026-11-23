@@ -1065,6 +1065,26 @@ pub(crate) mod tests {
         assert!(result.is_err(), "a status code alone must not establish a WebSocket");
     }
 
+    pub(crate) async fn connect_plain_loopback(
+        addr: std::net::SocketAddr,
+        host: &str,
+        path: &str,
+    ) -> Result<RawWebSocket, WsError> {
+        let stream = TcpStream::connect(addr).await.map_err(WsError::Io)?;
+        let (r, mut w) = tokio::io::split(stream);
+        let br = upgrade(r, &mut w, host, path, Duration::from_secs(2)).await?;
+        Ok(RawWebSocket {
+            reader: tokio::sync::Mutex::new(WsReader::Plain(br)),
+            writer: tokio::sync::Mutex::new(WsWriter::Plain(w)),
+            frag: tokio::sync::Mutex::new(None),
+            closed: AtomicBool::new(false),
+            secure: false,
+            peer_domain: host.to_string(),
+            network: crate::trace::network(),
+            peer: Some(addr),
+        })
+    }
+
     pub(crate) async fn loopback_ws() -> (RawWebSocket, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
