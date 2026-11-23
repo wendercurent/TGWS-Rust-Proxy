@@ -2242,12 +2242,59 @@ mod route_policy_tests {
         assert!(passed != 0, "no endpoint returned a validated resPQ");
     }
 
+    fn evaluate_cf_res_pq_probe_results(
+        wss443: Result<(), String>,
+        ws80: Result<(), String>,
+    ) -> Result<(), String> {
+        match (wss443, ws80) {
+            (Ok(()), Ok(())) => Ok(()),
+            (wss, ws) => Err(format!(
+                "required Cloudflare routes did not both return validated MTProto resPQ: wss443={wss:?} ws80={ws:?}"
+            )),
+        }
+    }
+
+    fn build_valid_res_pq_frame(nonce: &[u8; 16]) -> Vec<u8> {
+        let mut frame = vec![0u8; 44];
+        LittleEndian::write_u32(&mut frame[0..4], 40);
+        frame[4..12].copy_from_slice(&[0u8; 8]);
+        LittleEndian::write_u32(&mut frame[20..24], 20);
+        LittleEndian::write_u32(&mut frame[24..28], 0x05162463);
+        frame[28..44].copy_from_slice(nonce);
+        frame
+    }
+
     #[tokio::test]
-    #[ignore = "compares Cloudflare WSS/443 with opt-in plaintext WS/80"]
+    async fn controlled_cf_res_pq_probe_matrix_never_false_passes() {
+        assert!(evaluate_cf_res_pq_probe_results(Ok(()), Ok(())).is_ok());
+        assert!(evaluate_cf_res_pq_probe_results(Ok(()), Err("reply_timeout".into())).is_err());
+        assert!(evaluate_cf_res_pq_probe_results(Err("tls_timeout".into()), Ok(())).is_err());
+        assert!(evaluate_cf_res_pq_probe_results(Err("tls_timeout".into()), Err("tcp_error".into())).is_err());
+
+        // Verify MTProto resPQ validation rejects wrong-nonce, wrong-constructor, and short replies.
+        let (_, nonce) = request_pq();
+        let valid = build_valid_res_pq_frame(&nonce);
+        assert!(reply_is_res_pq(&valid, &nonce));
+
+        let mut wrong_nonce = valid.clone();
+        wrong_nonce[28] ^= 0xff;
+        assert!(!reply_is_res_pq(&wrong_nonce, &nonce));
+
+        let mut wrong_ctor = valid.clone();
+        LittleEndian::write_u32(&mut wrong_ctor[24..28], 0xdeadbeef);
+        assert!(!reply_is_res_pq(&wrong_ctor, &nonce));
+
+        assert!(!reply_is_res_pq(&valid[..43], &nonce));
+    }
+
+    #[tokio::test]
+    #[ignore = "external network probe: requires live Cloudflare WSS/443 and plaintext WS/80 returning MTProto resPQ"]
     async fn cf_wss443_and_plain_ws80_return_res_pq() {
         init_logging(true);
         let domain = crate::cfproxy::default_cfproxy_domains().into_iter().next().expect("cf domain");
         let host = format!("kws2.{domain}");
+        let mut wss443_result: Result<(), String> = Err("not_run".into());
+        let mut ws80_result: Result<(), String> = Err("not_run".into());
         for (label, secure) in [("wss443", true), ("ws80", false)] {
             let started = std::time::Instant::now();
             let result = async {
@@ -2274,7 +2321,13 @@ mod route_policy_tests {
             }.await;
             println!("transport={label} port={} elapsed_ms={} result={result:?}",
                 if secure { 443 } else { 80 }, started.elapsed().as_millis());
+            if secure {
+                wss443_result = result;
+            } else {
+                ws80_result = result;
+            }
         }
+        evaluate_cf_res_pq_probe_results(wss443_result, ws80_result).unwrap();
     }
 
     #[tokio::test]

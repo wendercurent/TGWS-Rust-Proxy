@@ -60,12 +60,25 @@ class ProxyService : Service() {
     @Volatile
     private var stopInProgress = false
     @Volatile
-    private var activeNativeStop: Deferred<Unit>? = null
-    @Volatile
     private var destroyed = false
     @Volatile
     private var lifecycleGeneration = 0L
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val nativeStopCoordinator = NativeStopCoordinator(
+        executor = nativeExecutor,
+        stopAction = { NativeProxy.stopProxy() },
+        timeout = NATIVE_STOP_WAIT_MS.milliseconds,
+        onFailure = { reason, error ->
+            if (error is LinkageError) {
+                Log.w(TAG, "Native proxy library unavailable during $reason", error)
+            } else {
+                Log.w(TAG, "StopProxy failed during $reason", error)
+            }
+        },
+        onTimeout = { reason, timeoutMs ->
+            Log.w(TAG, "Native stop is still running after ${timeoutMs}ms during $reason")
+        },
+    )
 
     // Saved intent extras for restart on kill / onTaskRemoved
     private var lastBindIp: String = "127.0.0.1"
@@ -460,12 +473,15 @@ class ProxyService : Service() {
             statsJob?.cancel()
             statsJob = null
 
-            val stopped = requestNativeStop("restart")
+            val stopOutcome = requestNativeStop("restart")
             releaseWakeLock()
             updateRunningState(false)
             restartJob = null
-            if (!stopped || destroyed) {
-                Log.w(TAG, "Skipping proxy restart because native stop did not complete cleanly")
+            if (!stopOutcome.allowsRestart || destroyed) {
+                Log.w(TAG, "Skipping proxy restart because native stop outcome was $stopOutcome")
+                if (!destroyed && stopOutcome != NativeStopOutcome.CANCELLED) {
+                    _startupError.value = getString(R.string.notification_start_failed)
+                }
                 return@launch
             }
             startProxy(
@@ -495,9 +511,9 @@ class ProxyService : Service() {
         serviceScope.launch(Dispatchers.Main.immediate) {
             try {
                 updateNotification(getString(R.string.notification_stopping), force = true)
-                val stopped = requestNativeStop("stop")
-                if (!stopped) {
-                    Log.w(TAG, "Proceeding with service teardown while native stop finishes in background")
+                val stopOutcome = requestNativeStop("stop")
+                if (stopOutcome != NativeStopOutcome.SUCCESS) {
+                    Log.w(TAG, "Proceeding with service teardown after native stop outcome=$stopOutcome")
                 }
                 releaseWakeLock()
                 updateRunningState(false)
@@ -515,39 +531,11 @@ class ProxyService : Service() {
         }
     }
 
-    private fun queueNativeStop(reason: String): Deferred<Unit> {
-        activeNativeStop?.takeIf { it.isActive }?.let { return it }
-        val completed = CompletableDeferred<Unit>()
-        activeNativeStop = completed
-        nativeExecutor.execute {
-            try {
-                NativeProxy.stopProxy()
-            } catch (e: Exception) {
-                Log.w(TAG, "StopProxy failed during $reason", e)
-            } catch (e: LinkageError) {
-                Log.w(TAG, "Native proxy library unavailable during $reason", e)
-            } finally {
-                if (activeNativeStop === completed) {
-                    activeNativeStop = null
-                }
-                completed.complete(Unit)
-            }
-        }
-        return completed
-    }
+    private fun queueNativeStop(reason: String): Deferred<NativeStopOutcome> =
+        nativeStopCoordinator.queueStop(reason)
 
-    private suspend fun requestNativeStop(reason: String): Boolean {
-        val completed = queueNativeStop(reason)
-        val finished = withTimeoutOrNull(NATIVE_STOP_WAIT_MS.milliseconds) {
-            completed.await()
-            true
-        } ?: false
-
-        if (!finished) {
-            Log.w(TAG, "Native stop is still running after ${NATIVE_STOP_WAIT_MS}ms during $reason")
-        }
-        return finished
-    }
+    private suspend fun requestNativeStop(reason: String): NativeStopOutcome =
+        nativeStopCoordinator.requestStop(reason)
 
     /**
      * Called when the user swipes the app from recents.
@@ -739,7 +727,7 @@ class ProxyService : Service() {
     override fun onDestroy() {
         destroyed = true
         ++lifecycleGeneration
-        if (!stopInProgress && activeNativeStop?.isActive != true) queueNativeStop("destroy")
+        if (!stopInProgress && !nativeStopCoordinator.isStopActive()) queueNativeStop("destroy")
         if (observesDefaultNetwork) {
             connectivity.unregisterNetworkCallback(defaultNetworkCallback)
             observesDefaultNetwork = false
