@@ -564,15 +564,16 @@ impl Manager {
             if !self.family.contains_key(&family_key) {
                 self.prune_breakers(scope.epoch, now);
                 if self.family.len() >= MAX_BREAKERS {
-                    if let Some(oldest) = self
+                    let Some(oldest) = self
                         .family
                         .iter()
                         .filter(|(_, state)| !state.is_active(now))
                         .min_by_key(|(_, state)| (state.updated, state.generation))
                         .map(|(key, _)| key.clone())
-                    {
-                        self.family.remove(&oldest);
-                    }
+                    else {
+                        return Err(SkipReason::FamilyBudget);
+                    };
+                    self.family.remove(&oldest);
                 }
             }
             let next_gen = self.next_breaker_generation;
@@ -2051,5 +2052,174 @@ mod tests {
         crate::config::CF_WS80_WIFI.store(prev_wifi, std::sync::atomic::Ordering::Relaxed);
         crate::cf_h2::CF_H2_MEDIA_ENABLED.store(prev_h2, std::sync::atomic::Ordering::Relaxed);
         crate::config::CFPROXY_ENABLED.store(prev_cf, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn breaker_hard_cap_refuses_new_key_when_256_active_cooldowns_fill_table() {
+        let now = Instant::now();
+        let epoch = (15u64 << 3) | 1;
+        let mut routes = manager();
+
+        // Fill all MAX_BREAKERS (256) slots with active cooldowns (in_flight == 0).
+        for i in 0..MAX_BREAKERS {
+            let dc = (i % 5 + 1) as i32;
+            let scope = Scope { epoch, dc: DcKey::new(dc, false, false) };
+            let cand = Candidate::new(
+                Route::CfWss,
+                format!("kws{dc}.cool{i}.example"),
+                format!("cool{i}.example"),
+                true,
+            );
+            for _ in 0..FAMILY_THRESHOLD {
+                assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+            }
+            for _ in 0..FAMILY_THRESHOLD {
+                routes.finish_family(scope, &cand, Some(FailureClass::Timeout), now);
+            }
+        }
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+
+        // 257th distinct CF key MUST be refused without growing past MAX_BREAKERS.
+        let overflow_scope = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let overflow_cand = Candidate::new(
+            Route::CfWss,
+            "kws2.overflow.example".into(),
+            "overflow.example".into(),
+            true,
+        );
+        assert_eq!(routes.start(overflow_scope, &overflow_cand, now), Err(SkipReason::FamilyBudget));
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+
+        // Existing active cooldowns remain intact and DirectWss is unaffected.
+        let first_scope = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let first_cand = Candidate::new(
+            Route::CfWss,
+            "kws1.cool0.example".into(),
+            "cool0.example".into(),
+            true,
+        );
+        assert_eq!(routes.start(first_scope, &first_cand, now), Err(SkipReason::FamilyCooling));
+        let direct = route(Route::DirectWss, "kws2.web.telegram.org");
+        assert_eq!(routes.start(overflow_scope, &direct, now), Ok((false, None)));
+
+        // After cooldowns expire, inactive entries can be evicted for the new key while staying <= 256.
+        let later = now + Duration::from_secs(120);
+        assert!(routes.start(overflow_scope, &overflow_cand, later).is_ok());
+        assert!(routes.family.len() <= MAX_BREAKERS);
+    }
+
+    #[test]
+    fn breaker_hard_cap_refuses_new_key_when_256_in_flight_permits_fill_table() {
+        let now = Instant::now();
+        let epoch = (16u64 << 3) | 1;
+        let mut routes = manager();
+
+        let mut first_pair = None;
+        for i in 0..MAX_BREAKERS {
+            let dc = (i % 5 + 1) as i32;
+            let scope = Scope { epoch, dc: DcKey::new(dc, false, false) };
+            let cand = Candidate::new(
+                Route::CfWss,
+                format!("kws{dc}.inflight{i}.example"),
+                format!("inflight{i}.example"),
+                true,
+            );
+            assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+            if i == 0 {
+                first_pair = Some((scope, cand));
+            }
+        }
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+
+        // 257th key MUST be refused with FamilyBudget while all 256 hold in-flight permits.
+        let overflow_scope = Scope { epoch, dc: DcKey::new(4, false, false) };
+        let overflow_cand = Candidate::new(
+            Route::CfWss,
+            "kws4.overflow.example".into(),
+            "overflow.example".into(),
+            true,
+        );
+        assert_eq!(routes.start(overflow_scope, &overflow_cand, now), Err(SkipReason::FamilyBudget));
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+
+        // Releasing one in-flight permit (without failure -> inactive) allows admitting the new key.
+        let (first_scope, first_cand) = first_pair.unwrap();
+        routes.finish_family(first_scope, &first_cand, None, now);
+        assert_eq!(routes.start(overflow_scope, &overflow_cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+    }
+
+    #[test]
+    fn breaker_half_open_cancel_ttl_and_concurrent_admission_respect_hard_cap() {
+        use std::sync::Barrier;
+
+        let now = Instant::now();
+        let epoch = (17u64 << 3) | 1;
+        let routes = Mutex::new(manager());
+
+        // Half-open probe cancellation releases permit and keeps table bounded.
+        let scope0 = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let cand0 = Candidate::new(Route::CfWss, "kws1.ho.example".into(), "ho.example".into(), true);
+        {
+            let mut m = routes.lock();
+            for _ in 0..FAMILY_THRESHOLD {
+                assert!(m.start(scope0, &cand0, now).is_ok());
+            }
+            for _ in 0..FAMILY_THRESHOLD {
+                m.finish_family(scope0, &cand0, Some(FailureClass::Timeout), now);
+            }
+        }
+        let after = now + Duration::from_secs(10);
+        let (rp, fam) = routes.lock().start_with_gen(scope0, &cand0, after).unwrap();
+        assert_eq!(fam.map(|(k, _)| k), Some(FamilyAttempt::Probe));
+        let probe = RouteUse {
+            manager: &routes,
+            scope: scope0,
+            candidate: &cand0,
+            route_probe: rp,
+            family: fam,
+            started: after,
+        };
+        assert_eq!(routes.lock().start(scope0, &cand0, after), Err(SkipReason::FamilyCooling));
+        drop(probe); // Cancelled probe releases in_flight
+        assert_eq!(
+            routes.lock().start(scope0, &cand0, after),
+            Ok((false, Some(FamilyAttempt::Probe)))
+        );
+        routes.lock().finish_family(scope0, &cand0, Some(FailureClass::None), after);
+
+        // Concurrent admission of 320 distinct keys must never exceed MAX_BREAKERS.
+        let barrier = Barrier::new(8);
+        std::thread::scope(|threads| {
+            for t in 0..8usize {
+                let (routes, barrier) = (&routes, &barrier);
+                threads.spawn(move || {
+                    barrier.wait();
+                    for j in 0..40usize {
+                        let id = t * 40 + j;
+                        let dc = (id % 5 + 1) as i32;
+                        let s = Scope { epoch, dc: DcKey::new(dc, false, false) };
+                        let c = Candidate::new(
+                            Route::CfWss,
+                            format!("kws{dc}.conc{id}.example"),
+                            format!("conc{id}.example"),
+                            true,
+                        );
+                        let mut m = routes.lock();
+                        let _ = m.start(s, &c, after);
+                        assert!(m.family.len() <= MAX_BREAKERS);
+                    }
+                });
+            }
+        });
+        assert!(routes.lock().family.len() <= MAX_BREAKERS);
+
+        // After TTL expires (with in_flight released), prune clears stale entries.
+        let mut m = routes.lock();
+        for state in m.family.values_mut() {
+            state.in_flight = 0;
+        }
+        m.prune_breakers(epoch, after + Duration::from_secs(3600));
+        assert_eq!(m.family.len(), 0);
     }
 }
