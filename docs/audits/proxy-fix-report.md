@@ -124,3 +124,47 @@
 - **Embedded `lib/arm64-v8a/libtgwsproxy.so` внутри APK**: SHA-256 `205A8374E639C39A8B2DB87EDD49DE4773AC9DAEC6EF75E2195CD2592F7731A7` (**точное побайтовое совпадение: `True`**).
 - **ARM64 Debug APK** (`app\build\outputs\apk\arm64\debug\app-arm64-debug.apk`): `20,619,118` bytes, SHA-256 `438362E01B5E2C91E0AD1C6EA460D3BCACF1313B6B9916AC955C0237DB6CD460`.
 - **TECNO CI8n (Android 13, `<device-serial>`, Wi-Fi `<local-wifi>`)**: подтверждены установка APK (`adb install -r`), запуск `MainActivity` без крашей (`AndroidRuntime:E` пуст), загрузка `arm64-v8a` `.so` (`TOTAL PSS: 55188 KB`, `Native Heap: 18252 KB`). Интерактивные полевые испытания 3-х аккаунтов Telegram и A/B/C/D сравнение фото/видео/файлов на живых аккаунтах **не проводились** и остаются гипотезой до ручного прогона.
+
+---
+
+## 7. Закрытие 6 замечаний независимого аудита GPT-6.2 Sol и устойчивое DNS-восстановление (поверх `452b47a`)
+
+### 7.1. Исправленные дефекты и коммиты
+
+| № | Замечание аудита | Файлы | Исправление | Коммит |
+| --- | --- | --- | --- | --- |
+| **1.1** | Жёсткий лимит `MAX_BREAKERS = 256` пробивался до `257` при 256 активных cooldown/permits | `src/routing.rs` | В `Manager::start_with_gen` при `len >= MAX_BREAKERS` и отсутствии неактивной записи для вытеснения admission немедленно возвращает `Err(SkipReason::FamilyBudget)` без вставки 257-й записи; активные cooldown, half-open permits и generation-fencing сохранены. | `75bdd36` |
+| **1.2** | `ProxyService.kt` отбрасывал `Int` из `NativeProxy.stopProxy()` в `Unit` | `NativeStopCoordinator.kt`, `ProxyService.kt`, `NativeStopCoordinatorTest.kt` | `stopAction: () -> Int` + `isStoppedCheck: () -> Boolean`; явная классификация `0 -> SUCCESS`, `-1` + `STOPPED -> ALREADY_STOPPED`, `-1` при активном прокси или любой другой код `-> FAILED`, `TIMEOUT`, `CANCELLED`. `ProxyServiceStopWiring.executeRestart` запрещает запуск нового экземпляра поверх старого; `NetworkCallback` остаётся неблокирующим. | `44388bb` |
+| **1.3** | `reply_is_res_pq` принимал укороченный 44-байтный префикс | `src/proxy.rs`, `src/cold_probe.rs` | Полная валидация MTProto Intermediate frame: `auth_key_id == 0`, `message_id != 0`, точная `message_data_length`, `resPQ#05162463`, `nonce`, `server_nonce`, TL `string pq` с проверкой zero-padding и переменной длины, `vector#1cb5c415` fingerprints, точный конец фрейма, отказ на transport error (`-404`) и лишние байты. | `44388bb` |
+| **2** | Массовый DNS-сбой (инцидент TECNO `18:45:28–18:53:04`: 1226 CF/WSS + 1222 CF/WS80, 179% CPU, >6 мин без восстановления) | `src/cfproxy.rs`, `src/routing.rs` | Классификация `DnsErrorKind` (`SystemResolver`, `DohFallback`, `NxDomain`, `ServFail`, `Timeout`, `NoPublicIp`, `NegativeCached`), общий переиспользуемый `DOH_CLIENT` (устранён per-failure `reqwest::Client::builder().build()`), IP-literal DoH (`1.1.1.1`, `8.8.8.8`), epoch-scoped positive/negative cache, глобальный DNS outage gate с 1 half-open probe (`DnsProbeGuard`) и max backoff `15s` (включая `FailureClass::Dns` breaker cap `15s`) для авто-восстановления <= 30с без перезапуска. | `ad1abda` |
+| **3** | Холодный/повторный Wi-Fi WS/80 (opt-in) задерживался на ~6с неудачными TLS-попытками | `src/routing.rs`, `src/proxy.rs`, `src/ws.rs` | В рамках строгого opt-in `CF_WS80_WIFI` приоритет свежеподтверждённого WS/80 (`ProtocolResponse`, не HTTP 101) для точного `(endpoint, signed DC, role, test, epoch)` перед падающим TLS/443 без суммирования разных DC и без переноса в новую сеть; фоновая ограниченная TLS-проба (`run_background_wifi_tls_probe`, раз в 120с, только по полному `resPQ`). | `68d9bb0` |
+| **4.1 + 4.2** | H2 `mem::forget(ResetOnDrop)` утечка 128 wired streams + гонка `evict_stale_epoch` | `src/cf_h2.rs` | Заменён `mem::forget` на флаг `armed`/`disarm()` — `h2::SendStream` всегда корректно освобождается без `RST_STREAM` на успешных POST. Добавлен monotonic generation fencing в `H2Pool::evict_stale_epoch` и `open_host`, `Arc::ptr_eq` re-check в `prune_idle`, cancellation-aware `slot.lock()` и `write_encoded_reply`. | `e3ae181` |
+| **4.3 + 4.4** | H2 429 блокировал CF WS + 16с холодный H2 preflight fallback + нестрогая проверка тела | `src/cf_h2.rs` | Полная изоляция H2 429 в `H2Pool.domain_health` (CF WS/WSS не затрагиваются); общий preflight budget `4s` (`CONNECT_TIMEOUT=3s`, `PREFLIGHT_TIMEOUT=2s`), H2 negative cache + 1 half-open probe; отказ на `text/html`, невыровненное тело, 4-байтный transport error (`-404`), и строгий `is_verified_mtproto_reply` в диагностике. | `19ab140` |
+| **5** | Синхронный `GLOBAL_H2_POOL.evict_stale_epoch` в `NotifyDefaultNetworkState` + некорректный `auto_eligible` | `src/lib.rs`, `src/cf_h2.rs`, `src/routing.rs` | Эвикция H2 pool и 429 cooldown вынесены в асинхронный `epoch_rx` worker — `NotifyDefaultNetworkState` не блокируется даже при удержании H2 mutex. `auto_eligible` требует >= 2 подтверждённых ответов одного `(endpoint, signed DC, role, test, transport, epoch)`. Добавлены поля `endpoint`, `signed_dc`, `evidence_age_s`, `cooldown_ms`, `breaker_count`, `active_lanes`, `activeH2Lanes`, `breakerCount`. | `b2b6ec8` |
+
+### 7.2. Результаты проверок и артефакты сборки
+
+| Проверка | Команда | Результат |
+| --- | --- | --- |
+| Full Rust tests (all targets) | `cargo test --locked -- --test-threads=1` | **PASS** (exit 0: `109 passed; 0 failed; 11 ignored`) |
+| Rust clippy | `cargo clippy --all-targets` | **PASS** (exit 0; 26 lib / 35 test warnings — все оставлены открытыми, не скрывались) |
+| Rust fmt check | `cargo fmt --check -- src/cf_h2.rs src/lib.rs` | Унаследованные расхождения форматирования в длинных строках; массовое переформатирование несвязанных файлов не делалось |
+| Diff hygiene | `git diff --check` | **PASS** (exit 0) |
+| Kotlin JVM unit tests | `.\gradlew.bat :app:testArm64DebugUnitTest --no-daemon` | **PASS** (exit 0, `BUILD SUCCESSFUL`) |
+| Fresh ARM64 Rust `.so` | `cmd /c build_so.bat --arm64-only` + copy from `$CARGO_TARGET_DIR` | **PASS компиляция** (1m 06s, `2,546,264` bytes) |
+| ARM64 Debug APK | `.\gradlew.bat :app:assembleArm64Debug --no-daemon` | **PASS** (exit 0, `BUILD SUCCESSFUL in 1m`) |
+
+### 7.3. Контрольные суммы свежей сборки
+
+- **Fresh ARM64 `.so`** (`build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so`): `2,546,264` bytes, SHA-256 `7195FDDEE8D39A8730D215117A5E802C3697500465FF88EC7C33EDC82951424A`
+- **Embedded `lib/arm64-v8a/libtgwsproxy.so` внутри APK**: SHA-256 `7195FDDEE8D39A8730D215117A5E802C3697500465FF88EC7C33EDC82951424A` (**совпадение побайтово: `True`**)
+- **ARM64 Debug APK** (`app\build\outputs\apk\arm64\debug\app-arm64-debug.apk`): `20,640,111` bytes, SHA-256 `EEE1E9CC94F4A8AE8F86DE7F13CEF39C1D76A9EB0E303064F3E411BF27469C04`
+
+### 7.4. Статусы режимов
+
+- **Режим A (базовый TLS/443: DirectWss + CfWss443 + WorkerWss443):** **READY** — все базовые инварианты, breaker hard cap, native stop, полный `resPQ`, DNS auto-recovery и неблокирующий handover подтверждены тестами.
+- **Режим C (экспериментальный Wi-Fi WS/80 opt-in):** **READY (opt-in)** — строгий opt-in с согласием, без влияния на DirectWss/H2/cellular, быстрый warm-старт (<150 мс в стенде против ~250 мс холодного TLS timeout) и фоновая безопасная TLS-проба.
+- **Режим H2 (`CfH2Media`, выключен по умолчанию):** **FIXED IN LAB / READY FOR ISOLATED PROTOCOL BENCH** — устранены утечка `SendStream`, epoch race, 429 contamination, 16-секундный fallback и ложное подтверждение не-MTProto тел; остаётся выключенным по умолчанию до изолированного прогона.
+
+Подробный разбор DNS-инцидента и валидации восстановления вынесен в [`docs/audits/network-recovery-validation.md`](network-recovery-validation.md).
+
