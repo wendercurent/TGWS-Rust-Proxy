@@ -12,10 +12,7 @@
 //!   backpressure, timeouts, cancellation, bounded replay, HTTP 429 cooldown,
 //!   network-epoch invalidation, and idle lane eviction.
 
-use crate::cfproxy::{
-    cfproxy_429_cooldown_remaining, default_cfproxy_domains, mark_cfproxy_429_cooldown,
-    resolve_doh,
-};
+use crate::cfproxy::{default_cfproxy_domains, resolve_doh};
 use crate::config::{
     CFPROXY_ENABLED, PROTO_ABRIDGED_INT, PROTO_INTERMEDIATE_INT, PROTO_PADDED_INTERMEDIATE_INT,
 };
@@ -23,7 +20,6 @@ use crate::crypto::TrackedStream;
 use crate::dial;
 use crate::routing::FailureClass;
 use crate::trace;
-use crate::ws::{WsError, WsHandshakeError};
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
@@ -55,10 +51,12 @@ const CHANNEL_MAX_REQUESTS: usize = 8;
 const STREAM_RECEIVE_WINDOW: u32 = 256 * 1024;
 const CONNECTION_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 const UPLOAD_CHUNK_SIZE: usize = 16 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(6);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
+const TOTAL_OPEN_BUDGET: Duration = Duration::from_secs(4);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 const DOMAIN_FAIL_COOLDOWN: Duration = Duration::from_secs(30);
+const DOMAIN_MAX_COOLDOWN: Duration = Duration::from_secs(120);
 const IDLE_LANE_TTL: Duration = Duration::from_secs(90);
 const REPLAY_MAX_BYTES: usize = 64 * 1024;
 const REPLAY_IDLE_DELAY: Duration = Duration::from_secs(1);
@@ -437,23 +435,15 @@ impl H2Lane {
         match &result {
             Ok(_) => self.touch(),
             Err(H2Error::RateLimited { retry_after }) => {
+                // Isolate HTTP/2 429 strictly to H2: never poison CF WebSocket (WSS/443 or WS/80).
                 let cooldown = retry_after.unwrap_or(DOMAIN_FAIL_COOLDOWN);
                 self.mark_failed(cooldown);
-                let mut headers = HashMap::new();
-                if let Some(d) = retry_after {
-                    headers.insert("retry-after".into(), d.as_secs().to_string());
-                }
-                let ws_err = WsError::Handshake(WsHandshakeError {
-                    status_code: 429,
-                    status_line: "HTTP/2 429".into(),
-                    headers,
-                    location: String::new(),
-                });
-                mark_cfproxy_429_cooldown(self.epoch, &self.base_domain, &ws_err);
+                GLOBAL_H2_POOL.record_domain_failure(self.epoch, &self.base_domain, Some(cooldown));
             }
             Err(H2Error::Cancelled | H2Error::NetworkChanged | H2Error::BudgetExhausted) => {}
             Err(_) => {
                 self.mark_failed(DOMAIN_FAIL_COOLDOWN);
+                GLOBAL_H2_POOL.record_domain_failure(self.epoch, &self.base_domain, None);
             }
         }
         result
@@ -526,6 +516,21 @@ impl H2Lane {
                 "compressed HTTP/2 response unsupported".into(),
             ));
         }
+        if response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                let lower = ct.trim().to_ascii_lowercase();
+                lower.starts_with("text/")
+                    || lower.starts_with("application/json")
+                    || lower.starts_with("application/xml")
+            })
+        {
+            return Err(H2Error::InvalidPacket(
+                "non-MTProto HTTP/2 content-type".into(),
+            ));
+        }
         let declared = response
             .headers()
             .get("content-length")
@@ -572,6 +577,21 @@ impl H2Lane {
                 out.len()
             )));
         }
+        if out.len() == 4 {
+            let code = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+            return Err(H2Error::Transport(format!("mtproto_transport_error({code})")));
+        }
+        if looks_like_html_or_text(&out) {
+            return Err(H2Error::InvalidPacket(
+                "HTML or text payload instead of MTProto".into(),
+            ));
+        }
+        if !out.is_empty() && out.len() < 20 {
+            return Err(H2Error::InvalidPacket(format!(
+                "truncated HTTP/2 MTProto response length: {}",
+                out.len()
+            )));
+        }
         // Disarm reset now that the full response completed cleanly.
         // `stream` drops normally here, releasing the h2 SendStream without RST_STREAM.
         stream.disarm();
@@ -580,6 +600,43 @@ impl H2Lane {
             _budget: reply_budget,
             _slot: slot,
         })
+    }
+}
+
+fn looks_like_html_or_text(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    let trimmed = body
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(16)
+        .collect::<Vec<u8>>();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+    lower.starts_with("<!doctype")
+        || lower.starts_with("<html")
+        || lower.starts_with("<?xml")
+        || lower.starts_with("<head")
+        || lower.starts_with("<body")
+        || lower.starts_with("{\"error")
+}
+
+fn is_verified_mtproto_reply(body: &[u8]) -> bool {
+    if body.len() < 20 || body.len() % 4 != 0 || looks_like_html_or_text(body) {
+        return false;
+    }
+    if body[..8] == [0u8; 8] {
+        // Unencrypted MTProto message: non-zero message_id and exact message_data_length.
+        let msg_id = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let msg_len = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
+        msg_id != 0 && msg_len > 0 && msg_len % 4 == 0 && msg_len == body.len() - 20
+    } else {
+        // Encrypted MTProto envelope: auth_key_id(8) + msg_key(16) + >=16 bytes ciphertext.
+        body.len() >= 40
     }
 }
 
@@ -598,9 +655,17 @@ struct LaneSlot {
     failed_until: Option<Instant>,
 }
 
+#[derive(Default)]
+struct H2DomainState {
+    failed_until: Option<Instant>,
+    half_open_probing: bool,
+    consecutive_failures: u32,
+}
+
 struct PoolState {
     highest_epoch: u64,
     slots: HashMap<(u64, String), Arc<tokio::sync::Mutex<LaneSlot>>>,
+    domain_health: HashMap<(u64, String), H2DomainState>,
 }
 
 impl Default for PoolState {
@@ -608,6 +673,24 @@ impl Default for PoolState {
         Self {
             highest_epoch: 0,
             slots: HashMap::new(),
+            domain_health: HashMap::new(),
+        }
+    }
+}
+
+struct H2DomainProbeGuard<'a> {
+    pool: &'a H2Pool,
+    key: (u64, String),
+    active: bool,
+}
+
+impl<'a> Drop for H2DomainProbeGuard<'a> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.pool.state.lock();
+            if let Some(entry) = state.domain_health.get_mut(&self.key) {
+                entry.half_open_probing = false;
+            }
         }
     }
 }
@@ -640,6 +723,7 @@ impl H2Pool {
         let mut state = self.state.lock();
         if current_epoch == u64::MAX {
             state.slots.clear();
+            state.domain_health.clear();
             state.highest_epoch = 0;
             return;
         }
@@ -656,6 +740,80 @@ impl H2Pool {
         state
             .slots
             .retain(|(epoch, _), _| Self::epoch_gen(*epoch) > keep_gen || *epoch == keep_epoch);
+        state
+            .domain_health
+            .retain(|(epoch, _), _| Self::epoch_gen(*epoch) > keep_gen || *epoch == keep_epoch);
+    }
+
+    fn try_admit_domain(&self, epoch: u64, base_domain: &str, now: Instant) -> Result<H2DomainProbeGuard<'_>, H2Error> {
+        let key = (epoch, base_domain.to_ascii_lowercase());
+        let mut state = self.state.lock();
+        if Self::epoch_gen(epoch) < Self::epoch_gen(state.highest_epoch) {
+            return Err(H2Error::NetworkChanged);
+        }
+        let mut acquired_probe = false;
+        if let Some(entry) = state.domain_health.get_mut(&key) {
+            if let Some(until) = entry.failed_until {
+                if now < until {
+                    return Err(H2Error::Transport("h2_domain_cooling".into()));
+                }
+                // Cooldown expired: allow exactly ONE controlled half-open probe.
+                if entry.half_open_probing {
+                    return Err(H2Error::Transport("h2_domain_probing".into()));
+                }
+                entry.half_open_probing = true;
+                acquired_probe = true;
+            }
+        }
+        Ok(H2DomainProbeGuard {
+            pool: self,
+            key,
+            active: acquired_probe,
+        })
+    }
+
+    pub(crate) fn record_domain_success(&self, epoch: u64, base_domain: &str) {
+        let key = (epoch, base_domain.to_ascii_lowercase());
+        let mut state = self.state.lock();
+        state.domain_health.remove(&key);
+    }
+
+    pub(crate) fn record_domain_failure(
+        &self,
+        epoch: u64,
+        base_domain: &str,
+        explicit_cooldown: Option<Duration>,
+    ) {
+        let key = (epoch, base_domain.to_ascii_lowercase());
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        if Self::epoch_gen(epoch) < Self::epoch_gen(state.highest_epoch) {
+            return;
+        }
+        if state.domain_health.len() >= 128 && !state.domain_health.contains_key(&key) {
+            state.domain_health.retain(|(e, _), _| *e == epoch);
+        }
+        let entry = state.domain_health.entry(key).or_default();
+        entry.half_open_probing = false;
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1).min(8);
+        let backoff = explicit_cooldown.unwrap_or_else(|| {
+            let shift = entry.consecutive_failures.saturating_sub(1).min(3);
+            DOMAIN_FAIL_COOLDOWN
+                .saturating_mul(1u32 << shift)
+                .min(DOMAIN_MAX_COOLDOWN)
+        });
+        entry.failed_until = Some(now + backoff);
+    }
+
+    pub(crate) fn domain_cooldown_remaining(&self, epoch: u64, base_domain: &str, now: Instant) -> Duration {
+        let key = (epoch, base_domain.to_ascii_lowercase());
+        let state = self.state.lock();
+        state
+            .domain_health
+            .get(&key)
+            .and_then(|e| e.failed_until)
+            .and_then(|u| u.checked_duration_since(now))
+            .unwrap_or(Duration::ZERO)
     }
 
     pub fn prune_idle(&self, now: Instant) {
@@ -764,16 +922,43 @@ impl H2Pool {
             return Err(H2Error::Transport("no_cf_domains".into()));
         }
 
+        let deadline = tokio::time::Instant::now() + TOTAL_OPEN_BUDGET;
         let mut last_err = H2Error::Transport("no_h2_domain_available".into());
-        // Try at most 2 domains per session to keep fallback fast.
+        // Try at most 2 domains per session within a strict TOTAL_OPEN_BUDGET (4s)
+        // so unavailable H2 never adds 16s to media startup.
         for base_domain in domains.into_iter().take(2) {
-            if !cfproxy_429_cooldown_remaining(epoch, &base_domain).is_zero() {
-                last_err = H2Error::RateLimited { retry_after: None };
-                continue;
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                last_err = H2Error::Timeout("h2_preflight_budget".into());
+                break;
             }
+            let _domain_guard = match self.try_admit_domain(epoch, &base_domain, Instant::now()) {
+                Ok(g) => g,
+                Err(H2Error::NetworkChanged) => return Err(H2Error::NetworkChanged),
+                Err(err) => {
+                    last_err = err;
+                    continue;
+                }
+            };
             let host = format!("kws{}.{base_domain}", dc.abs());
-            match self.open_host(epoch, &host, &base_domain, cancel.clone()).await {
-                Ok(lane) => return Ok(lane),
+            let open_res = tokio::select! {
+                _ = cancel.cancelled() => Err(H2Error::Cancelled),
+                _ = trace::network_changed(epoch) => Err(H2Error::NetworkChanged),
+                res = timeout(remain, self.open_host(epoch, &host, &base_domain, cancel.clone())) => {
+                    match res {
+                        Ok(inner) => inner,
+                        Err(_) => {
+                            self.record_domain_failure(epoch, &base_domain, None);
+                            Err(H2Error::Timeout("h2_preflight_budget".into()))
+                        }
+                    }
+                }
+            };
+            match open_res {
+                Ok(lane) => {
+                    self.record_domain_success(epoch, &base_domain);
+                    return Ok(lane);
+                }
                 Err(H2Error::Cancelled) => return Err(H2Error::Cancelled),
                 Err(H2Error::NetworkChanged) => return Err(H2Error::NetworkChanged),
                 Err(err) => {
@@ -838,21 +1023,14 @@ impl H2Pool {
                 let cd = match &err {
                     H2Error::RateLimited { retry_after } => {
                         let d = retry_after.unwrap_or(DOMAIN_FAIL_COOLDOWN);
-                        let mut headers = HashMap::new();
-                        if let Some(dur) = retry_after {
-                            headers.insert("retry-after".into(), dur.as_secs().to_string());
-                        }
-                        let ws_err = WsError::Handshake(WsHandshakeError {
-                            status_code: 429,
-                            status_line: "HTTP/2 429".into(),
-                            headers,
-                            location: String::new(),
-                        });
-                        mark_cfproxy_429_cooldown(epoch, base_domain, &ws_err);
+                        self.record_domain_failure(epoch, base_domain, Some(d));
                         d
                     }
                     H2Error::Cancelled | H2Error::NetworkChanged => Duration::ZERO,
-                    _ => DOMAIN_FAIL_COOLDOWN,
+                    _ => {
+                        self.record_domain_failure(epoch, base_domain, None);
+                        DOMAIN_FAIL_COOLDOWN
+                    }
                 };
                 guard.failed_until = if cd.is_zero() {
                     None
@@ -1174,7 +1352,7 @@ where
                                 ).await?;
                                 stats.packets_received += 1;
                                 stats.bytes_down += reply.bytes.len() as u64;
-                                if reply.bytes.len() >= 20 {
+                                if is_verified_mtproto_reply(&reply.bytes) {
                                     stats.protocol_response_verified = true;
                                 }
                             }
@@ -1205,7 +1383,7 @@ where
                         ).await?;
                         stats.packets_received += 1;
                         stats.bytes_down += reply.bytes.len() as u64;
-                        if reply.bytes.len() >= 20 {
+                        if is_verified_mtproto_reply(&reply.bytes) {
                             stats.protocol_response_verified = true;
                         }
                     }
@@ -1799,5 +1977,306 @@ mod tests {
             .expect("slot mutex wait must be cancellable")
             .unwrap();
         assert!(matches!(wait_res, Err(H2Error::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn h2_429_is_isolated_from_cf_websocket_cooldown() {
+        let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+        let addr = spawn_mock_h2_server(
+            acceptor,
+            Duration::ZERO,
+            Some(StatusCode::TOO_MANY_REQUESTS),
+            Arc::new(AtomicU32::new(0)),
+        )
+        .await;
+        let epoch = trace::change_network(1, 9101, true);
+        let lane = connect_loopback_lane_for_test(
+            addr,
+            "kws2.test.local",
+            client_cfg,
+            epoch,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let upload = lane.prepare(Bytes::from(vec![0x42u8; 40])).unwrap();
+        let err = lane
+            .clone()
+            .post(upload, Arc::new(AtomicUsize::new(0)), CancellationToken::new())
+            .await
+            .err()
+            .expect("expected 429");
+        assert!(matches!(err, H2Error::RateLimited { .. }));
+
+        // H2 domain cooldown MUST be active for H2...
+        assert!(
+            !GLOBAL_H2_POOL
+                .domain_cooldown_remaining(epoch, "kws2.test.local", Instant::now())
+                .is_zero(),
+            "H2 429 must cool the H2 domain"
+        );
+        // ...and MUST NOT poison CF WebSocket (WSS/443 or WS/80) on the same domain!
+        assert_eq!(
+            crate::cfproxy::cfproxy_429_cooldown_remaining(epoch, "kws2.test.local"),
+            Duration::ZERO,
+            "H2 429 must never block independent CF WebSocket routes"
+        );
+    }
+
+    #[test]
+    fn h2_negative_cache_fast_skips_and_allows_single_half_open_probe() {
+        let pool = H2Pool::new();
+        let epoch = (92u64 << 3) | 1;
+        let now = Instant::now();
+
+        // First admission succeeds cleanly.
+        let g = pool.try_admit_domain(epoch, "bad.example", now).unwrap();
+        drop(g);
+
+        // Failure puts domain into H2-specific negative cache.
+        pool.record_domain_failure(epoch, "bad.example", Some(Duration::from_secs(30)));
+        let err = pool.try_admit_domain(epoch, "bad.example", now + Duration::from_secs(1)).err();
+        assert!(matches!(err, Some(H2Error::Transport(_))), "cooling domain must fast-skip");
+
+        // After cooldown expires, exactly ONE half-open probe is admitted.
+        let after = now + Duration::from_secs(35);
+        let probe1 = pool.try_admit_domain(epoch, "bad.example", after).unwrap();
+        let probe2 = pool.try_admit_domain(epoch, "bad.example", after).err();
+        assert!(
+            matches!(probe2, Some(H2Error::Transport(_))),
+            "concurrent caller during half-open probe must fast-skip"
+        );
+        // Dropping cancelled probe releases the half-open permit.
+        drop(probe1);
+        let probe3 = pool.try_admit_domain(epoch, "bad.example", after).unwrap();
+        drop(probe3);
+
+        // Success clears the negative cache.
+        pool.record_domain_success(epoch, "bad.example");
+        assert!(pool.domain_cooldown_remaining(epoch, "bad.example", after).is_zero());
+    }
+
+    #[tokio::test]
+    async fn h2_rejects_head_ok_post_error_html_body_invalid_body_and_transport_error() {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Post500,
+            HtmlBody,
+            UnalignedBody,
+            TransportError404,
+            Arbitrary20ByteBody,
+        }
+
+        async fn run_case(mode: Mode) -> Result<H2BridgeStats, H2Error> {
+            let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let Ok((tcp, _)) = listener.accept().await else { return };
+                let Ok(tls) = acceptor.accept(tcp).await else { return };
+                let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    if req.method() == Method::HEAD {
+                        let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                        let _ = respond.send_response(resp, true);
+                        continue;
+                    }
+                    let mut body = req.into_body();
+                    while let Some(Ok(c)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(c.len());
+                    }
+                    match mode {
+                        Mode::Post500 => {
+                            let resp = Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .body(())
+                                .unwrap();
+                            let _ = respond.send_response(resp, true);
+                        }
+                        Mode::HtmlBody => {
+                            let html = b"<html><body>502 Bad Gateway</body></html>   "; // 44 bytes (4-byte aligned!)
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/html")
+                                .header("content-length", html.len())
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(Bytes::from_static(html), true);
+                            }
+                        }
+                        Mode::UnalignedBody => {
+                            let bad = b"not-aligned13";
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", bad.len())
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(Bytes::from_static(bad), true);
+                            }
+                        }
+                        Mode::TransportError404 => {
+                            let code = (-404i32).to_le_bytes();
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", 4)
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(Bytes::copy_from_slice(&code), true);
+                            }
+                        }
+                        Mode::Arbitrary20ByteBody => {
+                            // 20-byte non-zero body: passes alignment, but is NOT a valid
+                            // encrypted MTProto envelope (>=40) nor valid unencrypted header.
+                            let raw = vec![0x33u8; 20];
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", raw.len())
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(Bytes::from(raw), true);
+                            }
+                        }
+                    }
+                }
+            });
+
+            let lane = connect_loopback_lane_for_test(
+                addr,
+                "kws2.test.local",
+                client_cfg,
+                trace::network(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let (mut client, proxy) = duplex(8192);
+            let (pr, pw) = tokio::io::split(proxy);
+            let bridge = tokio::spawn(bridge_h2_media(
+                pr,
+                pw,
+                lane,
+                PROTO_INTERMEDIATE_INT,
+                new_aes_ctr(&[9; 32], &[8; 16]),
+                new_aes_ctr(&[9; 32], &[8; 16]),
+                CancellationToken::new(),
+            ));
+            let mut enc = new_aes_ctr(&[9; 32], &[8; 16]);
+            let mut frame = encode_mtproto_reply(&vec![0x55; 40], PROTO_INTERMEDIATE_INT).unwrap();
+            enc.xor(&mut frame);
+            client.write_all(&frame).await.unwrap();
+            client.shutdown().await.unwrap();
+            let res = bridge.await.unwrap();
+            srv.abort();
+            res
+        }
+
+        assert!(matches!(run_case(Mode::Post500).await, Err(H2Error::HttpStatus(500))));
+        assert!(matches!(run_case(Mode::HtmlBody).await, Err(H2Error::InvalidPacket(_))));
+        assert!(matches!(run_case(Mode::UnalignedBody).await, Err(H2Error::InvalidPacket(_))));
+        assert!(matches!(run_case(Mode::TransportError404).await, Err(H2Error::Transport(_))));
+
+        // Arbitrary 20-byte body must NEVER set protocol_response_verified = true in diagnostics!
+        let stats = run_case(Mode::Arbitrary20ByteBody).await.unwrap();
+        assert!(
+            !stats.protocol_response_verified,
+            "arbitrary 20-byte body must not count as verified MTProto protocol success"
+        );
+    }
+
+    #[tokio::test]
+    async fn h2_bounded_replay_and_out_of_order_responses() {
+        let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let Ok(tls) = acceptor.accept(tcp).await else { return };
+            let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+            let req_num = Arc::new(AtomicU32::new(0));
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                if req.method() == Method::HEAD {
+                    let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                    let _ = respond.send_response(resp, true);
+                    continue;
+                }
+                let seq = req_num.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut body = req.into_body();
+                    let mut req_bytes = Vec::new();
+                    while let Some(Ok(c)) = body.data().await {
+                        req_bytes.extend_from_slice(&c);
+                        let _ = body.flow_control().release_capacity(c.len());
+                    }
+                    // First POST finishes slower than second POST (tests unfinished previous POST
+                    // and concurrent response delivery).
+                    if seq == 0 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-length", req_bytes.len())
+                        .body(())
+                        .unwrap();
+                    if let Ok(mut send) = respond.send_response(resp, false) {
+                        let _ = send.send_data(Bytes::from(req_bytes), true);
+                    }
+                });
+            }
+        });
+
+        let lane = connect_loopback_lane_for_test(
+            addr,
+            "kws2.test.local",
+            client_cfg,
+            trace::network(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let (mut client, proxy) = duplex(16 * 1024);
+        let (pr, pw) = tokio::io::split(proxy);
+        let bridge = tokio::spawn(bridge_h2_media(
+            pr,
+            pw,
+            lane,
+            PROTO_INTERMEDIATE_INT,
+            new_aes_ctr(&[5; 32], &[6; 16]),
+            new_aes_ctr(&[5; 32], &[6; 16]),
+            CancellationToken::new(),
+        ));
+
+        let mut enc = new_aes_ctr(&[5; 32], &[6; 16]);
+        let mut dec = new_aes_ctr(&[5; 32], &[6; 16]);
+        let p1 = vec![0x11u8; 40];
+        let p2 = vec![0x22u8; 40];
+        let mut f1 = encode_mtproto_reply(&p1, PROTO_INTERMEDIATE_INT).unwrap();
+        let mut f2 = encode_mtproto_reply(&p2, PROTO_INTERMEDIATE_INT).unwrap();
+        enc.xor(&mut f1);
+        enc.xor(&mut f2);
+        client.write_all(&f1).await.unwrap();
+        client.write_all(&f2).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut r1 = vec![0u8; 44];
+        let mut r2 = vec![0u8; 44];
+        client.read_exact(&mut r1).await.unwrap();
+        client.read_exact(&mut r2).await.unwrap();
+        dec.xor(&mut r1);
+        dec.xor(&mut r2);
+        // Both responses delivered cleanly even though POST #2 finished while POST #1 was in-flight.
+        assert_eq!(&r1[4..], p2.as_slice());
+        assert_eq!(&r2[4..], p1.as_slice());
+
+        let stats = bridge.await.unwrap().unwrap();
+        assert_eq!(stats.packets_sent, 2);
+        assert_eq!(stats.packets_received, 2);
+        assert!(stats.protocol_response_verified);
+        srv.abort();
     }
 }
