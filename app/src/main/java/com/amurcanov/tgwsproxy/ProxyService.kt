@@ -60,6 +60,8 @@ class ProxyService : Service() {
     @Volatile
     private var stopInProgress = false
     @Volatile
+    private var activeNativeStop: Deferred<Unit>? = null
+    @Volatile
     private var destroyed = false
     @Volatile
     private var lifecycleGeneration = 0L
@@ -458,10 +460,14 @@ class ProxyService : Service() {
             statsJob?.cancel()
             statsJob = null
 
-            requestNativeStop("restart")
+            val stopped = requestNativeStop("restart")
             releaseWakeLock()
             updateRunningState(false)
             restartJob = null
+            if (!stopped || destroyed) {
+                Log.w(TAG, "Skipping proxy restart because native stop did not complete cleanly")
+                return@launch
+            }
             startProxy(
                 bindIp = lastBindIp,
                 port = lastPort,
@@ -510,7 +516,9 @@ class ProxyService : Service() {
     }
 
     private fun queueNativeStop(reason: String): Deferred<Unit> {
+        activeNativeStop?.takeIf { it.isActive }?.let { return it }
         val completed = CompletableDeferred<Unit>()
+        activeNativeStop = completed
         nativeExecutor.execute {
             try {
                 NativeProxy.stopProxy()
@@ -519,6 +527,9 @@ class ProxyService : Service() {
             } catch (e: LinkageError) {
                 Log.w(TAG, "Native proxy library unavailable during $reason", e)
             } finally {
+                if (activeNativeStop === completed) {
+                    activeNativeStop = null
+                }
                 completed.complete(Unit)
             }
         }
@@ -728,7 +739,7 @@ class ProxyService : Service() {
     override fun onDestroy() {
         destroyed = true
         ++lifecycleGeneration
-        if (!stopInProgress) queueNativeStop("destroy")
+        if (!stopInProgress && activeNativeStop?.isActive != true) queueNativeStop("destroy")
         if (observesDefaultNetwork) {
             connectivity.unregisterNetworkCallback(defaultNetworkCallback)
             observesDefaultNetwork = false

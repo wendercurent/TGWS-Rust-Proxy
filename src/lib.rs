@@ -32,9 +32,19 @@ struct ProxyState {
 }
 
 static STATE: OnceCell<Mutex<Option<ProxyState>>> = OnceCell::new();
+static LIFECYCLE_LOCK: OnceCell<Mutex<()>> = OnceCell::new();
+static NETWORK_EPOCH_TX: OnceCell<tokio::sync::watch::Sender<u64>> = OnceCell::new();
 
 fn state_cell() -> &'static Mutex<Option<ProxyState>> {
     STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn lifecycle_lock() -> &'static Mutex<()> {
+    LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn network_epoch_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    NETWORK_EPOCH_TX.get_or_init(|| tokio::sync::watch::channel(trace::network()).0)
 }
 
 fn runtime() -> &'static Runtime {
@@ -123,6 +133,76 @@ mod lifecycle_tests {
 
         *PROXY_SECRET.write() = previous;
     }
+
+    #[test]
+    fn notify_default_network_does_not_block_while_state_or_lifecycle_lock_is_held() {
+        let before = trace::network();
+        let _lifecycle_guard = lifecycle_lock().lock();
+        let _state_guard = state_cell().lock();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            NotifyDefaultNetworkState(1, 4242, 1);
+            let _ = done_tx.send(started.elapsed());
+        });
+
+        let elapsed = done_rx
+            .recv_timeout(Duration::from_millis(100))
+            .expect("NotifyDefaultNetworkState blocked while STATE/LIFECYCLE lock was held");
+        handle.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "NotifyDefaultNetworkState took too long under lock: {elapsed:?}"
+        );
+        assert_ne!(
+            trace::network(),
+            before,
+            "NotifyDefaultNetworkState must still advance network epoch"
+        );
+    }
+
+    #[test]
+    fn network_change_during_start_stop_churn_stays_nonblocking() {
+        let addr = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        let host = CString::new("127.0.0.1").unwrap();
+        let secret = CString::new("42424242424242424242424242424242").unwrap();
+        let pool_size = POOL_SIZE.swap(0, Ordering::Relaxed);
+        let cf_enabled = CFPROXY_ENABLED.swap(false, Ordering::Relaxed);
+        struct Reset {
+            pool_size: i32,
+            cf_enabled: bool,
+        }
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                StopProxy();
+                POOL_SIZE.store(self.pool_size, Ordering::Relaxed);
+                CFPROXY_ENABLED.store(self.cf_enabled, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset { pool_size, cf_enabled };
+
+        let result = unsafe {
+            StartProxy(host.as_ptr(), i32::from(addr.port()), std::ptr::null(), secret.as_ptr(), 0)
+        };
+        assert_eq!(result, 0);
+
+        let stop_thread = std::thread::spawn(|| StopProxy());
+        let mut max_elapsed = Duration::ZERO;
+        for step in 0..5i64 {
+            let started = std::time::Instant::now();
+            NotifyDefaultNetworkState(if step % 2 == 0 { 1 } else { 2 }, 700 + step, 1);
+            let elapsed = started.elapsed();
+            if elapsed > max_elapsed {
+                max_elapsed = elapsed;
+            }
+        }
+        assert_eq!(stop_thread.join().unwrap(), 0);
+        assert!(
+            max_elapsed < Duration::from_millis(50),
+            "NotifyDefaultNetworkState blocked during StopProxy: max_elapsed={max_elapsed:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -139,10 +219,9 @@ pub unsafe extern "C" fn StartProxy(
     c_secret: *const c_char,
     verbose: c_int,
 ) -> c_int {
-    let cell = state_cell();
-    let mut guard = cell.lock();
+    let _lifecycle = lifecycle_lock().lock();
 
-    if guard.is_some() {
+    if state_cell().lock().is_some() {
         return -1;
     }
 
@@ -167,6 +246,7 @@ pub unsafe extern "C" fn StartProxy(
     let dc_opt_map = apply_default_dc_redirects(parse_cidr_pool(&dc_ips_str));
 
     let rt = runtime();
+    let mut epoch_rx = network_epoch_tx().subscribe();
     let cancel_tasks = CancellationToken::new();
     let pools = Arc::new(ProxyPools::new(cancel_tasks.clone()));
 
@@ -208,7 +288,24 @@ pub unsafe extern "C" fn StartProxy(
         }
     }
 
-    *guard = Some(ProxyState {
+    let pools_evict = pools.clone();
+    let cancel_evict = cancel_tasks.clone();
+    rt.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_evict.cancelled() => break,
+                changed = epoch_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let latest = *epoch_rx.borrow_and_update();
+                    pools_evict.ws.evict_stale_epoch(latest).await;
+                }
+            }
+        }
+    });
+
+    *state_cell().lock() = Some(ProxyState {
         pools,
         handle,
         cancel_tasks,
@@ -231,12 +328,7 @@ pub extern "C" fn NotifyDefaultNetworkWithIdentity(kind: c_int, identity: i64) {
 pub extern "C" fn NotifyDefaultNetworkState(kind: c_int, identity: i64, replaced: c_int) {
     let epoch = trace::change_network(kind.clamp(0, 4) as u8, identity as u64, replaced != 0);
     cfproxy::prune_cfproxy_429_cooldowns(epoch);
-    let pools = state_cell().lock().as_ref().map(|state| state.pools.clone());
-    if let Some(pools) = pools {
-        runtime().spawn(async move {
-            pools.ws.evict_stale_epoch(epoch).await;
-        });
-    }
+    let _ = network_epoch_tx().send(epoch);
 }
 
 #[unsafe(no_mangle)]
@@ -269,10 +361,9 @@ pub extern "C" fn GetProxyStatus() -> c_int {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn StopProxy() -> c_int {
-    let cell = state_cell();
-    let mut guard = cell.lock();
+    let _lifecycle = lifecycle_lock().lock();
 
-    let state = match guard.take() {
+    let state = match state_cell().lock().take() {
         Some(s) => s,
         None => return -1,
     };
