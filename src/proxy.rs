@@ -1560,6 +1560,9 @@ async fn serve_core<R, W>(
                 }
                 Err(SkipReason::FamilyBudget) => {
                     family_budget += 1;
+                    if pass == 0 {
+                        busy_indices.push(idx);
+                    }
                     continue;
                 }
             };

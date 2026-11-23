@@ -253,6 +253,13 @@ impl FailureClass {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct BreakerKey {
+    scope: Scope,
+    kind: Route,
+    endpoint: String,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Family {
     consecutive: u8,
@@ -293,7 +300,7 @@ pub(crate) struct Manager {
     next_retry: Option<(u64, Instant)>,
     last_payload: Option<(u64, Instant)>,
     changes: VecDeque<(u64, serde_json::Value)>,
-    family: HashMap<(u64, Route), Family>,
+    family: HashMap<BreakerKey, Family>,
     exhausted: HashMap<Scope, ExhaustedEntry>,
 }
 
@@ -351,7 +358,7 @@ impl Manager {
                 && now.saturating_duration_since(pref.evidence) <= self.policy.preference_ttl
         });
         self.changes.retain(|(epoch, _)| *epoch == scope.epoch);
-        self.family.retain(|(epoch, _), _| *epoch == scope.epoch);
+        self.family.retain(|key, _| key.scope.epoch == scope.epoch);
         self.exhausted.retain(|key, entry| {
             key.epoch == scope.epoch
                 && now.saturating_duration_since(entry.at) <= Duration::from_secs(60)
@@ -487,25 +494,34 @@ impl Manager {
         cooling && total_failures >= u32::from(self.policy.failures_before_cooldown)
     }
 
+    fn breaker_key(scope: Scope, candidate: &Candidate) -> BreakerKey {
+        let endpoint = match candidate.kind {
+            Route::CfWss => Self::cf_domain_key(candidate).to_string(),
+            _ if !candidate.target.is_empty() => candidate.target.clone(),
+            _ => candidate.host.clone(),
+        };
+        BreakerKey {
+            scope,
+            kind: candidate.kind,
+            endpoint,
+        }
+    }
+
     fn start(
         &mut self,
         scope: Scope,
         candidate: &Candidate,
         now: Instant,
     ) -> Result<(bool, Option<FamilyAttempt>), SkipReason> {
-        let family_key = (scope.epoch, candidate.kind);
-        let has_healthy = matches!(candidate.kind, Route::CfWss | Route::WorkerWss)
-            && self.has_healthy_route(scope.epoch, candidate.kind);
+        let family_key = Self::breaker_key(scope, candidate);
         let attempt = if matches!(candidate.kind, Route::CfWss | Route::WorkerWss) {
-            let family = self.family.entry(family_key).or_default();
+            let family = self.family.entry(family_key.clone()).or_default();
             if let Some(until) = family.open_until {
                 if now < until || family.in_flight != 0 {
                     return Err(SkipReason::FamilyCooling);
                 }
                 Some(FamilyAttempt::Probe)
-            } else if !has_healthy && family.consecutive + family.in_flight >= FAMILY_THRESHOLD {
-                // Only gate concurrent dials against the failure budget while no
-                // endpoint in this family has proven healthy on the current epoch.
+            } else if family.consecutive + family.in_flight >= FAMILY_THRESHOLD {
                 return Err(SkipReason::FamilyBudget);
             } else {
                 Some(FamilyAttempt::Dial)
@@ -514,27 +530,29 @@ impl Manager {
             None
         };
         let route_probe = self.start_route(scope, candidate, now)?;
-        if let Some(family) = self.family.get_mut(&family_key) {
-            family.in_flight = family.in_flight.saturating_add(1);
+        if attempt.is_some() {
+            if let Some(family) = self.family.get_mut(&family_key) {
+                family.in_flight = family.in_flight.saturating_add(1);
+            }
         }
         Ok((route_probe, attempt))
     }
 
     // A normal dial is settled at Upgrade. Only a half-open probe owns the
-    // family slot through the first MTProto response. None releases a cancelled
+    // breaker slot through the first MTProto response. None releases a cancelled
     // or locally skipped attempt without changing its failure history.
     fn finish_family(
         &mut self,
         scope: Scope,
-        kind: Route,
+        candidate: &Candidate,
         outcome: Option<FailureClass>,
         now: Instant,
     ) {
-        let has_healthy = self.has_healthy_route(scope.epoch, kind);
-        let Some(family) = self.family.get_mut(&(scope.epoch, kind)) else {
+        let family_key = Self::breaker_key(scope, candidate);
+        let Some(family) = self.family.get_mut(&family_key) else {
             return;
         };
-        family.in_flight -= 1;
+        family.in_flight = family.in_flight.saturating_sub(1);
         let Some(class) = outcome else { return };
         if class == FailureClass::None {
             family.consecutive = 0;
@@ -543,13 +561,6 @@ impl Manager {
             return;
         }
         family.last_failure = class;
-        // If another endpoint of this family is already proven healthy on this network epoch,
-        // cool down only the failing endpoint instead of pausing the entire family and stalling
-        // active media/messaging downloads.
-        if has_healthy {
-            family.consecutive = family.consecutive.saturating_add(1).min(FAMILY_THRESHOLD - 1);
-            return;
-        }
         family.consecutive = family.consecutive.saturating_add(1).min(12);
         if family.consecutive < FAMILY_THRESHOLD {
             return;
@@ -561,27 +572,55 @@ impl Manager {
         let failures = family.consecutive;
         let backoff_s = delay.as_secs();
         crate::config::log_warn(&format!(
-            "fallback paused kind={kind:?} failures={failures} class={} backoff_s={backoff_s}",
+            "fallback paused kind={:?} dc={} media={} failures={failures} class={} backoff_s={backoff_s}",
+            candidate.kind,
+            scope.dc.dc,
+            scope.dc.is_media != 0,
             class.as_str()
         ));
     }
 
     fn family_diag(&self, epoch: u64, kind: Route, now: Instant) -> serde_json::Value {
-        let Some(family) = self.family.get(&(epoch, kind)) else {
+        let mut any = false;
+        let mut any_open = false;
+        let mut any_half_open = false;
+        let mut max_consecutive = 0u8;
+        let mut total_in_flight = 0u8;
+        let mut last_failure = FailureClass::None;
+
+        for (key, family) in &self.family {
+            if key.scope.epoch != epoch || key.kind != kind {
+                continue;
+            }
+            any = true;
+            total_in_flight = total_in_flight.saturating_add(family.in_flight);
+            if family.consecutive >= max_consecutive && family.last_failure != FailureClass::None {
+                last_failure = family.last_failure;
+            }
+            max_consecutive = max_consecutive.max(family.consecutive);
+            if family.open_until.is_some_and(|until| until > now) {
+                any_open = true;
+            } else if family.open_until.is_some() {
+                any_half_open = true;
+            }
+        }
+        if !any {
             return serde_json::json!({"state": "closed", "consecutiveFailures": 0, "lastFailure": "none"});
-        };
-        let state = if family.open_until.is_some_and(|until| until > now) {
+        }
+        let state = if self.has_healthy_route(epoch, kind) {
+            "closed"
+        } else if any_open {
             "open"
-        } else if family.open_until.is_some() {
+        } else if any_half_open {
             "half_open"
         } else {
             "closed"
         };
         serde_json::json!({
             "state": state,
-            "consecutiveFailures": family.consecutive,
-            "lastFailure": family.last_failure.as_str(),
-            "inFlight": family.in_flight,
+            "consecutiveFailures": max_consecutive,
+            "lastFailure": last_failure.as_str(),
+            "inFlight": total_in_flight,
         })
     }
 
@@ -773,8 +812,8 @@ impl Manager {
                 health.cooldown = Some(now);
             }
         }
-        for ((seen, _), family) in &mut self.family {
-            if *seen == epoch && family.open_until.is_some() && family.in_flight == 0 {
+        for (key, family) in &mut self.family {
+            if key.scope.epoch == epoch && family.open_until.is_some() && family.in_flight == 0 {
                 family.open_until = Some(now);
             }
         }
@@ -971,7 +1010,7 @@ impl<'a> RouteUse<'a> {
         // and must NOT open the cross-DC family circuit breaker.
         if matches!(evidence, Evidence::TransportError(_)) {
             if self.family.take().is_some() {
-                manager.finish_family(self.scope, self.candidate.kind, None, now);
+                manager.finish_family(self.scope, self.candidate, None, now);
             }
         } else {
             let outcome = match (self.family, evidence) {
@@ -981,7 +1020,7 @@ impl<'a> RouteUse<'a> {
                 _ => None,
             };
             if outcome.is_some() && self.family.take().is_some() {
-                manager.finish_family(self.scope, self.candidate.kind, outcome, now);
+                manager.finish_family(self.scope, self.candidate, outcome, now);
             }
         }
         if matches!(evidence, Evidence::Reachable | Evidence::TransportVerified) {
@@ -1021,7 +1060,7 @@ impl Drop for RouteUse<'_> {
         }
         let mut manager = self.manager.lock();
         if self.family.take().is_some() {
-            manager.finish_family(self.scope, self.candidate.kind, None, Instant::now());
+            manager.finish_family(self.scope, self.candidate, None, Instant::now());
         }
         if self.route_probe {
             if let Some(health) = manager.health
@@ -1236,7 +1275,7 @@ mod tests {
         }
         assert_eq!(routes.start(scope, &candidate, now), Err(SkipReason::FamilyBudget));
         for _ in 0..FAMILY_THRESHOLD {
-            routes.finish_family(scope, candidate.kind, Some(FailureClass::Timeout), now);
+            routes.finish_family(scope, &candidate, Some(FailureClass::Timeout), now);
         }
         candidate
     }
@@ -1248,15 +1287,18 @@ mod tests {
         let dc2 = key(9, false, false);
         let dc5 = Scope { dc: DcKey::new(5, false, false), ..dc2 };
         let cf = open_family(&mut routes, dc2, now);
-        assert_eq!(routes.start(dc5, &cf, now), Err(SkipReason::FamilyCooling));
+        // Same (DC, role, endpoint) enters cooldown, while independent DC5 is not blocked.
+        assert_eq!(routes.start(dc2, &cf, now), Err(SkipReason::FamilyCooling));
+        assert_eq!(routes.start(dc5, &cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+        routes.finish_family(dc5, &cf, None, now);
         let direct = route(Route::DirectWss, "kws5.web.telegram.org");
         assert_eq!(routes.start(dc5, &direct, now), Ok((false, None)));
         let worker = route(Route::WorkerWss, "worker.example");
         assert_eq!(routes.start(dc5, &worker, now), Ok((false, Some(FamilyAttempt::Dial))));
-        let new_epoch = Scope { epoch: 17, ..dc5 };
+        let new_epoch = Scope { epoch: 17, ..dc2 };
         routes.order(new_epoch, &mut [], now, true);
         // Completion from the previous network no longer has an entry.
-        routes.finish_family(dc5, cf.kind, Some(FailureClass::Tls), now);
+        routes.finish_family(dc2, &cf, Some(FailureClass::Tls), now);
         assert_eq!(routes.start(new_epoch, &cf, now), Ok((false, Some(FamilyAttempt::Dial))));
         assert_eq!(routes.diagnostics(17, now)["cloudflare"]["state"], "closed");
     }
@@ -1272,8 +1314,11 @@ mod tests {
             assert_eq!(routes.start(dc2, &cf, now + Duration::from_secs(delay - 1)), Err(SkipReason::FamilyCooling));
             now += Duration::from_secs(delay);
             assert_eq!(routes.start(dc2, &cf, now), Ok((false, Some(FamilyAttempt::Probe))));
-            assert_eq!(routes.start(dc5, &cf, now), Err(SkipReason::FamilyCooling));
-            routes.finish_family(dc2, cf.kind, Some(FailureClass::Timeout), now);
+            // Second concurrent probe on the same (dc2, cf) is blocked; independent dc5 is not.
+            assert_eq!(routes.start(dc2, &cf, now), Err(SkipReason::FamilyCooling));
+            assert_eq!(routes.start(dc5, &cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+            routes.finish_family(dc5, &cf, None, now);
+            routes.finish_family(dc2, &cf, Some(FailureClass::Timeout), now);
         }
     }
 
@@ -1295,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_half_open_requests_admit_one_probe_across_dcs() {
+    fn simultaneous_half_open_requests_admit_one_probe_per_scope_endpoint() {
         use std::sync::{atomic::{AtomicUsize, Ordering}, Barrier};
 
         let now = Instant::now();
@@ -1306,10 +1351,9 @@ mod tests {
         let barrier = Barrier::new(8);
         let admitted = AtomicUsize::new(0);
         std::thread::scope(|threads| {
-            for worker in 0..8 {
+            for _ in 0..8 {
                 let (routes, cf, barrier, admitted) = (&routes, &cf, &barrier, &admitted);
                 threads.spawn(move || {
-                    let scope = Scope { dc: DcKey::new(worker % 5 + 1, false, false), ..scope };
                     barrier.wait();
                     let attempt = routes.lock().start(scope, cf, now + Duration::from_secs(4));
                     let permit = attempt.ok().map(|(route_probe, family)| {
@@ -1441,14 +1485,14 @@ mod tests {
 
         // Establish a healthy WS/80 route.
         let (_, _) = routes.start(scope, &good, now).unwrap();
-        routes.finish_family(scope, Route::CfWss, Some(FailureClass::None), now);
+        routes.finish_family(scope, &good, Some(FailureClass::None), now);
         routes.record(scope, &good, Evidence::ProtocolResponse, None, now);
 
         // Repeated failures on another CF domain must not pause the CfWss family
         // or block concurrent dials for other DCs/media roles.
         for _ in 0..6 {
             let _ = routes.start(media, &bad, now);
-            routes.finish_family(media, Route::CfWss, Some(FailureClass::Timeout), now);
+            routes.finish_family(media, &bad, Some(FailureClass::Timeout), now);
         }
         assert_eq!(routes.diagnostics(scope.epoch, now)["cloudflare"]["state"], "closed");
         let dc4_media = Scope { epoch: scope.epoch, dc: DcKey::new(4, true, false) };
@@ -1518,5 +1562,102 @@ mod tests {
         assert_eq!(diag["secureFailures"], 3);
         assert_eq!(diag["workingRoutes"], 0);
         assert_eq!(diag["directDegraded"], true);
+    }
+
+    #[test]
+    fn dc1_cf_failure_does_not_block_independent_dc2() {
+        let now = Instant::now();
+        let epoch = (4u64 << 3) | 1; // cold epoch with no prior healthy routes
+        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let dc2 = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let cf_dc1 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
+        let cf_dc2 = Candidate::new(Route::CfWss, "kws2.cf.example".into(), "cf.example".into(), true);
+        let mut routes = manager();
+
+        for _ in 0..FAMILY_THRESHOLD {
+            assert_eq!(routes.start(dc1, &cf_dc1, now), Ok((false, Some(FamilyAttempt::Dial))));
+        }
+        for _ in 0..FAMILY_THRESHOLD {
+            routes.finish_family(dc1, &cf_dc1, Some(FailureClass::Timeout), now);
+        }
+        // DC1 is cooled down, DC2 must remain admitted even on a cold epoch.
+        assert_eq!(routes.start(dc1, &cf_dc1, now), Err(SkipReason::FamilyCooling));
+        assert_eq!(routes.start(dc2, &cf_dc2, now), Ok((false, Some(FamilyAttempt::Dial))));
+        routes.finish_family(dc2, &cf_dc2, Some(FailureClass::None), now);
+        routes.record(dc2, &cf_dc2, Evidence::ProtocolResponse, None, now);
+        assert_eq!(routes.diagnostics(epoch, now)["workingRoutes"], 1);
+    }
+
+    #[test]
+    fn dc1_media_cf_failure_does_not_block_dc1_main() {
+        let now = Instant::now();
+        let epoch = (5u64 << 3) | 1;
+        let dc1_media = Scope { epoch, dc: DcKey::new(1, true, false) };
+        let dc1_main = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let cf_media = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
+        let cf_main = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
+        let mut routes = manager();
+
+        for _ in 0..FAMILY_THRESHOLD {
+            assert_eq!(routes.start(dc1_media, &cf_media, now), Ok((false, Some(FamilyAttempt::Dial))));
+        }
+        for _ in 0..FAMILY_THRESHOLD {
+            routes.finish_family(dc1_media, &cf_media, Some(FailureClass::Timeout), now);
+        }
+        assert_eq!(routes.start(dc1_media, &cf_media, now), Err(SkipReason::FamilyCooling));
+        assert_eq!(routes.start(dc1_main, &cf_main, now), Ok((false, Some(FamilyAttempt::Dial))));
+    }
+
+    #[test]
+    fn failing_cf_endpoint_does_not_block_alternative_cf_endpoint_on_same_dc() {
+        let now = Instant::now();
+        let epoch = (6u64 << 3) | 1;
+        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let cf_bad = Candidate::new(Route::CfWss, "kws1.bad.example".into(), "bad.example".into(), true);
+        let cf_good = Candidate::new(Route::CfWss, "kws1.good.example".into(), "good.example".into(), true);
+        let mut routes = manager();
+
+        for _ in 0..FAMILY_THRESHOLD {
+            assert_eq!(routes.start(dc1, &cf_bad, now), Ok((false, Some(FamilyAttempt::Dial))));
+        }
+        for _ in 0..FAMILY_THRESHOLD {
+            routes.finish_family(dc1, &cf_bad, Some(FailureClass::Timeout), now);
+        }
+        assert_eq!(routes.start(dc1, &cf_bad, now), Err(SkipReason::FamilyCooling));
+        assert_eq!(routes.start(dc1, &cf_good, now), Ok((false, Some(FamilyAttempt::Dial))));
+    }
+
+    #[test]
+    fn multi_account_concurrent_dcs_isolate_failing_dc1_from_healthy_dc2_and_dc5() {
+        let now = Instant::now();
+        let epoch = (7u64 << 3) | 1;
+        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let dc2 = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let dc5 = Scope { epoch, dc: DcKey::new(5, false, false) };
+        let cf_dc1 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
+        let cf_dc2 = Candidate::new(Route::CfWss, "kws2.cf.example".into(), "cf.example".into(), true);
+        let cf_dc5 = Candidate::new(Route::CfWss, "kws5.cf.example".into(), "cf.example".into(), true);
+        let mut routes = manager();
+
+        // Account A (DC1) hits repeated timeouts and enters bounded backoff.
+        for _ in 0..FAMILY_THRESHOLD {
+            assert_eq!(routes.start(dc1, &cf_dc1, now), Ok((false, Some(FamilyAttempt::Dial))));
+        }
+        for _ in 0..FAMILY_THRESHOLD {
+            routes.finish_family(dc1, &cf_dc1, Some(FailureClass::Timeout), now);
+        }
+        assert_eq!(routes.start(dc1, &cf_dc1, now), Err(SkipReason::FamilyCooling));
+
+        // Account B (DC2) and Account C (DC5) connect concurrently without interference.
+        assert_eq!(routes.start(dc2, &cf_dc2, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(routes.start(dc5, &cf_dc5, now), Ok((false, Some(FamilyAttempt::Dial))));
+        routes.finish_family(dc2, &cf_dc2, Some(FailureClass::None), now);
+        routes.record(dc2, &cf_dc2, Evidence::ProtocolResponse, None, now);
+        routes.finish_family(dc5, &cf_dc5, Some(FailureClass::None), now);
+        routes.record(dc5, &cf_dc5, Evidence::ProtocolResponse, None, now);
+
+        // DC1 remains cooled down (protected against reconnect storms) while DC2 and DC5 stay healthy.
+        assert_eq!(routes.start(dc1, &cf_dc1, now + Duration::from_secs(2)), Err(SkipReason::FamilyCooling));
+        assert_eq!(routes.diagnostics(epoch, now)["workingRoutes"], 2);
     }
 }
