@@ -2003,4 +2003,53 @@ mod tests {
         assert_eq!(routes.start(scope, &ws80, now), Err(SkipReason::FamilyCooling));
         assert_eq!(routes.start(scope, &wss443, now), Ok((false, Some(FamilyAttempt::Dial))));
     }
+
+    #[test]
+    fn diagnostics_reports_all_seven_transports_and_auto_eligibility_without_secrets() {
+        let now = Instant::now();
+        let wifi_epoch = crate::trace::change_network(1, 7771, true);
+        let prev_wifi = crate::config::CF_WS80_WIFI.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let prev_h2 = crate::cf_h2::CF_H2_MEDIA_ENABLED.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let prev_cf = crate::config::CFPROXY_ENABLED.swap(true, std::sync::atomic::Ordering::Relaxed);
+
+        let mut routes = manager();
+        let dc2_main = Scope { epoch: wifi_epoch, dc: DcKey::new(2, false, false) };
+        let direct = Candidate::new(Route::DirectWss, "kws2.web.telegram.org".into(), "149.154.167.220".into(), true);
+
+        // Single protocol response is NOT enough for AUTO eligibility.
+        assert!(routes.start(dc2_main, &direct, now).is_ok());
+        routes.record(dc2_main, &direct, Evidence::ProtocolResponse, None, now);
+        let diag1 = routes.diagnostics(wifi_epoch, now);
+        let transports1 = diag1["transports"].as_array().expect("transports array");
+        let names: Vec<&str> = transports1.iter().filter_map(|t| t["transport"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["DirectWss", "CfWss443", "CfWs80", "WorkerWss443", "WorkerWs80", "CfH2Media", "TcpFallback"]
+        );
+        let direct1 = transports1.iter().find(|t| t["transport"] == "DirectWss").unwrap();
+        assert_eq!(direct1["auto_eligible"], false, "single probe must not prove stability");
+        assert_eq!(direct1["verified_responses"], 1);
+        let cf_ws80_off = transports1.iter().find(|t| t["transport"] == "CfWs80").unwrap();
+        assert_eq!(cf_ws80_off["enabled"], false);
+        assert_eq!(cf_ws80_off["auto_eligible"], false);
+
+        // Sustained protocol responses (>= 2) make DirectWss AUTO-eligible.
+        routes.record(dc2_main, &direct, Evidence::Sustained, None, now + Duration::from_secs(1));
+        routes.record(dc2_main, &direct, Evidence::Sustained, None, now + Duration::from_secs(2));
+        let diag2 = routes.diagnostics(wifi_epoch, now + Duration::from_secs(2));
+        let direct2 = diag2["transports"].as_array().unwrap().iter().find(|t| t["transport"] == "DirectWss").unwrap();
+        assert_eq!(direct2["auto_eligible"], true);
+        assert_eq!(direct2["dc"], 2);
+        assert_eq!(direct2["role"], "main");
+
+        // Ensure diagnostics JSON contains no proxy secret.
+        let secret = crate::config::PROXY_SECRET.read().clone();
+        if !secret.is_empty() {
+            assert!(!diag2.to_string().contains(&secret));
+        }
+
+        crate::config::CF_WS80_WIFI.store(prev_wifi, std::sync::atomic::Ordering::Relaxed);
+        crate::cf_h2::CF_H2_MEDIA_ENABLED.store(prev_h2, std::sync::atomic::Ordering::Relaxed);
+        crate::config::CFPROXY_ENABLED.store(prev_cf, std::sync::atomic::Ordering::Relaxed);
+    }
 }

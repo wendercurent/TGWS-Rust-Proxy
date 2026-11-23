@@ -1454,4 +1454,61 @@ mod tests {
             .unwrap_err();
         assert_eq!(err2, H2Error::Cancelled);
     }
+
+    #[tokio::test]
+    async fn h2_pool_evicts_stale_epoch_and_prunes_idle_lanes() {
+        let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+        let addr = spawn_mock_h2_server(
+            acceptor,
+            Duration::ZERO,
+            None,
+            Arc::new(AtomicU32::new(0)),
+        )
+        .await;
+        let pool = H2Pool::new();
+        let epoch1 = trace::network();
+        let lane = connect_loopback_lane_for_test(
+            addr,
+            "kws2.test.local",
+            client_cfg,
+            epoch1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        {
+            let mut slots = pool.slots.lock();
+            slots.insert(
+                (epoch1, "kws2.test.local".into()),
+                Arc::new(tokio::sync::Mutex::new(LaneSlot {
+                    lane: Some(lane.clone()),
+                    failed_until: None,
+                })),
+            );
+        }
+        assert_eq!(pool.slots.lock().len(), 1);
+
+        // Idle pruning before TTL keeps the lane.
+        pool.prune_idle(Instant::now() + Duration::from_secs(10));
+        assert_eq!(pool.slots.lock().len(), 1);
+
+        // Idle pruning after IDLE_LANE_TTL removes the inactive lane.
+        pool.prune_idle(Instant::now() + IDLE_LANE_TTL + Duration::from_secs(5));
+        assert_eq!(pool.slots.lock().len(), 0);
+
+        // Re-insert and verify network epoch handover immediately evicts stale epoch.
+        {
+            let mut slots = pool.slots.lock();
+            slots.insert(
+                (epoch1, "kws2.test.local".into()),
+                Arc::new(tokio::sync::Mutex::new(LaneSlot {
+                    lane: Some(lane),
+                    failed_until: None,
+                })),
+            );
+        }
+        pool.evict_stale_epoch(epoch1.wrapping_add(8));
+        assert_eq!(pool.slots.lock().len(), 0);
+    }
 }
