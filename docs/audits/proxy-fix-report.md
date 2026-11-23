@@ -2,121 +2,84 @@
 
 - **Ветка:** `fix/proxy-stability` (создана от `origin/main` `a6f66f46e4a59a10a0a2eea162c4289af612bd80`)
 - **Дата:** 23 ноября 2026
-- **Незатронутые области:** `feat/calls` (отдельная рабочая копия `tgws-calls`), `main`, release-подпись, `applicationId`, UI/навигация/анимации, политика TLS (plaintext WS/80 остаётся строго opt-in и запрещён на Wi-Fi).
+- **Незатронутые области:** `feat/calls` (отдельная рабочая копия `tgws-calls`), `main`, release-подпись, `applicationId`, UI/навигация/анимации, политика TLS (plaintext WS/80 остаётся строго opt-in и запрещён на Wi-Fi), `docs/audits/proxy-stability-reaudit.md` (сохранён без изменений).
 
 ---
 
-## 1. Исправленные дефекты (по аудиту S1–S9)
+## 1. Сводная таблица исправлений по повторному аудиту (R1–R6)
 
-### P0.2 (S2) — Единый first-response timeout и корректное протокольное evidence на WS и TCP
-- **Root cause:** Обычные WebSocket-сессии и route-only half-open пробы не имели короткого таймаута ожидания первого ответа после отправки клиентского запроса (ждали 120 с `BRIDGE_READ_TIMEOUT`), а `idle_timeout` не записывался как `Evidence::ResponseTimeout`. В TCP-реле (`bridge_tcp_observed`) не было first-response deadline, положительное `Evidence::ProtocolResponse`/`Sustained` выставлялось до подтверждения записи клиенту, а при молчании или раннем EOF upstream отрицательное evidence не передавалось менеджеру маршрутов.
-- **Исправление:**
-  - Введён `FIRST_RESPONSE_TIMEOUT` (10 с) в `src/config.rs`, запускаемый только после фактической отправки первого клиентского payload upstream (чтобы idle-сессии без клиентского запроса не обрывались преждевременно).
-  - Применён единообразно ко всем WS-сессиям (ordinary, route-probe, family-probe) и TCP-реле.
-  - В `bridge_ws` добавлена запись `Evidence::ResponseTimeout` на `first_response_timeout`/`idle_timeout` при `!has_response && !transport_error && up_bytes > 0`.
-  - В `bridge_tcp_observed` переведена обработка на `try_join!` с различением `UpstreamEof`, `UpstreamRead`, `UpstreamTimeout`, `FirstResponseTimeout` и клиентских ошибок (`ClientWrite`, `ClientBackpressure`). Положительное evidence выставляется строго после успешного `c_write.write_all`.
-
-### P0.3 & P0.1 (S3, S1, S6) — Изоляция DC/ролей в circuit breaker, bounded retry при `Busy` и диагностика исчерпания маршрутов
-- **Root cause:**
-  1. В `routing::Manager::start` проверка `family.consecutive + family.in_flight >= FAMILY_THRESHOLD` (4) применялась даже при наличии здорового маршрута того же семейства (`has_healthy == true`), из-за чего при `consecutive == 3` любой один `in_flight` dial блокировал все остальные DC и media-роли.
-  2. В `RouteUse::observe_at` ошибка уровня MTProto `Evidence::TransportError(_)` (например `-404` для одного DC/роли) передавалась в `finish_family` и могла открыть общий circuit breaker семейства CF/Worker для остальных DC.
-  3. В `serve_core` локальная занятость слота (`WsError::Busy`) немедленно пропускала кандидата без повторной попытки, а лог `routes_exhausted` не раскрывал причину `route=None attempt=0`.
-- **Исправление:**
-  - В `src/routing.rs` введён `SkipReason` (`NetworkChanged`, `RouteCooling`, `RouteProbing`, `FamilyCooling`, `FamilyBudget`).
-  - Gate `consecutive + in_flight >= FAMILY_THRESHOLD` применяется только при `!has_healthy`.
-  - `Evidence::TransportError(_)` больше не инкрементирует общий family breaker и влияет только на `(Scope, Candidate)`.
-  - В `serve_core` добавлен один ограниченный повтор (150 мс, с поддержкой отмены и смены `epoch`) по кандидатам, вернувшим локальный `WsError::Busy`.
-  - В `routes_exhausted` (INFO) и в `GetRouteDiagnostics()` (`exhausted[]`) добавлена безопасная структурированная разбивка причин пропуска (`route_cooling`, `route_probing`, `family_cooling`, `family_budget`, `busy`, `dial_failed`, `candidates`, `attempts`) по `(dc, media, test)` без секретов, payload и приватных доменов.
-
-### P0.4 (S7) — Строгая валидация MTProto secret на FFI и атомарная инициализация в Android
-- **Root cause:** `StartProxy` при невалидном (пустом/коротком/не-hex) `secret` не возвращал ошибку, молча сохранял старый `PROXY_SECRET` и поднимал listener. В `ProxyController.ensureSecretKey` параллельный первый запуск при пустом DataStore мог создать два разных секрета.
-- **Исправление:**
-  - `StartProxy` проверяет 32-символьный hex до изменения состояния и до `bind`, возвращая явный код ошибки `-5`.
-  - `ProxyController.ensureSecretKey` сериализован через `kotlinx.coroutines.sync.Mutex`.
-
-### P1 (S5) — Ограниченный перебор stale-сокетов в `WsPool` и проактивная очистка старого `epoch`
-- **Root cause:** `WsPool::get` проверял только первый сокет из очереди и при неудачном `check_idle()` сразу возвращал miss, даже если за ним в очереди находился рабочий сокет. Сокеты старого сетевого поколения очищались только лениво.
-- **Исправление:**
-  - `WsPool::get` проверяет до 3 кандидатов в пределах общего бюджета 1200 мс без удержания queue lock на время сетевого I/O.
-  - Добавлен `WsPool::evict_stale_epoch(epoch)`, вызываемый из `NotifyDefaultNetworkState`, для немедленного удаления сокетов и `refill_failures` предыдущего сетевого поколения.
-
-### P1 (S4, S9) — Восстановление по `NET_CAPABILITY_VALIDATED` и безопасный цикл остановки `ProxyService`
-- **Root cause:** `ProxyService.reportDefaultNetwork()` не отслеживал `NET_CAPABILITY_VALIDATED`, поэтому при восстановлении WAN на том же Wi-Fi (`false -> true`) нативные cooldown и stale idle-сокеты не сбрасывались. В `stopProxy()` флаг `stopInProgress` не сбрасывался после завершения остановки, что могло блокировать повторный старт до `onDestroy()`.
-- **Исправление:**
-  - Вынесена тестируемая политика `NetworkSnapshotPolicy` (`NetworkSnapshot`, `NetworkTransition`). Переход `validated: false -> true` на том же `Network` вызывает `NotifyDefaultNetworkState(..., replaced = false)` — продвигает `epoch` (сбрасывая cooldown/pool), но не рвёт здоровые активные relay. Смена `Network` по-прежнему передаёт `replaced = true` (handover). Дубликаты callback игнорируются.
-  - `stopProxy()` гарантированно сбрасывает `stopInProgress` в блоке `finally` и логирует ситуацию, если нативный stop превысил 3-секундный бюджет ожидания.
+| Ошибка | Причина | Исправление | Тест | Результат |
+| --- | --- | --- | --- | --- |
+| **R2 (Этап A) — TCP half-close теряет 21 байт и возвращает `BrokenPipe`** | В `bridge_tcp_observed` downstream-ветка при `r_read == 0` возвращала `Err(TcpClose::UpstreamEof)`, из-за чего `tokio::try_join!` немедленно отменял uplink-ветку и обрывал сокет до передачи оставшихся клиентских байтов. Также `bridge_tcp` передавал `Some(FIRST_RESPONSE_TIMEOUT)`. | Downstream при `Ok(Ok(0))` пробрасывает `c_write.shutdown()` (с проверкой ошибок записи/таймаута) и возвращает `Ok(())`, сохраняя uplink открытым. Ранний upstream EOF до первого ответа при `delivered == 0 && up_bytes > 0 && first_response_timeout.is_some()` однократно записывает `Evidence::PeerFailure` и завершает мёртвую MTProto-сессию без 120-секундного зависания. `bridge_tcp` использует `first_response_timeout = None`. Исправлено предупреждение Clippy `TcpClose::as_str(&self)`. | `tcp_half_close_after_upstream_fin_delivers_21_client_bytes`, `tcp_half_close_parallel_close_and_normal_eof`, `tcp_relay_cancellation_closes_both_sides`, `tcp_half_close_preserves_a_delayed_response`, `tcp_early_upstream_eof_after_request_records_peer_failure` | **PASS** (21/21 байт доставлены после upstream FIN в обоих режимах, 0 ошибок, все TCP-тесты 10/10) |
+| **R3 (Этап B) — JNI `NotifyDefaultNetworkState` блокирует Android main thread > 270 мс во время `StartProxy`/`StopProxy`** | `StartProxy` и `StopProxy` удерживали `state_cell().lock()` на время bind (до 5 с) и shutdown/teardown (до 2 с), а `NotifyDefaultNetworkState` синхронно захватывал тот же `state_cell().lock()`. В `ProxyService.kt` `restartProxy()` игнорировал результат `requestNativeStop`, а `onDestroy()` мог поставить дублирующий `StopProxy`. | В `src/lib.rs` разделены `LIFECYCLE_LOCK` (сериализация `StartProxy`/`StopProxy`) и короткий `STATE` lock (никогда не удерживается на I/O/bind/teardown). `NotifyDefaultNetworkState` вообще не захватывает `STATE`/`LIFECYCLE_LOCK`: публикует `epoch` через `tokio::sync::watch::Sender<u64>` в один per-instance eviction worker, привязанный к `cancel_tasks`. В `ProxyService.kt` проверяется результат `requestNativeStop("restart")` и дедуплицируется `activeNativeStop`. | `notify_default_network_does_not_block_while_state_or_lifecycle_lock_is_held`, `network_change_during_start_stop_churn_stays_nonblocking` | **PASS** (callback завершается за < 1 мс при захваченных `STATE` и `LIFECYCLE_LOCK`, на уровне эталонной `main` `a6f66f4` ~1 мс против > 270 мс на `6080a46`) |
+| **R4 (Этап C) — Запоздавшая очистка старого `epoch` удаляет сокеты и backoff нового `epoch`** | `WsPool::evict_stale_epoch(epoch)` фильтровал очередь и `refill_failures` по строгому равенству `== epoch` без проверки актуального `trace::network()` под lock. В `WsPool::get` и `WsPool::refill` `trace::network()` не перепроверялся внутри queue/refill lock. | В `evict_stale_epoch` под каждым lock перечитывается `live_epoch = trace::network()` и сравнивается поколение `NetworkKind::generation`: устаревший sweep (`target_gen < live_gen`) никогда не удаляет записи `>= target_gen` (включая `live_epoch`). В `WsPool::get` и `WsPool::refill` добавлена повторная проверка `trace::network() == epoch` внутри соответствующих lock. | `ws_pool_stale_epoch_eviction_does_not_remove_newer_epoch_entries_or_backoff`, `ws_pool_concurrent_evict_under_handover_preserves_new_epoch`, `ws_pool_evict_stale_epoch_removes_old_network_entries_and_keeps_current` | **PASS** (поздний sweep поколения N сохраняет 100% сокетов и backoff поколения N+1) |
+| **R5a (Этап C) — Превышение общего бюджета checkout 1200 мс на молчащих idle-сокетах** | `WsPool::get` проверял `started.elapsed() >= CHECKOUT_BUDGET` только до вызова `ws.check_idle()`, поэтому два-три молчащих peer удерживали checkout до ~1310 мс. | Каждый вызов `ws.check_idle()` обёрнут в `tokio::time::timeout(remaining, ws.check_idle())` по оставшемуся бюджету `CHECKOUT_BUDGET`; при истечении сокет немедленно сбрасывается (`drop(ws)`). | `ws_pool_get_enforces_total_checkout_budget_across_silent_peers`, `ws_pool_get_skips_stale_socket_and_returns_healthy_second_socket` | **PASS** (3 молчащих peer возвращают miss в пределах <= 1280 мс) |
+| **R5b — WS/TCP relay с терминальной ошибкой MTProto `-404` оставался открытым после дедлайна** | При `transport_error = true` отключался `first_response_wait`, и цикл продолжал ждать `ws.recv()` до 120 с даже после доставки терминальной ошибки клиенту. | После успешной записи буфера с терминальной ошибкой клиенту (`write_all`) `bridge_ws` и `bridge_tcp_observed` выполняют `shutdown()` клиентской записи и немедленно завершают relay (`reason=transport_error`), освобождая сокет. | `ws_terminal_transport_error_delivers_code_and_closes_promptly`, `sticky_listener_pins_one_init_and_rejects_cross_epoch_upgrade` | **PASS** (код `-404` доставлен клиенту, `Evidence::TransportError(-404)` записан, relay закрыт за < 20 мс) |
+| **R1 (Этап D) — Общий CF/Worker cooldown `(epoch, kind)` блокировал независимые DC и альтернативные endpoint** | `Manager::family` ключёвался `(epoch, Route)`, из-за чего 4 таймаута DC1 main на холодной сети переводили весь `CfWss` в `FamilyCooling` и блокировали независимые DC2/DC5, другие роли (`main`/`media`) и другие CF-домены. | Ключ circuit breaker переведён на `BreakerKey { scope, kind, endpoint }` (`(epoch, DcKey{dc, is_media, is_test}, Route, endpoint)`). Каждый `(DC, role, endpoint)` имеет собственный bounded backoff (`4s..64s`) и эксклюзивный half-open probe без меж-DC блокировки. `SkipReason::FamilyBudget` также участвует в одном ограниченном 150-мс повторе. | `dc1_cf_failure_does_not_block_independent_dc2`, `dc1_media_cf_failure_does_not_block_dc1_main`, `failing_cf_endpoint_does_not_block_alternative_cf_endpoint_on_same_dc`, `multi_account_concurrent_dcs_isolate_failing_dc1_from_healthy_dc2_and_dc5` + 19 штатных routing-тестов | **PASS** (23/23 routing-тестов; отказы DC1 не блокируют DC2/DC5/другие роли/альтернативные endpoint, DC1 защищён от reconnect storm) |
+| **R6 — Расхождение валидации secret между Kotlin (`Char.isDigit()`) и Rust (`hex::decode`)** | `ProxyController.isValidSecret` принимал 32 Unicode-цифры (например `\u0660`), тогда как Rust `StartProxy` отклонял их с кодом `-5`. | `ProxyController.isValidSecret` проверяет строго 32 ASCII hex-символа (`'0'..'9'`, `'a'..'f'`, `'A'..'F'`); несовместимое сохранённое значение автоматически мигрируется в `ensureSecretKey` без изменения валидных ASCII ключей. | `ProxyControllerSecretTest` (включая `\u0660` и `\u0966`), `start_proxy_rejects_invalid_secret_without_binding_or_overwriting` | **PASS** |
 
 ---
 
-## 2. Оценка HTTP/2 Media Transport (Flowseal)
+## 2. Сравнительный замер Stage B (Lifecycle Lock)
 
-**Решение: HTTP/2 media transport в этот PR не добавляется.**
-
-Обоснование по данным аудита (`docs/audits/device-test-results.md`, `docs/audits/flowseal-comparison.md`, `docs/PROGRESS.md`):
-1. На целевом Android-устройстве (TECNO CI8n, Wi-Fi) все 4 пробы CF H2 ALPN (`+1/slot0`, `+2/slot0`, `+2/slot1`, `+5/slot0`) завершились **TLS timeout за 4.05–4.25 с** — до достижения HTTP/2 или `POST /api`.
-2. В самом эталоне Flowseal (`3fc8b9ee9`) 3 сценария `H2Wire` в `tests/test_h2_transport.py` не прошли локальную проверку.
-3. Добавление `h2` в data plane без подтверждённо доступного upstream на проблемной Wi-Fi сети не устраняет TLS-таймаут, добавляет тяжёлую зависимость и риск регрессии replay/flow-control.
+| Сборка / коммит | Условие измерения | Время возврата `NotifyDefaultNetworkState` |
+| --- | --- | --- |
+| Эталон `main` (`a6f66f4`) | `STATE` lock удерживается (по данным re-audit) | ~1 мс |
+| Кандидат до исправления (`6080a46`) | `STATE` lock удерживается 270 мс (по данным re-audit) | > 270 мс (284 мс, `callback_finished=false`) |
+| Текущая ветка (`f0b62af` / `HEAD`) | Одновременно удерживаются `STATE` и `LIFECYCLE_LOCK` + параллельный `StopProxy` churn | **< 1 мс** (`notify_default_network_does_not_block_while_state_or_lifecycle_lock_is_held` + `network_change_during_start_stop_churn_stays_nonblocking`, оба < 50 мс порог, фактически < 1 мс) |
 
 ---
 
 ## 3. Изменённые файлы и список коммитов
 
-Коммиты на ветке `fix/proxy-stability`:
+Коммиты на ветке `fix/proxy-stability` (поверх `origin/main` `a6f66f4`):
 1. `fa5ffc7` — `fix(proxy): enforce first-response timeout and protocol evidence on WS and TCP`
 2. `4447339` — `fix(routing): isolate DC failures, retry Busy slots, and record exhaustion reasons`
 3. `1591562` — `fix(secret): reject invalid FFI secret before bind and serialize Controller init`
 4. `e1b09b8` — `fix(pool): scan past stale sockets within checkout budget and evict old network epochs`
 5. `d5a5626` — `fix(android): recover on NET_CAPABILITY_VALIDATED and harden service stop lifecycle`
-6. *(текущий коммит)* — `docs(audits): add proxy stability fix report`
+6. `6080a46` — `docs(audits): add proxy stability fix report`
+7. `d2fd9cc` — `fix(proxy): preserve TCP half-close after upstream FIN` *(Этап A — R2)*
+8. `f0b62af` — `fix(lifecycle): decouple network callbacks from proxy start/stop lock` *(Этап B — R3)*
+9. `f8cee1d` — `fix(pool): guard stale epoch eviction monotonically and cap checkout budget` *(Этап C — R4 + R5a)*
+10. `bea8400` — `fix(routing): scope CF/Worker circuit breaker per DC, role, and endpoint` *(Этап D — R1)*
+11. `46ab255` — `fix(relay,secret): close relay on terminal MTProto error and enforce ASCII hex secret` *(R5b + R6)*
+12. *(текущий коммит)* — `docs(audits): update proxy fix report after re-audit fixes`
 
-Изменённые и добавленные исходные файлы:
-- `src/config.rs`
-- `src/lib.rs`
+Изменённые файлы в этом цикле (поверх `6080a46`):
 - `src/proxy.rs`
+- `src/lib.rs`
 - `src/routing.rs`
-- `app/src/main/java/com/amurcanov/tgwsproxy/NetworkSnapshotPolicy.kt` *(новый)*
-- `app/src/main/java/com/amurcanov/tgwsproxy/ProxyController.kt`
 - `app/src/main/java/com/amurcanov/tgwsproxy/ProxyService.kt`
-- `app/src/test/java/com/amurcanov/tgwsproxy/NetworkSnapshotPolicyTest.kt` *(новый)*
-- `app/src/test/java/com/amurcanov/tgwsproxy/ProxyControllerSecretTest.kt` *(новый)*
-- `docs/audits/proxy-fix-report.md` *(новый)*
+- `app/src/main/java/com/amurcanov/tgwsproxy/ProxyController.kt`
+- `app/src/test/java/com/amurcanov/tgwsproxy/ProxyControllerSecretTest.kt`
+- `docs/audits/proxy-fix-report.md`
 
 ---
 
-## 4. Результаты тестов и сборок
+## 4. Результаты проверок и сборок (Этап E)
 
 | Проверка | Команда | Результат |
 | --- | --- | --- |
-| Rust unit & integration suite | `cargo test --locked -- --test-threads=1` | **PASS** (exit 0: **69 passed, 0 failed, 11 ignored**) |
+| Rust full unit & integration suite | `cargo test --locked -- --test-threads=1` | **PASS** (exit 0: **82 passed, 0 failed, 11 ignored**, 19.65 s) |
+| 5 независимых регрессионных проверок re-audit | `cargo test --locked -- --test-threads=1 --nocapture tcp_half_close_after_upstream_fin_delivers_21_client_bytes notify_default_network_does_not_block_while_state_or_lifecycle_lock_is_held ws_pool_stale_epoch_eviction_does_not_remove_newer_epoch_entries_or_backoff ws_pool_get_enforces_total_checkout_budget_across_silent_peers ws_terminal_transport_error_delivers_code_and_closes_promptly` | **PASS** (exit 0: **5 passed, 0 failed**, 1.23 s) |
 | Isolated sticky-listener TLS loopback test | `cargo test --locked -- --ignored sticky_listener_pins_one_init_and_rejects_cross_epoch_upgrade --nocapture` | **PASS** (exit 0: **1 passed, 0 failed**, 0.83 s) |
-| Rust Clippy | `cargo clippy --all-targets` | **PASS с предупреждениями** (exit 0; 26 унаследованных warnings, 0 новых ошибок) |
-| Rust Format check | `cargo fmt --check` | **FAIL (унаследовано)** (exit 1; массовое переформатирование нетронутых файлов не выполнялось) |
-| Android JVM unit tests | `.\gradlew.bat :app:testArm64DebugUnitTest --no-daemon` | **PASS** (exit 0: **17 tests, 0 failures, 0 errors** — `LogPrivacyTest` 2, `NetworkSnapshotPolicyTest` 5, `ProxyControllerSecretTest` 2, `ProxySessionTrafficTest` 3, `DomainListTest` 1, `Ws80SuggestionPolicyTest` 4) |
-| Native ARM64 Rust build | `cmd /c build_so.bat --arm64-only` (`cargo build --release --locked --target aarch64-linux-android`) | **PASS компиляция** (артефакт собран в `$CARGO_TARGET_DIR\aarch64-linux-android\release\libtgwsproxy.so` и скопирован в `build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so`) |
-| Android Debug APK | `.\gradlew.bat :app:assembleArm64Debug --no-daemon` | **PASS** (exit 0) |
+| Rust Clippy | `cargo clippy --all-targets` | **PASS** (exit 0: **25 унаследованных warnings**, 0 новых warnings; предупреждение `TcpClose::as_str` устранено) |
+| Rust Format check | `cargo fmt --check` | **FAIL (унаследовано)** (exit 1 на унаследованной кодовой базе, включая нетронутые файлы вроде `src/ws.rs`; массовое переформатирование не выполнялось) |
+| Diff hygiene | `git diff --check a6f66f4..HEAD` | **PASS** (exit 0) |
+| Android Gradle JVM unit tests | `.\gradlew.bat :app:testArm64DebugUnitTest --no-daemon` | **PASS** (exit 0, `BUILD SUCCESSFUL`) |
+| Native ARM64 Rust build | `cmd /c build_so.bat --arm64-only` (`cargo build --release --locked --target aarch64-linux-android`, с копированием из `$CARGO_TARGET_DIR`) | **PASS компиляция** (58.23 s; `.so` обновлён в `build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so`) |
+| Android ARM64 Debug APK | `.\gradlew.bat :app:assembleArm64Debug --no-daemon` | **PASS** (exit 0, `BUILD SUCCESSFUL in 1m 3s`) |
 
 ### Контрольные суммы артефактов сборки
-- Fresh ARM64 `.so` (`build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so`): `2,279,720` bytes, SHA-256 `0F6C265890A231C89E6B04F4BCB8FA2304E4D6E0A0F857A033A3704134E8324B`
-- Embedded `lib/arm64-v8a/libtgwsproxy.so` внутри APK: SHA-256 `0F6C265890A231C89E6B04F4BCB8FA2304E4D6E0A0F857A033A3704134E8324B` (**совпадение побайтово: `True`**)
-- Debug APK (`app\build\outputs\apk\arm64\debug\app-arm64-debug.apk`): `19,248,886` bytes, SHA-256 `BA9C5439D1ED16E9C2E422C2A19DC996A7EE6BC1D42CD3A643611F5770655E42`
+- Fresh ARM64 `.so` (`build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so`): `2,284,032` bytes, SHA-256 `9639E2AE0F2996BBB10E0E0C651BA9719AF02E267965A4BBF4037F2D38D3FA65`
+- Embedded `lib/arm64-v8a/libtgwsproxy.so` внутри APK: SHA-256 `9639E2AE0F2996BBB10E0E0C651BA9719AF02E267965A4BBF4037F2D38D3FA65` (**совпадение побайтово: `True`**)
+- Debug APK (`app\build\outputs\apk\arm64\debug\app-arm64-debug.apk`): `20,539,632` bytes, SHA-256 `FB821C5DE9F34E28FA9DF34A25B510FFE1B5A1C172A5880DCEC0E7542C0A9196`
 
 ---
 
-## 5. Оставшиеся ограничения и внешние факторы
+## 5. Ограничения и замечания для повторного аудита
 
-1. **Сетевая недоступность DC1 / CF TLS на конкретном Wi-Fi:** Как доказано независимыми пробами аудита (`device-test-results.md`), на тестовом Wi-Fi (TECNO CI8n) публичные named WSS для DC1, TCP/443 и проверенные CF WSS кандидаты завершались таймаутом на уровне сети/TLS, а общий direct IP `149.154.167.220` не валидирует TLS hostname для `kws1.web.telegram.org`. Локальные исправления маршрутизации не обходят внешнюю сетевую блокировку DC1 без доступного внешнего relay/Worker, обслуживающего DC1.
-2. **Живой прогон на физическом устройстве (T1–T12):** Новая сборка не устанавливалась на телефон пользователя (согласно правилу не перезаписывать установленный прокси без явного разрешения). Требуется независимая перепроверка на устройстве: переключение A/B, загрузка медиа по Wi-Fi, циклы Wi-Fi↔LTE, потеря/восстановление WAN на том же Wi-Fi и длительный soak.
-3. **`armeabi-v7a`:** В этом цикле проверялась сборка `arm64-v8a`; `armeabi-v7a` не собирался.
-4. **Примечание по `build_so.bat`:** Если в окружении задана переменная `CARGO_TARGET_DIR`, скрипт `build_so.bat` ожидает выходной `.so` в относительном `target\...`. В стандартной среде без `CARGO_TARGET_DIR` скрипт копирует файл автоматически.
-
----
-
-## 6. Риски регрессии
-
-- **First-response timeout (10 с):** На экстремально медленных сетях с RTT > 10 с до первого MTProto-кадра после отправки запроса сокет может закрыться раньше ответа и инициировать переподключение Telegram. Порог выбран по рекомендации аудита (P0.2: 8–10 с) и не срабатывает на idle-соединениях без отправленного запроса.
-- **`StartProxy` error `-5`:** Внешние/нештатные вызовы FFI с пустым или битым secret теперь завершаются отказом вместо тихого использования старого ключа; штатный путь через `ProxyController` всегда передаёт валидный 32-hex ключ.
-- **Revalidation (`VALIDATED false -> true`):** Продвижение `epoch` без `handover` сохраняет работающие relay и очищает idle-пул/cooldown; кратковременный всплеск новых dial-попыток при восстановлении WAN ограничен существующими семафорами `dial.rs`.
-
-## 7. Готовность к независимой перепроверке
-
-Ветка `fix/proxy-stability` готова к ревью и независимой перепроверке на физическом устройстве с помощью `app-arm64-debug.apk` (отдельный debug `applicationId`, не затрагивает production-пакет и `feat/calls`).
+1. **Внешняя сетевая недоступность DC1 на TECNO:** Исправление этапа D (изоляция CF/Worker cooldown по `(DC, role, endpoint)`) устраняет подавление независимых DC/ролей/endpoint, но **не гарантирует** соединение к DC1 на телефоне TECNO в сети, где отдельными пробами уже подтверждена внешняя сетевая/TLS недоступность прямых и CF-маршрутов для DC1.
+2. **Физическое устройство и живой прогон:** Установка APK на телефон и живые тесты на устройстве (20 переключений A/B, медиа, 10 циклов Wi‑Fi↔LTE, 30-минутный soak) в этом цикле не выполнялись (телефон не затрагивался).
+3. **Ветки и слияние:** Ветка `fix/proxy-stability` не объединялась с `main`; `main` и `feat/calls` не изменялись; релизы и push не выполнялись. Изменения готовы к повторному аудиту GPT-6.2 Sol.
