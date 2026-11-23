@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CACHE_TTL: u64 = 12 * 60 * 60;
 const MAX_HINTS: usize = 64;
 const MAX_ROUTES: usize = 256;
+const MAX_BREAKERS: usize = 256;
 static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static CACHE_IO: Mutex<()> = Mutex::new(());
 static NETWORK_ID: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -258,14 +259,34 @@ struct BreakerKey {
     scope: Scope,
     kind: Route,
     endpoint: String,
+    secure: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Family {
     consecutive: u8,
     open_until: Option<Instant>,
     in_flight: u8,
     last_failure: FailureClass,
+    updated: Instant,
+    generation: u64,
+}
+
+impl Family {
+    fn new(now: Instant, generation: u64) -> Self {
+        Self {
+            consecutive: 0,
+            open_until: None,
+            in_flight: 0,
+            last_failure: FailureClass::None,
+            updated: now,
+            generation,
+        }
+    }
+
+    fn is_active(&self, now: Instant) -> bool {
+        self.in_flight > 0 || self.open_until.is_some_and(|until| until > now)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -301,6 +322,7 @@ pub(crate) struct Manager {
     last_payload: Option<(u64, Instant)>,
     changes: VecDeque<(u64, serde_json::Value)>,
     family: HashMap<BreakerKey, Family>,
+    next_breaker_generation: u64,
     exhausted: HashMap<Scope, ExhaustedEntry>,
 }
 
@@ -318,6 +340,7 @@ impl Default for Manager {
             hints,
             path,
             family: HashMap::new(),
+            next_breaker_generation: 1,
             exhausted: HashMap::new(),
             ..Self::with_policy(Policy::default())
         }
@@ -336,6 +359,7 @@ impl Manager {
             last_payload: None,
             changes: VecDeque::new(),
             family: HashMap::new(),
+            next_breaker_generation: 1,
             exhausted: HashMap::new(),
         }
     }
@@ -358,7 +382,7 @@ impl Manager {
                 && now.saturating_duration_since(pref.evidence) <= self.policy.preference_ttl
         });
         self.changes.retain(|(epoch, _)| *epoch == scope.epoch);
-        self.family.retain(|key, _| key.scope.epoch == scope.epoch);
+        self.prune_breakers(scope.epoch, now);
         self.exhausted.retain(|key, entry| {
             key.epoch == scope.epoch
                 && now.saturating_duration_since(entry.at) <= Duration::from_secs(60)
@@ -496,35 +520,80 @@ impl Manager {
 
     fn breaker_key(scope: Scope, candidate: &Candidate) -> BreakerKey {
         let endpoint = match candidate.kind {
-            Route::CfWss => Self::cf_domain_key(candidate).to_string(),
-            _ if !candidate.target.is_empty() => candidate.target.clone(),
-            _ => candidate.host.clone(),
+            Route::CfWss => Self::cf_domain_key(candidate).to_ascii_lowercase(),
+            Route::WorkerWss if !candidate.host.is_empty() => candidate.host.to_ascii_lowercase(),
+            _ if !candidate.target.is_empty() => candidate.target.to_ascii_lowercase(),
+            _ => candidate.host.to_ascii_lowercase(),
         };
         BreakerKey {
             scope,
             kind: candidate.kind,
             endpoint,
+            secure: candidate.secure,
         }
     }
 
-    fn start(
+    fn prune_breakers(&mut self, epoch: u64, now: Instant) {
+        let ttl = self.policy.preference_ttl;
+        self.family.retain(|key, state| {
+            key.scope.epoch == epoch
+                && (state.is_active(now) || now.saturating_duration_since(state.updated) <= ttl)
+        });
+        while self.family.len() > MAX_BREAKERS {
+            let Some(oldest) = self
+                .family
+                .iter()
+                .filter(|(_, state)| !state.is_active(now))
+                .min_by_key(|(_, state)| (state.updated, state.generation))
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.family.remove(&oldest);
+        }
+    }
+
+    fn start_with_gen(
         &mut self,
         scope: Scope,
         candidate: &Candidate,
         now: Instant,
-    ) -> Result<(bool, Option<FamilyAttempt>), SkipReason> {
+    ) -> Result<(bool, Option<(FamilyAttempt, u64)>), SkipReason> {
         let family_key = Self::breaker_key(scope, candidate);
         let attempt = if matches!(candidate.kind, Route::CfWss | Route::WorkerWss) {
-            let family = self.family.entry(family_key.clone()).or_default();
+            if !self.family.contains_key(&family_key) {
+                self.prune_breakers(scope.epoch, now);
+                if self.family.len() >= MAX_BREAKERS {
+                    if let Some(oldest) = self
+                        .family
+                        .iter()
+                        .filter(|(_, state)| !state.is_active(now))
+                        .min_by_key(|(_, state)| (state.updated, state.generation))
+                        .map(|(key, _)| key.clone())
+                    {
+                        self.family.remove(&oldest);
+                    }
+                }
+            }
+            let next_gen = self.next_breaker_generation;
+            let inserted = !self.family.contains_key(&family_key);
+            let family = self
+                .family
+                .entry(family_key.clone())
+                .or_insert_with(|| Family::new(now, next_gen));
+            if inserted {
+                self.next_breaker_generation = self.next_breaker_generation.wrapping_add(1).max(1);
+            }
+            let gen = family.generation;
             if let Some(until) = family.open_until {
                 if now < until || family.in_flight != 0 {
                     return Err(SkipReason::FamilyCooling);
                 }
-                Some(FamilyAttempt::Probe)
+                Some((FamilyAttempt::Probe, gen))
             } else if family.consecutive + family.in_flight >= FAMILY_THRESHOLD {
                 return Err(SkipReason::FamilyBudget);
             } else {
-                Some(FamilyAttempt::Dial)
+                Some((FamilyAttempt::Dial, gen))
             }
         } else {
             None
@@ -533,9 +602,20 @@ impl Manager {
         if attempt.is_some() {
             if let Some(family) = self.family.get_mut(&family_key) {
                 family.in_flight = family.in_flight.saturating_add(1);
+                family.updated = now;
             }
         }
         Ok((route_probe, attempt))
+    }
+
+    fn start(
+        &mut self,
+        scope: Scope,
+        candidate: &Candidate,
+        now: Instant,
+    ) -> Result<(bool, Option<FamilyAttempt>), SkipReason> {
+        self.start_with_gen(scope, candidate, now)
+            .map(|(probe, attempt)| (probe, attempt.map(|(kind, _)| kind)))
     }
 
     // A normal dial is settled at Upgrade. Only a half-open probe owns the
@@ -548,11 +628,28 @@ impl Manager {
         outcome: Option<FailureClass>,
         now: Instant,
     ) {
+        self.finish_family_gen(scope, candidate, None, outcome, now);
+    }
+
+    fn finish_family_gen(
+        &mut self,
+        scope: Scope,
+        candidate: &Candidate,
+        expected_gen: Option<u64>,
+        outcome: Option<FailureClass>,
+        now: Instant,
+    ) {
         let family_key = Self::breaker_key(scope, candidate);
         let Some(family) = self.family.get_mut(&family_key) else {
             return;
         };
+        if let Some(gen) = expected_gen {
+            if family.generation != gen {
+                return;
+            }
+        }
         family.in_flight = family.in_flight.saturating_sub(1);
+        family.updated = now;
         let Some(class) = outcome else { return };
         if class == FailureClass::None {
             family.consecutive = 0;
@@ -955,7 +1052,7 @@ pub(crate) struct RouteUse<'a> {
     scope: Scope,
     candidate: &'a Candidate,
     route_probe: bool,
-    family: Option<FamilyAttempt>,
+    family: Option<(FamilyAttempt, u64)>,
     started: Instant,
 }
 
@@ -970,8 +1067,8 @@ impl<'a> RouteUse<'a> {
         if scope.epoch != crate::trace::network() {
             return Err(SkipReason::NetworkChanged);
         }
-        let (route_probe, family) = routes.start(scope, candidate, now)?;
-        if route_probe || family == Some(FamilyAttempt::Probe) {
+        let (route_probe, family) = routes.start_with_gen(scope, candidate, now)?;
+        if route_probe || matches!(family, Some((FamilyAttempt::Probe, _))) {
             crate::trace::event(
                 "route_probe",
                 format_args!(
@@ -1009,18 +1106,20 @@ impl<'a> RouteUse<'a> {
         // transport reached Telegram; it must only degrade this (Scope, Candidate)
         // and must NOT open the cross-DC family circuit breaker.
         if matches!(evidence, Evidence::TransportError(_)) {
-            if self.family.take().is_some() {
-                manager.finish_family(self.scope, self.candidate, None, now);
+            if let Some((_, gen)) = self.family.take() {
+                manager.finish_family_gen(self.scope, self.candidate, Some(gen), None, now);
             }
         } else {
-            let outcome = match (self.family, evidence) {
+            let outcome = match (self.family.map(|(k, _)| k), evidence) {
                 (_, Evidence::DialFailure | Evidence::PeerFailure | Evidence::ResponseTimeout) => Some(class),
                 (Some(FamilyAttempt::Dial), Evidence::TransportVerified | Evidence::Reachable)
                 | (_, Evidence::ProtocolResponse | Evidence::Sustained) => Some(FailureClass::None),
                 _ => None,
             };
-            if outcome.is_some() && self.family.take().is_some() {
-                manager.finish_family(self.scope, self.candidate, outcome, now);
+            if outcome.is_some() {
+                if let Some((_, gen)) = self.family.take() {
+                    manager.finish_family_gen(self.scope, self.candidate, Some(gen), outcome, now);
+                }
             }
         }
         if matches!(evidence, Evidence::Reachable | Evidence::TransportVerified) {
@@ -1059,8 +1158,8 @@ impl Drop for RouteUse<'_> {
             return;
         }
         let mut manager = self.manager.lock();
-        if self.family.take().is_some() {
-            manager.finish_family(self.scope, self.candidate, None, Instant::now());
+        if let Some((_, gen)) = self.family.take() {
+            manager.finish_family_gen(self.scope, self.candidate, Some(gen), None, Instant::now());
         }
         if self.route_probe {
             if let Some(health) = manager.health
@@ -1329,8 +1428,8 @@ mod tests {
         let mut routes = manager();
         let cf = open_family(&mut routes, scope, now);
         let after = now + Duration::from_secs(4);
-        let (route_probe, family) = routes.start(scope, &cf, after).unwrap();
-        assert_eq!(family, Some(FamilyAttempt::Probe));
+        let (route_probe, family) = routes.start_with_gen(scope, &cf, after).unwrap();
+        assert_eq!(family.map(|(attempt, _)| attempt), Some(FamilyAttempt::Probe));
         let routes = Mutex::new(routes);
         let probe = RouteUse { manager: &routes, scope, candidate: &cf, route_probe, family, started: after };
         assert!(routes.lock().retry_cooled_routes(scope.epoch, after));
@@ -1355,7 +1454,7 @@ mod tests {
                 let (routes, cf, barrier, admitted) = (&routes, &cf, &barrier, &admitted);
                 threads.spawn(move || {
                     barrier.wait();
-                    let attempt = routes.lock().start(scope, cf, now + Duration::from_secs(4));
+                    let attempt = routes.lock().start_with_gen(scope, cf, now + Duration::from_secs(4));
                     let permit = attempt.ok().map(|(route_probe, family)| {
                         admitted.fetch_add(1, Ordering::Relaxed);
                         RouteUse { manager: routes, scope, candidate: cf, route_probe, family, started: now }
@@ -1376,7 +1475,7 @@ mod tests {
         let cf = open_family(&mut routes, scope, now);
         let routes = Mutex::new(routes);
         let attempt = |now| {
-            let (route_probe, family) = routes.lock().start(scope, &cf, now).unwrap();
+            let (route_probe, family) = routes.lock().start_with_gen(scope, &cf, now).unwrap();
             RouteUse { manager: &routes, scope, candidate: &cf, route_probe, family, started: now }
         };
         let after = now + Duration::from_secs(4);
@@ -1659,5 +1758,148 @@ mod tests {
         // DC1 remains cooled down (protected against reconnect storms) while DC2 and DC5 stay healthy.
         assert_eq!(routes.start(dc1, &cf_dc1, now + Duration::from_secs(2)), Err(SkipReason::FamilyCooling));
         assert_eq!(routes.diagnostics(epoch, now)["workingRoutes"], 2);
+    }
+
+    #[test]
+    fn worker_failure_does_not_cool_other_worker_with_same_destination() {
+        let now = Instant::now();
+        let epoch = (11u64 << 3) | 1;
+        let dc1_main = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let dc1_media = Scope { epoch, dc: DcKey::new(1, true, false) };
+        let dc2_main = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let worker_a = Candidate::new(
+            Route::WorkerWss,
+            "worker-a.example".into(),
+            "192.0.2.44".into(),
+            true,
+        );
+        let worker_b = Candidate::new(
+            Route::WorkerWss,
+            "worker-b.example".into(),
+            "192.0.2.44".into(),
+            true,
+        );
+        let mut routes = manager();
+
+        // Four dial timeouts on Worker A cool only Worker A for DC1 main.
+        for _ in 0..FAMILY_THRESHOLD {
+            assert_eq!(routes.start(dc1_main, &worker_a, now), Ok((false, Some(FamilyAttempt::Dial))));
+        }
+        for _ in 0..FAMILY_THRESHOLD {
+            routes.finish_family(dc1_main, &worker_a, Some(FailureClass::Timeout), now);
+        }
+        assert_eq!(routes.start(dc1_main, &worker_a, now), Err(SkipReason::FamilyCooling));
+
+        // Independent Worker B with the same Telegram destination IP is NOT blocked.
+        assert_eq!(routes.start(dc1_main, &worker_b, now), Ok((false, Some(FamilyAttempt::Dial))));
+        routes.finish_family(dc1_main, &worker_b, Some(FailureClass::None), now);
+        routes.record(dc1_main, &worker_b, Evidence::ProtocolResponse, None, now);
+
+        // Same Worker A on media role and on DC2 is also isolated.
+        assert_eq!(routes.start(dc1_media, &worker_a, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(routes.start(dc2_main, &worker_a, now), Ok((false, Some(FamilyAttempt::Dial))));
+
+        // After cooldown expires, Worker A admits exactly one half-open probe.
+        let after = now + Duration::from_secs(5);
+        assert_eq!(routes.start(dc1_main, &worker_a, after), Ok((false, Some(FamilyAttempt::Probe))));
+        assert_eq!(routes.start(dc1_main, &worker_a, after), Err(SkipReason::FamilyCooling));
+        // Cancelling the probe releases the slot cleanly.
+        routes.finish_family(dc1_main, &worker_a, None, after);
+        assert_eq!(routes.start(dc1_main, &worker_a, after), Ok((false, Some(FamilyAttempt::Probe))));
+    }
+
+    #[test]
+    fn breaker_storage_prunes_stale_entries_and_caps_size_in_same_epoch() {
+        let now = Instant::now();
+        let epoch = (12u64 << 3) | 1;
+        let mut routes = manager();
+
+        // Populate 6 DCs x 2 roles x 32 CF endpoints = 384 distinct breakers in the same epoch.
+        for dc in 1i32..=6 {
+            for media in [false, true] {
+                let scope = Scope { epoch, dc: DcKey::new(dc, media, false) };
+                for idx in 0..32 {
+                    let cand = Candidate::new(
+                        Route::CfWss,
+                        format!("kws{dc}.cf-{idx}.example"),
+                        format!("cf-{idx}.example"),
+                        true,
+                    );
+                    assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+                    routes.finish_family(scope, &cand, Some(FailureClass::None), now);
+                }
+            }
+        }
+        assert!(routes.family.len() <= MAX_BREAKERS, "family len {} exceeded cap {}", routes.family.len(), MAX_BREAKERS);
+        assert!(routes.health.len() <= MAX_ROUTES);
+
+        // Add one active cooldown breaker and one active in-flight permit.
+        let scope_keep = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let cooling_cand = Candidate::new(Route::CfWss, "kws1.cooling.example".into(), "cooling.example".into(), true);
+        for _ in 0..FAMILY_THRESHOLD {
+            assert_eq!(routes.start(scope_keep, &cooling_cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+        }
+        for _ in 0..FAMILY_THRESHOLD {
+            routes.finish_family(scope_keep, &cooling_cand, Some(FailureClass::Timeout), now);
+        }
+        let inflight_cand = Candidate::new(Route::CfWss, "kws1.inflight.example".into(), "inflight.example".into(), true);
+        assert_eq!(routes.start(scope_keep, &inflight_cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+
+        // Advance time by 2 hours in the SAME epoch and trigger order().
+        let later = now + Duration::from_secs(2 * 3600);
+        let mut dummy = vec![cooling_cand.clone()];
+        routes.order(scope_keep, &mut dummy, later, true);
+
+        // Stale entries are gone; active in-flight permit is preserved.
+        assert_eq!(routes.family.len(), 1);
+        assert!(routes.family.contains_key(&Manager::breaker_key(scope_keep, &inflight_cand)));
+    }
+
+    #[test]
+    fn stale_evicted_breaker_attempt_cannot_mutate_recreated_breaker() {
+        let now = Instant::now();
+        let epoch = (13u64 << 3) | 1;
+        let scope = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let cand = Candidate::new(Route::CfWss, "kws2.reborn.example".into(), "reborn.example".into(), true);
+        let mut routes = manager();
+
+        let (_, first_attempt) = routes.start_with_gen(scope, &cand, now).unwrap();
+        let (_, old_gen) = first_attempt.unwrap();
+        routes.finish_family_gen(scope, &cand, Some(old_gen), Some(FailureClass::None), now);
+
+        // Evict by TTL in same epoch.
+        let later = now + Duration::from_secs(2 * 3600);
+        routes.prune_breakers(epoch, later);
+        assert!(!routes.family.contains_key(&Manager::breaker_key(scope, &cand)));
+
+        // Recreate fresh breaker with a newer generation.
+        let (_, second_attempt) = routes.start_with_gen(scope, &cand, later).unwrap();
+        let (_, new_gen) = second_attempt.unwrap();
+        assert_ne!(old_gen, new_gen);
+
+        // Late failure from old_gen must NOT alter the new breaker's in_flight or failure count.
+        routes.finish_family_gen(scope, &cand, Some(old_gen), Some(FailureClass::Timeout), later);
+        let fresh = routes.family.get(&Manager::breaker_key(scope, &cand)).unwrap();
+        assert_eq!(fresh.in_flight, 1);
+        assert_eq!(fresh.consecutive, 0);
+    }
+
+    #[test]
+    fn ws80_failure_does_not_cool_wss443_on_same_cf_domain() {
+        let now = Instant::now();
+        let epoch = (14u64 << 3) | 1;
+        let scope = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let ws80 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), false);
+        let wss443 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
+        let mut routes = manager();
+
+        for _ in 0..FAMILY_THRESHOLD {
+            assert_eq!(routes.start(scope, &ws80, now), Ok((false, Some(FamilyAttempt::Dial))));
+        }
+        for _ in 0..FAMILY_THRESHOLD {
+            routes.finish_family(scope, &ws80, Some(FailureClass::Timeout), now);
+        }
+        assert_eq!(routes.start(scope, &ws80, now), Err(SkipReason::FamilyCooling));
+        assert_eq!(routes.start(scope, &wss443, now), Ok((false, Some(FamilyAttempt::Dial))));
     }
 }
