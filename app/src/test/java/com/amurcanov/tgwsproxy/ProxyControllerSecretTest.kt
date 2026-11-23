@@ -18,5 +18,7 @@ class ProxyControllerSecretTest {
         assertFalse(ProxyController.isValidSecret("0123456789abcdef"))
         assertFalse(ProxyController.isValidSecret("0123456789abcdef0123456789abcdef00"))
         assertFalse(ProxyController.isValidSecret("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+        assertFalse(ProxyController.isValidSecret("\u0660".repeat(32)))
+        assertFalse(ProxyController.isValidSecret("\u0966".repeat(32)))
     }
 }

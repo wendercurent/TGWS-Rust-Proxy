@@ -769,6 +769,10 @@ where
                 }
                 STATS.bytes_down.fetch_add(data.len() as i64, Ordering::Relaxed);
                 *activity.lock() = std::time::Instant::now();
+                if transport_error {
+                    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, conn_write.shutdown()).await;
+                    return "transport_error";
+                }
             }
         };
         let watchdog = async {
@@ -856,6 +860,7 @@ enum TcpClose {
     ClientWrite,
     ClientBackpressure,
     FirstResponseTimeout,
+    TransportError,
 }
 
 impl TcpClose {
@@ -870,6 +875,7 @@ impl TcpClose {
             Self::ClientWrite => "client_write",
             Self::ClientBackpressure => "client_backpressure",
             Self::FirstResponseTimeout => "first_response_timeout",
+            Self::TransportError => "transport_error",
         }
     }
 }
@@ -1017,6 +1023,10 @@ async fn bridge_tcp_observed<CR, CW>(
             }
             STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
             delivered += n;
+            if transport_error {
+                let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, c_write.shutdown()).await;
+                return Err(TcpClose::TransportError);
+            }
             let sent = up_bytes.load(Ordering::Relaxed) > 0;
             if sent && framed && !transport_error && !reported_response && delivered >= 32 {
                 reported_response = true;
@@ -2591,6 +2601,67 @@ mod route_policy_tests {
         .await;
         assert!(!result);
         assert!(events.is_empty(), "idle socket without client request must not record timeout: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn ws_terminal_transport_error_delivers_code_and_closes_promptly() {
+        let (ws, mut peer) = crate::ws::tests::loopback_ws().await;
+        let (mut client, proxy) = tokio::io::duplex(64);
+        client.write_all(b"client-request").await.unwrap();
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let mut events = Vec::new();
+        let session = trace::Session::new(2, 1);
+
+        // Peer sends intermediate-framed MTProto -404 error (encrypted with tg_dec keystream) and keeps socket open.
+        let mut frame = Vec::with_capacity(8);
+        frame.extend_from_slice(&4u32.to_le_bytes());
+        frame.extend_from_slice(&(-404i32).to_le_bytes());
+        let mut peer_enc = cipher();
+        peer_enc.xor(&mut frame);
+        let peer_task = tokio::spawn(async move {
+            peer.write_all(&build_frame(OP_BINARY, &frame, false)).await.unwrap();
+            // Deliberately keep peer open past the test deadline.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let started = std::time::Instant::now();
+        trace::SESSION
+            .scope(session, async {
+                trace::set_protocol(PROTO_INTERMEDIATE_INT);
+                tokio::time::timeout(
+                    Duration::from_millis(250),
+                    bridge_ws(
+                        read,
+                        write,
+                        ws,
+                        "err-404".into(),
+                        2,
+                        false,
+                        None,
+                        cipher(),
+                        cipher(),
+                        cipher(),
+                        cipher(),
+                        CancellationToken::new(),
+                        Some(Duration::from_millis(65)),
+                        |evidence| events.push(evidence),
+                    ),
+                )
+                .await
+                .expect("WS relay stayed open after terminal -404 transport error");
+            })
+            .await;
+
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert_eq!(events, [Evidence::TransportError(-404)]);
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        let mut client_dec = cipher();
+        client_dec.xor(&mut received);
+        assert_eq!(received.len(), 8);
+        assert_eq!(i32::from_le_bytes(received[4..8].try_into().unwrap()), -404);
+        peer_task.abort();
     }
 
     #[tokio::test]

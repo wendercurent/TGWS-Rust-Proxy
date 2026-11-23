@@ -118,6 +118,8 @@ object ProxyController {
     }
 
     internal fun isValidSecret(value: String): Boolean {
-        return value.length == 32 && value.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
+        return value.length == 32 && value.all {
+            it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
+        }
     }
 }
