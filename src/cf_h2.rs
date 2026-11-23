@@ -169,10 +169,30 @@ impl Drop for H2Lane {
     }
 }
 
-struct ResetOnDrop(h2::SendStream<Bytes>);
+struct ResetOnDrop {
+    stream: h2::SendStream<Bytes>,
+    armed: bool,
+}
+
+impl ResetOnDrop {
+    fn new(stream: h2::SendStream<Bytes>) -> Self {
+        Self {
+            stream,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
 impl Drop for ResetOnDrop {
     fn drop(&mut self) {
-        self.0.send_reset(h2::Reason::CANCEL);
+        if self.armed {
+            self.stream.send_reset(h2::Reason::CANCEL);
+        }
+        // `self.stream` is always dropped normally so h2 releases its wired stream slot.
     }
 }
 
@@ -466,10 +486,10 @@ impl H2Lane {
         let (response, stream) = sender
             .send_request(request, false)
             .map_err(|e| H2Error::Transport(e.to_string()))?;
-        let mut stream = ResetOnDrop(stream);
+        let mut stream = ResetOnDrop::new(stream);
         while !body.is_empty() {
-            stream.0.reserve_capacity(body.len().min(UPLOAD_CHUNK_SIZE));
-            let capacity = poll_fn(|cx| stream.0.poll_capacity(cx))
+            stream.stream.reserve_capacity(body.len().min(UPLOAD_CHUNK_SIZE));
+            let capacity = poll_fn(|cx| stream.stream.poll_capacity(cx))
                 .await
                 .ok_or(H2Error::Closed)?
                 .map_err(|e| H2Error::Transport(e.to_string()))?;
@@ -479,7 +499,7 @@ impl H2Lane {
             }
             let chunk = body.split_to(take);
             stream
-                .0
+                .stream
                 .send_data(chunk, body.is_empty())
                 .map_err(|e| H2Error::Transport(e.to_string()))?;
         }
@@ -553,7 +573,8 @@ impl H2Lane {
             )));
         }
         // Disarm reset now that the full response completed cleanly.
-        std::mem::forget(stream);
+        // `stream` drops normally here, releasing the h2 SendStream without RST_STREAM.
+        stream.disarm();
         Ok(Reply {
             bytes: out,
             _budget: reply_budget,
@@ -577,8 +598,22 @@ struct LaneSlot {
     failed_until: Option<Instant>,
 }
 
+struct PoolState {
+    highest_epoch: u64,
+    slots: HashMap<(u64, String), Arc<tokio::sync::Mutex<LaneSlot>>>,
+}
+
+impl Default for PoolState {
+    fn default() -> Self {
+        Self {
+            highest_epoch: 0,
+            slots: HashMap::new(),
+        }
+    }
+}
+
 pub struct H2Pool {
-    slots: Mutex<HashMap<(u64, String), Arc<tokio::sync::Mutex<LaneSlot>>>>,
+    state: Mutex<PoolState>,
 }
 
 impl Default for H2Pool {
@@ -590,19 +625,44 @@ impl Default for H2Pool {
 impl H2Pool {
     pub fn new() -> Self {
         Self {
-            slots: Mutex::new(HashMap::new()),
+            state: Mutex::new(PoolState::default()),
         }
     }
 
+    #[inline]
+    fn epoch_gen(epoch: u64) -> u64 {
+        epoch >> 3
+    }
+
+    /// Monotonic generation-fenced eviction: a stale sweep for epoch N never deletes
+    /// slots belonging to a newer epoch N+1.
     pub fn evict_stale_epoch(&self, current_epoch: u64) {
-        let mut slots = self.slots.lock();
-        slots.retain(|(epoch, _), _| *epoch == current_epoch);
+        let mut state = self.state.lock();
+        if current_epoch == u64::MAX {
+            state.slots.clear();
+            state.highest_epoch = 0;
+            return;
+        }
+        let cur_gen = Self::epoch_gen(current_epoch);
+        let high_gen = Self::epoch_gen(state.highest_epoch);
+        if cur_gen < high_gen {
+            return;
+        }
+        if cur_gen > high_gen || state.highest_epoch == 0 {
+            state.highest_epoch = current_epoch;
+        }
+        let keep_epoch = state.highest_epoch;
+        let keep_gen = Self::epoch_gen(keep_epoch);
+        state
+            .slots
+            .retain(|(epoch, _), _| Self::epoch_gen(*epoch) > keep_gen || *epoch == keep_epoch);
     }
 
     pub fn prune_idle(&self, now: Instant) {
         let entries: Vec<_> = self
-            .slots
+            .state
             .lock()
+            .slots
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -616,22 +676,37 @@ impl H2Pool {
                 }
                 let cooling = slot.failed_until.is_some_and(|u| u > now);
                 if slot.lane.is_none() && !cooling {
-                    dead_keys.push(key);
+                    dead_keys.push((key, slot_mutex.clone()));
                 }
             }
         }
         if !dead_keys.is_empty() {
-            let mut slots = self.slots.lock();
-            for key in dead_keys {
-                slots.remove(&key);
+            let mut state = self.state.lock();
+            for (key, expected_slot) in dead_keys {
+                let should_remove = match state.slots.get(&key) {
+                    Some(current_slot) if Arc::ptr_eq(current_slot, &expected_slot) => {
+                        match current_slot.try_lock() {
+                            Ok(slot) => {
+                                let cooling = slot.failed_until.is_some_and(|u| u > now);
+                                slot.lane.is_none() && !cooling
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if should_remove {
+                    state.slots.remove(&key);
+                }
             }
         }
     }
 
     pub fn active_connections(&self, epoch: u64) -> usize {
         let entries: Vec<_> = self
-            .slots
+            .state
             .lock()
+            .slots
             .iter()
             .filter(|((e, _), _)| *e == epoch)
             .map(|(_, v)| v.clone())
@@ -642,6 +717,28 @@ impl H2Pool {
                 if let Some(lane) = &slot.lane {
                     if lane.is_alive() {
                         total += lane.active_sessions();
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    pub fn active_lanes(&self, epoch: u64) -> usize {
+        let entries: Vec<_> = self
+            .state
+            .lock()
+            .slots
+            .iter()
+            .filter(|((e, _), _)| *e == epoch)
+            .map(|(_, v)| v.clone())
+            .collect();
+        let mut total = 0usize;
+        for slot_mutex in entries {
+            if let Ok(slot) = slot_mutex.try_lock() {
+                if let Some(lane) = &slot.lane {
+                    if lane.is_alive() {
+                        total += 1;
                     }
                 }
             }
@@ -695,13 +792,24 @@ impl H2Pool {
         cancel: CancellationToken,
     ) -> Result<Arc<H2Lane>, H2Error> {
         let slot = {
-            let mut slots = self.slots.lock();
-            slots
+            let mut state = self.state.lock();
+            if Self::epoch_gen(epoch) < Self::epoch_gen(state.highest_epoch) {
+                return Err(H2Error::NetworkChanged);
+            }
+            if Self::epoch_gen(epoch) > Self::epoch_gen(state.highest_epoch) || state.highest_epoch == 0 {
+                state.highest_epoch = epoch;
+            }
+            state
+                .slots
                 .entry((epoch, host.to_ascii_lowercase()))
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(LaneSlot::default())))
                 .clone()
         };
-        let mut guard = slot.lock().await;
+        let mut guard = tokio::select! {
+            _ = cancel.cancelled() => return Err(H2Error::Cancelled),
+            _ = trace::network_changed(epoch) => return Err(H2Error::NetworkChanged),
+            g = slot.lock() => g,
+        };
         let now = Instant::now();
         let cooling = guard.failed_until.or_else(|| {
             guard
@@ -1061,6 +1169,8 @@ where
                                     &mut clt_encryptor,
                                     &reply.bytes,
                                     proto_int,
+                                    epoch,
+                                    &cancel,
                                 ).await?;
                                 stats.packets_received += 1;
                                 stats.bytes_down += reply.bytes.len() as u64;
@@ -1090,6 +1200,8 @@ where
                             &mut clt_encryptor,
                             &reply.bytes,
                             proto_int,
+                            epoch,
+                            &cancel,
                         ).await?;
                         stats.packets_received += 1;
                         stats.bytes_down += reply.bytes.len() as u64;
@@ -1135,14 +1247,19 @@ async fn write_encoded_reply<W: AsyncWrite + Unpin>(
     encryptor: &mut TrackedStream,
     body: &[u8],
     proto_int: u32,
+    epoch: u64,
+    cancel: &CancellationToken,
 ) -> Result<(), H2Error> {
     let mut encoded = encode_mtproto_reply(body, proto_int)?;
     encryptor.xor(&mut encoded);
-    writer
-        .write_all(&encoded)
-        .await
-        .map_err(|_| H2Error::Closed)?;
-    Ok(())
+    tokio::select! {
+        _ = cancel.cancelled() => Err(H2Error::Cancelled),
+        _ = trace::network_changed(epoch) => Err(H2Error::NetworkChanged),
+        res = timeout(REQUEST_TIMEOUT, writer.write_all(&encoded)) => {
+            res.map_err(|_| H2Error::Timeout("client_write".into()))?
+                .map_err(|_| H2Error::Closed)
+        }
+    }
 }
 
 /// Test-only helper to connect an H2Lane to a local loopback TLS server with a custom root cert.
@@ -1478,8 +1595,8 @@ mod tests {
         .unwrap();
 
         {
-            let mut slots = pool.slots.lock();
-            slots.insert(
+            let mut state = pool.state.lock();
+            state.slots.insert(
                 (epoch1, "kws2.test.local".into()),
                 Arc::new(tokio::sync::Mutex::new(LaneSlot {
                     lane: Some(lane.clone()),
@@ -1487,20 +1604,20 @@ mod tests {
                 })),
             );
         }
-        assert_eq!(pool.slots.lock().len(), 1);
+        assert_eq!(pool.state.lock().slots.len(), 1);
 
         // Idle pruning before TTL keeps the lane.
         pool.prune_idle(Instant::now() + Duration::from_secs(10));
-        assert_eq!(pool.slots.lock().len(), 1);
+        assert_eq!(pool.state.lock().slots.len(), 1);
 
         // Idle pruning after IDLE_LANE_TTL removes the inactive lane.
         pool.prune_idle(Instant::now() + IDLE_LANE_TTL + Duration::from_secs(5));
-        assert_eq!(pool.slots.lock().len(), 0);
+        assert_eq!(pool.state.lock().slots.len(), 0);
 
         // Re-insert and verify network epoch handover immediately evicts stale epoch.
         {
-            let mut slots = pool.slots.lock();
-            slots.insert(
+            let mut state = pool.state.lock();
+            state.slots.insert(
                 (epoch1, "kws2.test.local".into()),
                 Arc::new(tokio::sync::Mutex::new(LaneSlot {
                     lane: Some(lane),
@@ -1509,6 +1626,178 @@ mod tests {
             );
         }
         pool.evict_stale_epoch(epoch1.wrapping_add(8));
-        assert_eq!(pool.slots.lock().len(), 0);
+        assert_eq!(pool.state.lock().slots.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn h2_128_sequential_and_parallel_posts_release_send_streams_without_leak_or_spurious_reset() {
+        // Server enforces max_concurrent_streams(16): if SendStream were leaked via
+        // mem::forget, the 17th POST would stall/fail waiting for a stream slot.
+        let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_count = Arc::new(AtomicU32::new(0));
+        let reset_count = Arc::new(AtomicU32::new(0));
+        let post_count_srv = post_count.clone();
+        let reset_count_srv = reset_count.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { break };
+                let acceptor = acceptor.clone();
+                let post_count = post_count_srv.clone();
+                let reset_count = reset_count_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let Ok(mut conn) = h2::server::Builder::new()
+                        .max_concurrent_streams(16)
+                        .handshake(tls)
+                        .await
+                    else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let post_count = post_count.clone();
+                        let reset_count = reset_count.clone();
+                        tokio::spawn(async move {
+                            if req.method() == Method::HEAD {
+                                let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                                let _ = respond.send_response(resp, true);
+                                return;
+                            }
+                            let mut body = req.into_body();
+                            let mut req_bytes = Vec::new();
+                            while let Some(chunk) = body.data().await {
+                                match chunk {
+                                    Ok(c) => {
+                                        req_bytes.extend_from_slice(&c);
+                                        let _ = body.flow_control().release_capacity(c.len());
+                                    }
+                                    Err(_) => {
+                                        reset_count.fetch_add(1, Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                            post_count.fetch_add(1, Ordering::Relaxed);
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-length", req_bytes.len())
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let _ = send.send_data(Bytes::from(req_bytes), true);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        let epoch = trace::network();
+        let lane = connect_loopback_lane_for_test(
+            addr,
+            "kws2.test.local",
+            client_cfg,
+            epoch,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        // 1. 128 sequential POSTs on a 16-stream-capped H2 connection.
+        let receiving = Arc::new(AtomicUsize::new(0));
+        for i in 0u32..128 {
+            let mut payload = vec![0xAAu8; 32];
+            payload[..4].copy_from_slice(&i.to_le_bytes());
+            let upload = lane.prepare(Bytes::from(payload.clone())).unwrap();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                lane.clone().post(upload, receiving.clone(), CancellationToken::new()),
+            )
+            .await
+            .expect("sequential POST must not hang due to leaked h2 SendStream")
+            .unwrap();
+            assert_eq!(reply.bytes, payload);
+        }
+        assert_eq!(post_count.load(Ordering::Relaxed), 128);
+        assert_eq!(reset_count.load(Ordering::Relaxed), 0, "successful POSTs must not send RST_STREAM");
+
+        // 2. 32 parallel POSTs (exceeds max_concurrent_streams(16), exercises backpressure & release).
+        let mut futs = FuturesUnordered::new();
+        for i in 0u32..32 {
+            let mut payload = vec![0xBBu8; 32];
+            payload[..4].copy_from_slice(&i.to_le_bytes());
+            let upload = lane.prepare(Bytes::from(payload.clone())).unwrap();
+            let lane_c = lane.clone();
+            let rec_c = receiving.clone();
+            futs.push(async move {
+                let reply = lane_c.post(upload, rec_c, CancellationToken::new()).await.unwrap();
+                assert_eq!(reply.bytes, payload);
+            });
+        }
+        while futs.next().await.is_some() {}
+        assert_eq!(post_count.load(Ordering::Relaxed), 160);
+        assert_eq!(reset_count.load(Ordering::Relaxed), 0);
+
+        // 3. Semaphore permits (requests & bytes) must be 100% returned after all POSTs finish.
+        assert_eq!(lane.requests.available_permits(), LANE_MAX_REQUESTS);
+        assert_eq!(lane.bytes.available_permits(), LANE_MAX_BYTES);
+        assert_eq!(lane.active_sessions(), 0);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn h2_pool_epoch_fencing_and_prune_identity_recheck() {
+        let pool = Arc::new(H2Pool::new());
+        let epoch_old = trace::change_network(1, 8800, true);
+        let epoch_new = trace::change_network(2, 8801, true);
+
+        // Register a newer epoch slot first.
+        {
+            let mut state = pool.state.lock();
+            state.highest_epoch = epoch_new;
+            state.slots.insert(
+                (epoch_new, "kws2.new.example".into()),
+                Arc::new(tokio::sync::Mutex::new(LaneSlot {
+                    lane: None,
+                    failed_until: Some(Instant::now() + Duration::from_secs(30)),
+                })),
+            );
+        }
+
+        // Stale epoch_old sweep MUST NOT delete epoch_new's slot!
+        pool.evict_stale_epoch(epoch_old);
+        assert!(
+            pool.state.lock().slots.contains_key(&(epoch_new, "kws2.new.example".into())),
+            "stale epoch sweep must never delete newer epoch slot"
+        );
+
+        // Stale open_host for epoch_old must immediately return NetworkChanged without inserting.
+        let res = pool
+            .open_host(epoch_old, "kws2.old.example", "old.example", CancellationToken::new())
+            .await;
+        assert!(matches!(res, Err(H2Error::NetworkChanged)));
+        assert!(!pool.state.lock().slots.contains_key(&(epoch_old, "kws2.old.example".into())));
+
+        // Concurrent cancel while waiting on a contended slot mutex must exit promptly.
+        let slot_key = (epoch_new, "kws2.contended.example".into());
+        let contended = Arc::new(tokio::sync::Mutex::new(LaneSlot::default()));
+        pool.state.lock().slots.insert(slot_key.clone(), contended.clone());
+        let _hold = contended.lock().await;
+        let cancel = CancellationToken::new();
+        let pool_c = pool.clone();
+        let cancel_c = cancel.clone();
+        let waiter = tokio::spawn(async move {
+            pool_c.open_host(epoch_new, "kws2.contended.example", "contended.example", cancel_c).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.cancel();
+        let wait_res = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("slot mutex wait must be cancellable")
+            .unwrap();
+        assert!(matches!(wait_res, Err(H2Error::Cancelled)));
     }
 }
