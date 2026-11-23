@@ -44,6 +44,9 @@ class SettingsStore(private val context: Context) {
         val WORKER_DOMAINS = stringPreferencesKey("worker_domains")
         val BUFFER_KB = intPreferencesKey("buffer_kb")
         val CF_PLAIN_WS80 = booleanPreferencesKey("cf_plain_ws80")
+        val CF_WS80_WIFI = booleanPreferencesKey("cf_ws80_wifi")
+        val CF_WS80_WIFI_CONSENTED = booleanPreferencesKey("cf_ws80_wifi_consented")
+        val CF_H2_MEDIA = booleanPreferencesKey("cf_h2_media")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val SECRET_KEY = stringPreferencesKey("secret_key")
         val LOG_SHOW_DEBUG = booleanPreferencesKey("log_show_debug")
@@ -97,6 +100,9 @@ class SettingsStore(private val context: Context) {
     val workerDomains: Flow<String> = context.dataStore.data.map { it[Keys.WORKER_DOMAINS] ?: "" }
     val bufferKb: Flow<Int> = context.dataStore.data.map { it[Keys.BUFFER_KB] ?: 256 }
     val cfPlainWs80: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_PLAIN_WS80] ?: false }
+    val cfWs80Wifi: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_WS80_WIFI] ?: false }
+    val cfWs80WifiConsented: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_WS80_WIFI_CONSENTED] ?: false }
+    val cfH2Media: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_H2_MEDIA] ?: false }
     val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_START_ON_BOOT] ?: false }
     val secretKey: Flow<String> = context.dataStore.data.map { it[Keys.SECRET_KEY] ?: "" }
 
@@ -222,11 +228,16 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    suspend fun saveCfWs80WifiConsented(consented: Boolean) {
+        context.dataStore.edit { it[Keys.CF_WS80_WIFI_CONSENTED] = consented }
+    }
+
     suspend fun saveAll(isDcAuto: Boolean, dc1: String, dc2: String, dc3: String, dc4: String, dc5: String, dc203: String,
                         dc1m: String, dc2m: String, dc3m: String, dc4m: String, dc5m: String, dc203m: String,
                         isExperimental: Boolean, bindIp: String, port: String, poolSize: Int,
                         cfproxyEnabled: Boolean, customCfDomainEnabled: Boolean, customCfDomain: String, secretKey: String,
-                        bufferKb: Int, workerDomains: String, cfPlainWs80: Boolean) {
+                        bufferKb: Int, workerDomains: String, cfPlainWs80: Boolean,
+                        cfWs80Wifi: Boolean = false, cfH2Media: Boolean = false) {
         context.dataStore.edit {
             it[Keys.IS_DC_AUTO] = isDcAuto
             it[Keys.DC1] = dc1
@@ -251,6 +262,8 @@ class SettingsStore(private val context: Context) {
             it[Keys.WORKER_DOMAINS] = workerDomains
             it[Keys.BUFFER_KB] = bufferKb
             it[Keys.CF_PLAIN_WS80] = cfPlainWs80
+            it[Keys.CF_WS80_WIFI] = cfWs80Wifi
+            it[Keys.CF_H2_MEDIA] = cfH2Media
             it[Keys.SECRET_KEY] = secretKey
         }
     }

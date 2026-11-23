@@ -238,6 +238,13 @@
     <string name="settings_domains_invalid">Enter a domain such as example.com. Addresses and secrets are not accepted.</string>
     <string name="settings_cf_ws80">Cloudflare WebSocket port 80</string>
     <string name="settings_cf_ws80_warning">Cloudflare WS/80 can help with mobile carrier restrictions, but does not use TLS encryption or remote server certificate verification. MTProto payloads remain encrypted, while network metadata is less protected.</string>
+    <string name="settings_cf_ws80_wifi">Allow CF WS/80 on Wi-Fi</string>
+    <string name="settings_cf_ws80_wifi_desc">Use WebSocket without TLS via Cloudflare when a regular connection is unavailable. Can help on restricted networks. Outer transport has no TLS encryption or server authentication.</string>
+    <string name="settings_cf_ws80_wifi_consent_title">Allow plaintext WS/80 on Wi-Fi?</string>
+    <string name="settings_cf_ws80_wifi_consent_body">Cloudflare/Worker WS/80 on Wi-Fi has no TLS encryption and no server certificate authentication on the outer transport. MTProto encryption remains active, but network metadata is less protected. Enable only if TLS/443 is blocked on your Wi-Fi network.</string>
+    <string name="settings_cf_ws80_wifi_consent_confirm">Allow</string>
+    <string name="settings_cf_h2_media">Media over HTTP/2 (experimental)</string>
+    <string name="settings_cf_h2_media_desc">Transfer Telegram media over Cloudflare HTTP/2 (TLS/443, ALPN h2, verified certificates). Main DC routes remain unchanged.</string>
     <string name="ws80_suggest_title">Mobile network connection issues</string>
     <string name="ws80_suggest_message">Secure Telegram routes are currently unavailable. You can try Cloudflare WS/80.</string>
     <string name="ws80_suggest_open_settings">Open settings</string>

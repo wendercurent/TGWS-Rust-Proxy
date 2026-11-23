@@ -25,6 +25,8 @@ interface ProxyLibrary : Library {
     fun SetCfProxyConfig(enabled: Int, priority: Int, userDomain: String)
     fun SetCfWorkerDomains(domains: String)
     fun SetCfPlainWs80(enabled: Int)
+    fun SetCfWs80Wifi(enabled: Int)
+    fun SetCfH2MediaEnabled(enabled: Int)
     fun SetFakeTlsDomain(domain: String)
     fun SetDisableSecure(v: Int)
     fun SetForceTestDc(v: Int)
@@ -117,6 +119,18 @@ object NativeProxy {
 
     fun setCfPlainWs80(enabled: Boolean) {
         ProxyLibrary.INSTANCE.SetCfPlainWs80(if (enabled) 1 else 0)
+    }
+
+    fun setCfWs80Wifi(enabled: Boolean) {
+        try {
+            ProxyLibrary.INSTANCE.SetCfWs80Wifi(if (enabled) 1 else 0)
+        } catch (_: UnsatisfiedLinkError) { }
+    }
+
+    fun setCfH2MediaEnabled(enabled: Boolean) {
+        try {
+            ProxyLibrary.INSTANCE.SetCfH2MediaEnabled(if (enabled) 1 else 0)
+        } catch (_: UnsatisfiedLinkError) { }
     }
 
     fun setFakeTlsDomain(domain: String) {

@@ -978,6 +978,84 @@ impl Manager {
         );
     }
 
+    fn transport_diag(
+        &self,
+        epoch: u64,
+        now: Instant,
+        name: &'static str,
+        kind: Route,
+        secure: bool,
+        user_allowed: bool,
+    ) -> serde_json::Value {
+        let mut verified_responses: u64 = 0;
+        let mut last_ok_at: Option<Instant> = None;
+        let mut latency_ms: Option<u32> = None;
+        let mut max_cooldown_s: u64 = 0;
+        let mut last_dc: i32 = 0;
+        let mut last_role: &'static str = "any";
+        let mut active_routes: usize = 0;
+
+        for ((scope, cand), health) in &self.health {
+            if scope.epoch != epoch || cand.kind != kind || cand.secure != secure {
+                continue;
+            }
+            if health.response {
+                verified_responses = verified_responses.saturating_add(u64::from(health.sustained.max(1)));
+                if last_ok_at.is_none_or(|prev| health.updated > prev) {
+                    last_ok_at = Some(health.updated);
+                    last_dc = scope.dc.dc;
+                    last_role = if scope.dc.is_media != 0 { "media" } else { "main" };
+                }
+                if !health.probation {
+                    active_routes += 1;
+                }
+            }
+            if let Some(lat) = health.latency_ms {
+                latency_ms = Some(latency_ms.map_or(lat, |cur| cur.min(lat)));
+            }
+            if let Some(until) = health.cooldown.filter(|u| *u > now) {
+                max_cooldown_s = max_cooldown_s.max(until.saturating_duration_since(now).as_secs());
+            }
+        }
+
+        let mut last_failure = FailureClass::None;
+        let mut active_in_flight: usize = 0;
+        for (key, fam) in &self.family {
+            if key.scope.epoch != epoch || key.kind != kind || key.secure != secure {
+                continue;
+            }
+            active_in_flight = active_in_flight.saturating_add(usize::from(fam.in_flight));
+            if fam.last_failure != FailureClass::None {
+                last_failure = fam.last_failure;
+            }
+            if let Some(until) = fam.open_until.filter(|u| *u > now) {
+                max_cooldown_s = max_cooldown_s.max(until.saturating_duration_since(now).as_secs());
+            }
+        }
+
+        let available = user_allowed && max_cooldown_s == 0;
+        // Future AUTO-mode readiness: require >= 2 confirmed protocol responses (never a single probe)
+        // and respect explicit user consent for plaintext WS/80 routes.
+        let auto_eligible = available && verified_responses >= 2;
+
+        serde_json::json!({
+            "transport": name,
+            "secure": secure,
+            "enabled": user_allowed,
+            "available": available,
+            "last_protocol_response_age_s": last_ok_at.map(|t| now.saturating_duration_since(t).as_secs()),
+            "verified_responses": verified_responses,
+            "failure_class": last_failure.as_str(),
+            "latency_ms": latency_ms,
+            "cooldown_s": max_cooldown_s,
+            "dc": last_dc,
+            "role": last_role,
+            "epoch": epoch,
+            "active_connections": active_in_flight.max(active_routes),
+            "auto_eligible": auto_eligible,
+        })
+    }
+
     pub(crate) fn diagnostics(&self, epoch: u64, now: Instant) -> serde_json::Value {
         let mut routes: Vec<_> = self.preferred.iter()
             .filter(|(scope, pref)| scope.epoch == epoch && now.saturating_duration_since(pref.evidence) <= self.policy.preference_ttl)
@@ -1026,8 +1104,28 @@ impl Manager {
             .iter()
             .filter(|((scope, _), state)| scope.epoch == epoch && state.response && !state.probation)
             .count();
+        let net_kind = crate::trace::NetworkKind::from_epoch(epoch);
+        let cf_enabled = crate::config::CFPROXY_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+        let ws80_cell = crate::config::CFPROXY_PLAIN_WS80.load(std::sync::atomic::Ordering::Relaxed);
+        let ws80_wifi = crate::config::CF_WS80_WIFI.load(std::sync::atomic::Ordering::Relaxed);
+        let ws80_allowed = match net_kind {
+            crate::trace::NetworkKind::Cellular => cf_enabled && ws80_cell,
+            crate::trace::NetworkKind::Wifi => cf_enabled && ws80_wifi,
+            _ => false,
+        };
+        let worker_ws80_allowed = net_kind == crate::trace::NetworkKind::Wifi && ws80_wifi;
+        let tcp_allowed = crate::config::TCP_FALLBACK_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+        let transports = vec![
+            self.transport_diag(epoch, now, "DirectWss", Route::DirectWss, true, true),
+            self.transport_diag(epoch, now, "CfWss443", Route::CfWss, true, cf_enabled),
+            self.transport_diag(epoch, now, "CfWs80", Route::CfWss, false, ws80_allowed),
+            self.transport_diag(epoch, now, "WorkerWss443", Route::WorkerWss, true, true),
+            self.transport_diag(epoch, now, "WorkerWs80", Route::WorkerWss, false, worker_ws80_allowed),
+            crate::cf_h2::diagnostics_json(epoch, now),
+            self.transport_diag(epoch, now, "TcpFallback", Route::Tcp, false, tcp_allowed),
+        ];
         serde_json::json!({
-            "network": crate::trace::NetworkKind::from_epoch(epoch) as u8,
+            "network": net_kind as u8,
             "generation": crate::trace::NetworkKind::generation(epoch),
             "active": crate::config::STATS.connections_active.load(std::sync::atomic::Ordering::Relaxed),
             "lastPayloadSeconds": self.last_payload.filter(|(seen, _)| *seen == epoch)
@@ -1041,8 +1139,11 @@ impl Manager {
             "directDegraded": self.direct_is_degraded(epoch, now),
             "secureFailures": secure_failures,
             "workingRoutes": working_routes,
-            "cfPlainWs80": crate::config::CFPROXY_PLAIN_WS80.load(std::sync::atomic::Ordering::Relaxed),
-            "cfEnabled": crate::config::CFPROXY_ENABLED.load(std::sync::atomic::Ordering::Relaxed),
+            "cfPlainWs80": ws80_cell,
+            "cfWs80Wifi": ws80_wifi,
+            "cfH2Media": crate::cf_h2::h2_media_enabled(),
+            "cfEnabled": cf_enabled,
+            "transports": transports,
         })
     }
 }

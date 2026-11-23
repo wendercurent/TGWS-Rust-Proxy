@@ -98,6 +98,9 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(initialValue = 4)
     val savedBufferKb by settingsStore.bufferKb.collectAsStateWithLifecycle(initialValue = 256)
     val savedCfPlainWs80 by settingsStore.cfPlainWs80.collectAsStateWithLifecycle(initialValue = false)
+    val savedCfWs80Wifi by settingsStore.cfWs80Wifi.collectAsStateWithLifecycle(initialValue = false)
+    val savedCfWs80WifiConsented by settingsStore.cfWs80WifiConsented.collectAsStateWithLifecycle(initialValue = false)
+    val savedCfH2Media by settingsStore.cfH2Media.collectAsStateWithLifecycle(initialValue = false)
     val savedWorkerDomains by settingsStore.workerDomains.collectAsStateWithLifecycle(initialValue = "")
     val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
     val savedCustomDomainEnabled by settingsStore.customCfDomainEnabled.collectAsStateWithLifecycle(initialValue = false)
@@ -137,6 +140,9 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     var selectedPoolSize by rememberSaveable(savedPoolSize) { mutableIntStateOf(savedPoolSize) }
     var selectedBufferKb by rememberSaveable(savedBufferKb) { mutableIntStateOf(savedBufferKb) }
     var cfPlainWs80 by rememberSaveable(savedCfPlainWs80) { mutableStateOf(savedCfPlainWs80) }
+    var cfWs80Wifi by rememberSaveable(savedCfWs80Wifi) { mutableStateOf(savedCfWs80Wifi) }
+    var cfH2Media by rememberSaveable(savedCfH2Media) { mutableStateOf(savedCfH2Media) }
+    var confirmWifiWs80Consent by rememberSaveable { mutableStateOf(false) }
     var workerDomains by rememberSaveable(savedWorkerDomains) { mutableStateOf(savedWorkerDomains) }
     var cfEnabled by rememberSaveable(savedCfEnabled) { mutableStateOf(savedCfEnabled) }
     var customCfDomainEnabled by rememberSaveable(savedCustomDomainEnabled) { mutableStateOf(savedCustomDomainEnabled) }
@@ -164,7 +170,7 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
                 dc1mText, dc2mText, dc3mText, dc4mText, dc5mText, dc203mText,
                 experimentalMode, bindIpText, portText, selectedPoolSize,
                 cfEnabled, customCfDomainEnabled, customCfDomain, secretKeyText,
-                selectedBufferKb, workerDomains, cfPlainWs80
+                selectedBufferKb, workerDomains, cfPlainWs80, cfWs80Wifi, cfH2Media
             )
         }
     }
@@ -172,6 +178,32 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     var showIpSetupDialog by rememberSaveable { mutableStateOf(false) }
     var confirmKeyReplacement by rememberSaveable { mutableStateOf(false) }
     val scrollState = rememberScrollState()
+
+    if (confirmWifiWs80Consent) {
+        AlertDialog(
+            onDismissRequest = { confirmWifiWs80Consent = false },
+            title = { Text(stringResource(R.string.settings_cf_ws80_wifi_consent_title)) },
+            text = { Text(stringResource(R.string.settings_cf_ws80_wifi_consent_body)) },
+            confirmButton = {
+                TextButton(
+                    enabled = !isRunning,
+                    onClick = {
+                        confirmWifiWs80Consent = false
+                        cfWs80Wifi = true
+                        scope.launch { settingsStore.saveCfWs80WifiConsented(true) }
+                        scheduleSave()
+                    }
+                ) {
+                    Text(stringResource(R.string.settings_cf_ws80_wifi_consent_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmWifiWs80Consent = false }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            }
+        )
+    }
 
     if (confirmKeyReplacement) {
         AlertDialog(
@@ -493,6 +525,17 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
             onWorkerDomains = { workerDomains = it; scheduleSave() },
             cfPlainWs80 = cfPlainWs80,
             onCfPlainWs80 = { cfPlainWs80 = it; scheduleSave() },
+            cfWs80Wifi = cfWs80Wifi,
+            onCfWs80Wifi = { enabled ->
+                if (enabled && !savedCfWs80WifiConsented) {
+                    confirmWifiWs80Consent = true
+                } else {
+                    cfWs80Wifi = enabled
+                    scheduleSave()
+                }
+            },
+            cfH2Media = cfH2Media,
+            onCfH2Media = { cfH2Media = it; scheduleSave() },
             openWs80RequestId = openWs80RequestId
         )
         AppSectionCard {
@@ -572,6 +615,10 @@ private fun AdvancedRouteCard(
     onWorkerDomains: (String) -> Unit,
     cfPlainWs80: Boolean,
     onCfPlainWs80: (Boolean) -> Unit,
+    cfWs80Wifi: Boolean,
+    onCfWs80Wifi: (Boolean) -> Unit,
+    cfH2Media: Boolean,
+    onCfH2Media: (Boolean) -> Unit,
     openWs80RequestId: Int = 0,
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -612,6 +659,36 @@ private fun AdvancedRouteCard(
                     Switch(
                         checked = cfPlainWs80,
                         onCheckedChange = onCfPlainWs80,
+                        enabled = !running && cfEnabled
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.settings_cf_ws80_wifi), style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            stringResource(R.string.settings_cf_ws80_wifi_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Switch(
+                        checked = cfWs80Wifi,
+                        onCheckedChange = onCfWs80Wifi,
+                        enabled = !running && cfEnabled
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.settings_cf_h2_media), style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            stringResource(R.string.settings_cf_h2_media_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = cfH2Media,
+                        onCheckedChange = onCfH2Media,
                         enabled = !running && cfEnabled
                     )
                 }

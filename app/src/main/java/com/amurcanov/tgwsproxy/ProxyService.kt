@@ -87,6 +87,8 @@ class ProxyService : Service() {
     private var lastPoolSize: Int = 4
     private var lastBufferKb: Int = 256
     private var lastCfPlainWs80: Boolean = false
+    private var lastCfWs80Wifi: Boolean = false
+    private var lastCfH2Media: Boolean = false
     private var lastWorkerDomains: String = ""
     private var lastCfEnabled: Boolean = true
     private var lastCfPriority: Boolean = true
@@ -103,6 +105,8 @@ class ProxyService : Service() {
         const val EXTRA_POOL_SIZE = "EXTRA_POOL_SIZE"
         const val EXTRA_BUFFER_KB = "EXTRA_BUFFER_KB"
         const val EXTRA_CF_PLAIN_WS80 = "EXTRA_CF_PLAIN_WS80"
+        const val EXTRA_CF_WS80_WIFI = "EXTRA_CF_WS80_WIFI"
+        const val EXTRA_CF_H2_MEDIA = "EXTRA_CF_H2_MEDIA"
         const val EXTRA_WORKER_DOMAINS = "EXTRA_WORKER_DOMAINS"
         const val EXTRA_CFPROXY_ENABLED = "EXTRA_CFPROXY_ENABLED"
         const val EXTRA_CFPROXY_PRIORITY = "EXTRA_CFPROXY_PRIORITY"
@@ -225,12 +229,14 @@ class ProxyService : Service() {
                 val poolSize = intent.getIntExtra(EXTRA_POOL_SIZE, 4)
                 val bufferKb = intent.getIntExtra(EXTRA_BUFFER_KB, 256)
                 val cfPlainWs80 = intent.getBooleanExtra(EXTRA_CF_PLAIN_WS80, false)
+                val cfWs80Wifi = intent.getBooleanExtra(EXTRA_CF_WS80_WIFI, false)
+                val cfH2Media = intent.getBooleanExtra(EXTRA_CF_H2_MEDIA, false)
                 val workerDomains = intent.getStringExtra(EXTRA_WORKER_DOMAINS) ?: ""
                 val cfEnabled = intent.getBooleanExtra(EXTRA_CFPROXY_ENABLED, true)
                 val cfPriority = intent.getBooleanExtra(EXTRA_CFPROXY_PRIORITY, true)
                 val cfDomain = intent.getStringExtra(EXTRA_CFPROXY_DOMAIN) ?: ""
                 val secretKey = intent.getStringExtra(EXTRA_SECRET_KEY) ?: ""
-                startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey, bufferKb, workerDomains, cfPlainWs80)
+                startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey, bufferKb, workerDomains, cfPlainWs80, cfWs80Wifi, cfH2Media)
             }
             ACTION_STOP -> {
                 stopProxy()
@@ -243,7 +249,7 @@ class ProxyService : Service() {
                 // If we had saved params, try to restart
                 if (lastPort > 0 && lastSecretKey.isNotEmpty()) {
                     Log.w(TAG, "Service restarted by system, re-starting proxy")
-                    startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey, lastBufferKb, lastWorkerDomains, lastCfPlainWs80)
+                    startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey, lastBufferKb, lastWorkerDomains, lastCfPlainWs80, lastCfWs80Wifi, lastCfH2Media)
                 } else {
                     stopSelf()
                 }
@@ -258,7 +264,9 @@ class ProxyService : Service() {
                            cfEnabled: Boolean = true, cfPriority: Boolean = true,
                            cfDomain: String = "", secretKey: String = "",
                            bufferKb: Int = 256, workerDomains: String = "",
-                           cfPlainWs80: Boolean = false) {
+                           cfPlainWs80: Boolean = false,
+                           cfWs80Wifi: Boolean = false,
+                           cfH2Media: Boolean = false) {
         if (destroyed || _isRunning.value || _startupInProgress.value ||
             stopInProgress || restartJob?.isActive == true) return
         val generation = ++lifecycleGeneration
@@ -274,6 +282,8 @@ class ProxyService : Service() {
         lastPoolSize = poolSize
         lastBufferKb = bufferKb
         lastCfPlainWs80 = cfPlainWs80
+        lastCfWs80Wifi = cfWs80Wifi
+        lastCfH2Media = cfH2Media
         lastWorkerDomains = workerDomains
         lastCfEnabled = cfEnabled
         lastCfPriority = cfPriority
@@ -305,6 +315,8 @@ class ProxyService : Service() {
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setBufferSizeKb(bufferKb)
                 NativeProxy.setCfPlainWs80(cfPlainWs80)
+                NativeProxy.setCfWs80Wifi(cfWs80Wifi)
+                NativeProxy.setCfH2MediaEnabled(cfH2Media)
                 NativeProxy.setCfWorkerDomains(workerDomains)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 NativeProxy.setRouteCacheDir(noBackupFilesDir.absolutePath)
@@ -492,6 +504,8 @@ class ProxyService : Service() {
                 cfEnabled = lastCfEnabled,
                 bufferKb = lastBufferKb,
                 cfPlainWs80 = lastCfPlainWs80,
+                cfWs80Wifi = lastCfWs80Wifi,
+                cfH2Media = lastCfH2Media,
                 workerDomains = lastWorkerDomains,
                 cfPriority = lastCfPriority,
                 cfDomain = lastCfDomain,
