@@ -1195,7 +1195,7 @@ pub(crate) fn reply_is_res_pq(reply: &[u8], nonce: &[u8; 16]) -> bool {
         return false;
     }
     let frame_len = raw_len as usize;
-    if frame_len < 76 || frame_len % 4 != 0 || reply.len() != 4 + frame_len {
+    if frame_len < 76 || !frame_len.is_multiple_of(4) || reply.len() != 4 + frame_len {
         return false;
     }
     // Unencrypted MTProto header: auth_key_id == 0, non-zero message_id, exact message_data_length.
@@ -1206,7 +1206,7 @@ pub(crate) fn reply_is_res_pq(reply: &[u8], nonce: &[u8; 16]) -> bool {
         return false;
     }
     let msg_len = LittleEndian::read_u32(&reply[20..24]) as usize;
-    if msg_len != frame_len - 20 || msg_len % 4 != 0 {
+    if msg_len != frame_len - 20 || !msg_len.is_multiple_of(4) {
         return false;
     }
     // resPQ#05162463 nonce:int128 server_nonce:int128 pq:string server_public_key_fingerprints:Vector<long>
@@ -1265,6 +1265,72 @@ pub(crate) fn reply_is_res_pq(reply: &[u8], nonce: &[u8; 16]) -> bool {
         return false;
     };
     end == reply.len()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResPqStreamState {
+    Incomplete,
+    Valid,
+    Invalid,
+}
+
+/// Validates a complete buffer of one or more sequential MTProto Intermediate frames
+/// received by an unauthenticated probe.
+/// - Never slices away trailing bytes: every byte in `buf` must belong to a valid
+///   complete Intermediate frame.
+/// - Rejects quick-ack frames, terminal transport errors (`raw_len == 4`), unaligned
+///   or oversized frames, corrupt trailing bytes, and partial frames.
+pub(crate) fn validate_res_pq_stream(buf: &[u8], nonce: &[u8; 16]) -> ResPqStreamState {
+    if buf.is_empty() {
+        return ResPqStreamState::Incomplete;
+    }
+    let mut offset = 0usize;
+    let mut found_res_pq = false;
+    while offset < buf.len() {
+        if buf.len() - offset < 4 {
+            return ResPqStreamState::Incomplete;
+        }
+        let raw_len = LittleEndian::read_u32(&buf[offset..offset + 4]);
+        if (raw_len & 0x8000_0000) != 0
+            || raw_len == 0
+            || raw_len == 4
+            || raw_len > 4096
+            || !raw_len.is_multiple_of(4)
+        {
+            return ResPqStreamState::Invalid;
+        }
+        let frame_len = raw_len as usize;
+        let total = 4 + frame_len;
+        if offset + total > buf.len() {
+            return ResPqStreamState::Incomplete;
+        }
+        let frame = &buf[offset..offset + total];
+        if reply_is_res_pq(frame, nonce) {
+            found_res_pq = true;
+        } else {
+            // Any companion frame in the same WS message must itself be a structurally
+            // valid unencrypted MTProto Intermediate frame (auth_key_id == 0, non-zero
+            // message_id, exact message_data_length). Arbitrary trailing bytes are rejected.
+            if frame_len < 24 || frame[4..12] != [0; 8] {
+                return ResPqStreamState::Invalid;
+            }
+            if LittleEndian::read_u64(&frame[12..20]) == 0 {
+                return ResPqStreamState::Invalid;
+            }
+            let msg_len = LittleEndian::read_u32(&frame[20..24]) as usize;
+            if msg_len == 0 || !msg_len.is_multiple_of(4) || msg_len != frame_len - 20 {
+                return ResPqStreamState::Invalid;
+            }
+        }
+        offset += total;
+    }
+    if found_res_pq {
+        ResPqStreamState::Valid
+    } else if buf.len() >= 8192 {
+        ResPqStreamState::Invalid
+    } else {
+        ResPqStreamState::Incomplete
+    }
 }
 
 /// Detached, bounded, cancellation-aware background TLS/443 probe triggered periodically
@@ -1385,14 +1451,13 @@ async fn run_background_wifi_tls_probe(
         let mut plain = chunk;
         dec.xor(&mut plain);
         buf.extend_from_slice(&plain);
-        if buf.len() >= 4 {
-            let raw_len = LittleEndian::read_u32(&buf[0..4]);
-            if (raw_len & 0x8000_0000) != 0 || raw_len == 4 || raw_len > 4096 {
-                break false;
-            }
-            let total = 4 + raw_len as usize;
-            if buf.len() >= total {
-                break reply_is_res_pq(&buf[..total], &nonce);
+        match validate_res_pq_stream(&buf, &nonce) {
+            ResPqStreamState::Valid => break true,
+            ResPqStreamState::Invalid => break false,
+            ResPqStreamState::Incomplete => {
+                if buf.len() > 8192 {
+                    break false;
+                }
             }
         }
     };
@@ -3773,6 +3838,77 @@ mod route_policy_tests {
         tls_task.abort();
         ws80_task.abort();
         crate::config::CF_WS80_WIFI.store(prev_wifi, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn background_res_pq_stream_validates_exact_frame_boundaries_and_rejects_trailing_junk() {
+        let nonce = [0x42u8; 16];
+        let valid_res_pq = build_valid_res_pq_frame(&nonce);
+
+        // 1. Truncated 44-byte prefix -> Incomplete (never Valid).
+        assert_eq!(
+            validate_res_pq_stream(&valid_res_pq[..44], &nonce),
+            ResPqStreamState::Incomplete
+        );
+
+        // 2. Full valid resPQ -> Valid.
+        assert_eq!(
+            validate_res_pq_stream(&valid_res_pq, &nonce),
+            ResPqStreamState::Valid
+        );
+
+        // 3. Full resPQ + unexpected trailing junk (both 4-byte and arbitrary) -> Invalid!
+        let mut with_4byte_junk = valid_res_pq.clone();
+        with_4byte_junk.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            validate_res_pq_stream(&with_4byte_junk, &nonce),
+            ResPqStreamState::Invalid
+        );
+
+        let mut with_fake_frame_junk = valid_res_pq.clone();
+        with_fake_frame_junk.extend_from_slice(&8u32.to_le_bytes());
+        with_fake_frame_junk.extend_from_slice(&[0x11; 8]);
+        assert_eq!(
+            validate_res_pq_stream(&with_fake_frame_junk, &nonce),
+            ResPqStreamState::Invalid
+        );
+
+        // 4. Multiple validly framed sequential MTProto messages -> Valid.
+        let mut companion = Vec::new();
+        companion.extend_from_slice(&24u32.to_le_bytes());
+        companion.extend_from_slice(&[0u8; 8]); // auth_key_id = 0
+        companion.extend_from_slice(&0x6000_0000_0000_0005u64.to_le_bytes()); // non-zero msg_id
+        companion.extend_from_slice(&4u32.to_le_bytes()); // msg_len = 4
+        companion.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut two_valid = valid_res_pq.clone();
+        two_valid.extend_from_slice(&companion);
+        assert_eq!(
+            validate_res_pq_stream(&two_valid, &nonce),
+            ResPqStreamState::Valid
+        );
+
+        // 5. Partial trailing frame after resPQ -> Incomplete (not Valid until completed).
+        let mut partial_tail = valid_res_pq.clone();
+        partial_tail.extend_from_slice(&companion[..12]);
+        assert_eq!(
+            validate_res_pq_stream(&partial_tail, &nonce),
+            ResPqStreamState::Incomplete
+        );
+
+        // 6. Terminal transport error (-404), alone or following resPQ -> Invalid!
+        let mut err404 = Vec::new();
+        err404.extend_from_slice(&4u32.to_le_bytes());
+        err404.extend_from_slice(&(-404i32).to_le_bytes());
+        assert_eq!(
+            validate_res_pq_stream(&err404, &nonce),
+            ResPqStreamState::Invalid
+        );
+        let mut res_pq_then_404 = valid_res_pq.clone();
+        res_pq_then_404.extend_from_slice(&err404);
+        assert_eq!(
+            validate_res_pq_stream(&res_pq_then_404, &nonce),
+            ResPqStreamState::Invalid
+        );
     }
 }
 
