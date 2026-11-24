@@ -465,6 +465,9 @@ pub(crate) enum DnsErrorKind {
     Timeout,
     NoPublicIp,
     NegativeCached,
+    /// Resolvers disagreed (for example NXDOMAIN plus a later SERVFAIL).
+    /// The hostname is negative-cached, but this is not evidence of a global outage.
+    Conflicting,
 }
 
 impl DnsErrorKind {
@@ -477,7 +480,56 @@ impl DnsErrorKind {
             Self::Timeout => "dns_timeout",
             Self::NoPublicIp => "no_public_ip",
             Self::NegativeCached => "dns_negative_cached",
+            Self::Conflicting => "dns_conflicting",
         }
+    }
+
+    fn is_host_specific(self) -> bool {
+        matches!(self, Self::NxDomain | Self::NoPublicIp | Self::Conflicting)
+    }
+
+    /// Order-independent classification of one completed resolver set.
+    /// A hostname-specific answer mixed with an infrastructure failure stays
+    /// `Conflicting` and must not be reported as a pure SERVFAIL/timeout.
+    pub(crate) fn aggregate(errors: &[Self], timed_out: bool) -> Self {
+        let mut nxdomain = false;
+        let mut no_public_ip = false;
+        let mut servfail = false;
+        let mut doh_fallback = false;
+        let mut system_resolver = false;
+        let mut timeout = timed_out;
+        for kind in errors {
+            match kind {
+                Self::NxDomain => nxdomain = true,
+                Self::NoPublicIp => no_public_ip = true,
+                Self::ServFail => servfail = true,
+                Self::DohFallback => doh_fallback = true,
+                Self::SystemResolver => system_resolver = true,
+                Self::Timeout => timeout = true,
+                Self::NegativeCached | Self::Conflicting => {}
+            }
+        }
+        let host_specific = nxdomain || no_public_ip;
+        let infrastructure = servfail || doh_fallback || system_resolver || timeout;
+        if (host_specific && infrastructure) || (nxdomain && no_public_ip) {
+            return Self::Conflicting;
+        }
+        if nxdomain {
+            return Self::NxDomain;
+        }
+        if no_public_ip {
+            return Self::NoPublicIp;
+        }
+        if servfail {
+            return Self::ServFail;
+        }
+        if doh_fallback {
+            return Self::DohFallback;
+        }
+        if system_resolver {
+            return Self::SystemResolver;
+        }
+        Self::Timeout
     }
 
     pub(crate) fn classify_error_message(msg: &str) -> Self {
@@ -753,8 +805,9 @@ impl DnsRecoveryState {
 
         self.outage.probing = false;
         self.outage.cold_host_probing = false;
-        // NXDOMAIN is host-specific and must NEVER trip the global DNS outage gate.
-        if kind == DnsErrorKind::NxDomain {
+        // Host-specific and conflicting answers must NEVER trip the global DNS outage gate.
+        // A late SERVFAIL mixed with NXDOMAIN is `Conflicting`, not proof of a network-wide failure.
+        if kind.is_host_specific() {
             return;
         }
         if self.outage.failed_hosts.len() < 16 {
@@ -990,11 +1043,12 @@ async fn resolve_doh_classified(domain: &str) -> Result<String, DnsErrorKind> {
     tokio::pin!(deadline);
 
     let mut final_ip = None;
-    let mut last_err = DnsErrorKind::DohFallback;
+    let mut errors = Vec::with_capacity(DOH_ENDPOINTS.len() + 1);
+    let mut timed_out = false;
     loop {
         tokio::select! {
             _ = &mut deadline => {
-                last_err = DnsErrorKind::Timeout;
+                timed_out = true;
                 break;
             }
             msg = rx.recv() => {
@@ -1003,16 +1057,17 @@ async fn resolve_doh_classified(domain: &str) -> Result<String, DnsErrorKind> {
                         final_ip = Some(ip);
                         break;
                     }
-                    Some(Err(kind)) => {
-                        last_err = kind;
-                    }
+                    Some(Err(kind)) => errors.push(kind),
                     None => break,
                 }
             }
         }
     }
 
-    tasks.shutdown().await;
+    // The first usable address ends the race. Abort the remaining resolvers
+    // so their sockets and tasks do not stay occupied after success.
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 
     if epoch != crate::trace::network() {
         return Err(DnsErrorKind::Timeout);
@@ -1023,7 +1078,7 @@ async fn resolve_doh_classified(domain: &str) -> Result<String, DnsErrorKind> {
             .record_success(epoch, domain, Some(&ip), Instant::now());
         Ok(ip)
     } else {
-        Err(last_err)
+        Err(DnsErrorKind::aggregate(&errors, timed_out))
     }
 }
 
@@ -1411,6 +1466,158 @@ mod rate_limit_tests {
         assert_eq!(
             DnsErrorKind::classify_error_message("unknown os resolver error"),
             DnsErrorKind::SystemResolver
+        );
+    }
+
+    fn permutations(items: &[DnsErrorKind]) -> Vec<Vec<DnsErrorKind>> {
+        fn walk(rest: &mut Vec<DnsErrorKind>, acc: &mut Vec<DnsErrorKind>, out: &mut Vec<Vec<DnsErrorKind>>) {
+            if rest.is_empty() {
+                out.push(acc.clone());
+                return;
+            }
+            for index in 0..rest.len() {
+                let item = rest.remove(index);
+                acc.push(item);
+                walk(rest, acc, out);
+                acc.pop();
+                rest.insert(index, item);
+            }
+        }
+        let mut rest = items.to_vec();
+        let mut out = Vec::new();
+        walk(&mut rest, &mut Vec::new(), &mut out);
+        out
+    }
+
+    #[test]
+    fn dns_aggregate_is_independent_of_resolver_completion_order() {
+        let cases = [
+            (
+                vec![DnsErrorKind::NxDomain, DnsErrorKind::NxDomain, DnsErrorKind::NxDomain, DnsErrorKind::NxDomain],
+                DnsErrorKind::NxDomain,
+            ),
+            (
+                vec![DnsErrorKind::ServFail, DnsErrorKind::ServFail, DnsErrorKind::ServFail, DnsErrorKind::ServFail],
+                DnsErrorKind::ServFail,
+            ),
+            (
+                vec![DnsErrorKind::NxDomain, DnsErrorKind::NxDomain, DnsErrorKind::NxDomain, DnsErrorKind::ServFail],
+                DnsErrorKind::Conflicting,
+            ),
+            (
+                vec![DnsErrorKind::ServFail, DnsErrorKind::NxDomain],
+                DnsErrorKind::Conflicting,
+            ),
+            (
+                vec![DnsErrorKind::Timeout, DnsErrorKind::NxDomain],
+                DnsErrorKind::Conflicting,
+            ),
+            (
+                vec![DnsErrorKind::NoPublicIp],
+                DnsErrorKind::NoPublicIp,
+            ),
+            (
+                vec![DnsErrorKind::DohFallback, DnsErrorKind::Timeout],
+                DnsErrorKind::DohFallback,
+            ),
+            (
+                vec![DnsErrorKind::SystemResolver],
+                DnsErrorKind::SystemResolver,
+            ),
+        ];
+        for (errors, expected) in cases {
+            let orders = permutations(&errors);
+            assert!(orders.len() >= 1);
+            for order in orders {
+                assert_eq!(
+                    DnsErrorKind::aggregate(&order, false),
+                    expected,
+                    "order {order:?} must classify as {expected:?}"
+                );
+            }
+        }
+        assert_eq!(DnsErrorKind::aggregate(&[], true), DnsErrorKind::Timeout);
+
+        let mut dns = DnsRecoveryState::default();
+        let epoch = (81u64 << 3) | 1;
+        let now = Instant::now();
+        for host in ["missing-a.example", "missing-b.example", "missing-c.example", "missing-d.example"] {
+            dns.record_failure(epoch, host, DnsErrorKind::Conflicting, now);
+        }
+        assert!(
+            dns.outage.open_until.is_none(),
+            "mixed NXDOMAIN/SERVFAIL answers must not open the global outage gate"
+        );
+        let (cold, _) = dns.begin_lookup(epoch, "healthy.example", now);
+        assert_eq!(
+            cold,
+            DnsLookupDecision::Proceed { probe: DnsProbeKind::None },
+            "an uncached healthy host stays reachable while conflicting names are negative-cached"
+        );
+
+        // 128 clients across 12 names stay inside the negative cache and do not open the gate.
+        for client in 0..128 {
+            let host = format!("missing-{}.example", client % 12);
+            dns.record_failure(epoch, &host, DnsErrorKind::Conflicting, now);
+        }
+        assert!(dns.negative.len() <= 128);
+        assert!(dns.outage.open_until.is_none());
+
+        // A real multi-host infrastructure failure still opens the gate.
+        for host in ["down-a.example", "down-b.example"] {
+            dns.record_failure(epoch, host, DnsErrorKind::ServFail, now);
+            dns.record_failure(epoch, host, DnsErrorKind::Timeout, now);
+        }
+        assert!(dns.outage.open_until.is_some());
+
+        // Stale epoch cleanup cannot erase the current cache.
+        let newer = (82u64 << 3) | 1;
+        dns.record_success(newer, "fresh.example", Some("198.51.100.20"), now);
+        dns.prune(epoch, now + Duration::from_secs(1));
+        assert_eq!(
+            dns.cached_ip(newer, "fresh.example", now + Duration::from_secs(1)),
+            Some("198.51.100.20".into())
+        );
+    }
+
+    #[test]
+    fn dns_outage_recovers_on_the_real_clock_without_restart() {
+        let mut dns = DnsRecoveryState::default();
+        let epoch = (83u64 << 3) | 1;
+        let started = Instant::now();
+        for host in ["out-a.example", "out-b.example"] {
+            dns.record_failure(epoch, host, DnsErrorKind::ServFail, started);
+            dns.record_failure(epoch, host, DnsErrorKind::Timeout, started);
+        }
+        let gate_until = dns.outage.open_until.expect("confirmed multi-host outage");
+        let negative_until = dns
+            .negative
+            .values()
+            .map(|entry| entry.retry_after)
+            .max()
+            .unwrap();
+        assert_eq!(
+            dns.begin_lookup(epoch, "out-a.example", Instant::now()).0,
+            DnsLookupDecision::Cooldown(DnsErrorKind::NegativeCached)
+        );
+        let ready = gate_until.max(negative_until);
+        std::thread::sleep(ready.saturating_duration_since(Instant::now()) + Duration::from_millis(30));
+        let elapsed_ms = started.elapsed().as_millis();
+        let (decision, _) = dns.begin_lookup(epoch, "out-a.example", Instant::now());
+        assert_eq!(
+            decision,
+            DnsLookupDecision::Proceed { probe: DnsProbeKind::HalfOpen },
+            "after the real backoff the same process must probe again without a restart"
+        );
+        dns.record_success(epoch, "out-a.example", Some("149.154.167.220"), Instant::now());
+        assert_eq!(
+            dns.cached_ip(epoch, "out-a.example", Instant::now()),
+            Some("149.154.167.220".into())
+        );
+        assert!(dns.outage.open_until.is_none());
+        assert!(
+            (3_000..8_000).contains(&elapsed_ms),
+            "measured recovery elapsed_ms={elapsed_ms}"
         );
     }
 }
