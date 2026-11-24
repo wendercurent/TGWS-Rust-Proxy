@@ -196,3 +196,15 @@
 - **Embedded `lib/arm64-v8a/libtgwsproxy.so` внутри APK**: SHA-256 `ADECC6F05EE53D42A71573F6CF77618AD7832873700B53ECE51669739C67D92A` (**побайтовое совпадение: `True`**).
 - **ARM64 Debug APK** (`app\build\outputs\apk\arm64\debug\app-arm64-debug.apk`): SHA-256 `ECDBAC7142FC62B5BBD8429912CE3BB0B983B1149FE238C8F4CA395CF928F6BD`.
 - **Статус релиза:** **NOT READY FOR PUBLIC RELEASE (PENDING LIVE TECNO VALIDATION)** — все 6 автоматических релиз-блокеров закрыты и подтверждены регрессионными тестами, однако живое устройство TECNO не было подключено в этой сессии (`adb devices` пуст), а причина зависания свежих медиа на Wi-Fi требует A/B-снятия новой телеметрии на живом TECNO.
+
+## 9. Три оставшихся блокера после приёмки `ebac554`
+
+Подробный разбор: [`docs/audits/final-routing-blockers-resolution.md`](final-routing-blockers-resolution.md).
+
+| Блокер | Коммит | Статус стенда |
+| --- | --- | --- |
+| Cooldown терялся при справедливом вытеснении breaker | `496baad` | LAB VERIFIED |
+| Итоговая DNS-ошибка зависела от порядка ответов | `58b336c` | LAB VERIFIED |
+| Приоритет WS/80 переносился с main на media | `15b5c4e` | LAB VERIFIED |
+
+Код JNI собран из `4a54daa`. ARM64 Debug APK SHA-256 `261E4E15F200DE08F561EA2993DF788890A87720AEA9D43FC408B1BCA8424628`. Встроенная и staged `libtgwsproxy.so` совпадают: `C8B2123CC7150BB39C9B5DB12B3826584B6D86B2A0713DEA4F9EA5D7607E90B7`. Тестовый пакет `com.amurcanov.tgwsproxy.rustdev` установлен на TECNO. Production-пакет не заменялся. Живые загрузки медиа пользователем в этой сессии не выполнялись. Публичный релиз не готов.
