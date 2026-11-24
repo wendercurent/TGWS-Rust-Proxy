@@ -15,6 +15,9 @@ const MAX_BREAKERS: usize = 256;
 /// Maximum breaker entries a single `(epoch, dc, is_media, is_test)` scope may occupy,
 /// preventing any single failing DC/role from monopolizing the global `MAX_BREAKERS` table.
 const MAX_BREAKERS_PER_SCOPE: usize = 32;
+/// Compact records that keep an evicted breaker's cooldown deadline alive.
+/// Fair admission may reuse a breaker slot, but it must not shorten the original backoff.
+const MAX_COOLDOWN_TOMBSTONES: usize = 64;
 static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static CACHE_IO: Mutex<()> = Mutex::new(());
 static NETWORK_ID: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -306,6 +309,17 @@ impl Family {
     }
 }
 
+/// Preserves the cooldown of a breaker whose slot was reused for a different key.
+/// The stored generation is the evicted attempt. A later admission receives a new
+/// generation, so a late finish of this one cannot mutate the restored breaker.
+#[derive(Clone, Copy, Debug)]
+struct CooldownTombstone {
+    open_until: Instant,
+    consecutive: u8,
+    last_failure: FailureClass,
+    generation: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FamilyAttempt {
     Dial,
@@ -339,6 +353,7 @@ pub(crate) struct Manager {
     last_payload: Option<(u64, Instant)>,
     changes: VecDeque<(u64, serde_json::Value)>,
     family: HashMap<BreakerKey, Family>,
+    cooldown_tombstones: HashMap<BreakerKey, CooldownTombstone>,
     next_breaker_generation: u64,
     exhausted: HashMap<Scope, ExhaustedEntry>,
     wifi_tls_probe_at: HashMap<Scope, Instant>,
@@ -358,6 +373,7 @@ impl Default for Manager {
             hints,
             path,
             family: HashMap::new(),
+            cooldown_tombstones: HashMap::new(),
             next_breaker_generation: 1,
             exhausted: HashMap::new(),
             wifi_tls_probe_at: HashMap::new(),
@@ -378,6 +394,7 @@ impl Manager {
             last_payload: None,
             changes: VecDeque::new(),
             family: HashMap::new(),
+            cooldown_tombstones: HashMap::new(),
             next_breaker_generation: 1,
             exhausted: HashMap::new(),
             wifi_tls_probe_at: HashMap::new(),
@@ -672,6 +689,7 @@ impl Manager {
             key.scope.epoch == epoch
                 && (state.is_active(now) || now.saturating_duration_since(state.updated) <= ttl)
         });
+        self.prune_cooldown_tombstones(epoch, now);
         while self.family.len() > MAX_BREAKERS {
             let Some(oldest) = self
                 .family
@@ -686,6 +704,97 @@ impl Manager {
         }
     }
 
+    fn prune_cooldown_tombstones(&mut self, epoch: u64, now: Instant) {
+        self.cooldown_tombstones
+            .retain(|key, tomb| key.scope.epoch == epoch && tomb.open_until > now);
+    }
+
+    /// Remember an active cooldown before its breaker slot is reused.
+    /// Returns false when the bounded table cannot store another unexpired record.
+    fn preserve_cooldown(&mut self, key: &BreakerKey, family: &Family, now: Instant) -> bool {
+        let Some(until) = family.open_until.filter(|until| *until > now) else {
+            return true;
+        };
+        if family.in_flight > 0 {
+            return false;
+        }
+        if let Some(existing) = self.cooldown_tombstones.get_mut(key) {
+            if until >= existing.open_until {
+                *existing = CooldownTombstone {
+                    open_until: until,
+                    consecutive: family.consecutive.max(existing.consecutive),
+                    last_failure: family.last_failure,
+                    generation: family.generation,
+                };
+            }
+            return true;
+        }
+        self.prune_cooldown_tombstones(key.scope.epoch, now);
+        if self.cooldown_tombstones.len() >= MAX_COOLDOWN_TOMBSTONES {
+            return false;
+        }
+        self.cooldown_tombstones.insert(
+            key.clone(),
+            CooldownTombstone {
+                open_until: until,
+                consecutive: family.consecutive,
+                last_failure: family.last_failure,
+                generation: family.generation,
+            },
+        );
+        true
+    }
+
+    fn evict_breaker(&mut self, key: &BreakerKey, now: Instant) -> bool {
+        let Some(family) = self.family.get(key).copied() else {
+            return false;
+        };
+        if family.in_flight > 0 || !self.preserve_cooldown(key, &family, now) {
+            return false;
+        }
+        self.family.remove(key);
+        true
+    }
+
+    /// Prefer an already-expired slot. An active cooldown may be displaced only when its
+    /// original deadline fits in the bounded tombstone table. In-flight permits are never chosen.
+    fn select_breaker_eviction(
+        &self,
+        now: Instant,
+        pred: impl Fn(&BreakerKey, &Family) -> bool,
+    ) -> Option<BreakerKey> {
+        let mut best_expired: Option<BreakerKey> = None;
+        let mut best_expired_rank: Option<(Instant, u64)> = None;
+        let mut best_cooling: Option<BreakerKey> = None;
+        let mut best_cooling_rank: Option<(Instant, u64)> = None;
+        for (key, state) in &self.family {
+            if state.in_flight > 0 || !pred(key, state) {
+                continue;
+            }
+            let rank = (state.updated, state.generation);
+            if !state.is_active(now) {
+                if best_expired_rank.is_none_or(|best| rank < best) {
+                    best_expired_rank = Some(rank);
+                    best_expired = Some(key.clone());
+                }
+            } else if best_cooling_rank.is_none_or(|best| rank < best) {
+                best_cooling_rank = Some(rank);
+                best_cooling = Some(key.clone());
+            }
+        }
+        if best_expired.is_some() {
+            return best_expired;
+        }
+        let key = best_cooling?;
+        let room = self.cooldown_tombstones.contains_key(&key)
+            || self.cooldown_tombstones.len() < MAX_COOLDOWN_TOMBSTONES
+            || self
+                .cooldown_tombstones
+                .values()
+                .any(|tomb| tomb.open_until <= now);
+        room.then_some(key)
+    }
+
     fn start_with_gen(
         &mut self,
         scope: Scope,
@@ -694,6 +803,18 @@ impl Manager {
     ) -> Result<(bool, Option<(FamilyAttempt, u64)>), SkipReason> {
         let family_key = Self::breaker_key(scope, candidate);
         let attempt = if matches!(candidate.kind, Route::CfWss | Route::WorkerWss) {
+            let expired_restore = self.cooldown_tombstones.get(&family_key).copied().filter(|tomb| {
+                now >= tomb.open_until && !self.family.contains_key(&family_key)
+            });
+            self.prune_cooldown_tombstones(scope.epoch, now);
+            if !self.family.contains_key(&family_key)
+                && self
+                    .cooldown_tombstones
+                    .get(&family_key)
+                    .is_some_and(|tomb| now < tomb.open_until)
+            {
+                return Err(SkipReason::FamilyCooling);
+            }
             if !self.family.contains_key(&family_key) {
                 self.prune_breakers(scope.epoch, now);
                 let scope_count = self
@@ -704,79 +825,77 @@ impl Manager {
                 if scope_count >= MAX_BREAKERS_PER_SCOPE {
                     // Single scope reached its fair quota: only evict an inactive entry
                     // from this same scope; never spill into other DCs' capacity.
-                    let Some(oldest_in_scope) = self
-                        .family
-                        .iter()
-                        .filter(|(k, state)| k.scope == scope && !state.is_active(now))
-                        .min_by_key(|(_, state)| (state.updated, state.generation))
-                        .map(|(k, _)| k.clone())
-                    else {
+                    let Some(oldest_in_scope) = self.select_breaker_eviction(now, |key, state| {
+                        key.scope == scope && !state.is_active(now)
+                    }) else {
                         return Err(SkipReason::FamilyBudget);
                     };
-                    self.family.remove(&oldest_in_scope);
+                    if !self.evict_breaker(&oldest_in_scope, now) {
+                        return Err(SkipReason::FamilyBudget);
+                    }
                 }
                 if self.family.len() >= MAX_BREAKERS {
                     // 1. Prefer evicting any globally inactive entry.
+                    // 2. A brand-new independent scope may reclaim one non-in-flight entry from
+                    //    the most-populated scope. Active cooldowns move into the bounded
+                    //    tombstone table instead of being forgotten. In-flight permits stay.
                     let evict_key = self
-                        .family
-                        .iter()
-                        .filter(|(_, state)| !state.is_active(now))
-                        .min_by_key(|(_, state)| (state.updated, state.generation))
-                        .map(|(key, _)| key.clone())
+                        .select_breaker_eviction(now, |_, state| !state.is_active(now))
                         .or_else(|| {
-                            // 2. If a brand-new independent scope (scope_count == 0) arrives
-                            //    while all 256 slots hold active cooldowns across other scopes,
-                            //    reclaim one non-in-flight entry from the most-populated scope
-                            //    (count > 1). NEVER evict any active half-open / in-flight permit.
                             if scope_count != 0 {
                                 return None;
                             }
                             let mut counts: HashMap<Scope, usize> = HashMap::new();
-                            for k in self.family.keys() {
-                                *counts.entry(k.scope).or_insert(0) += 1;
+                            for key in self.family.keys() {
+                                *counts.entry(key.scope).or_insert(0) += 1;
                             }
                             let donor_scope = counts
                                 .into_iter()
-                                .filter(|(s, c)| {
-                                    *c > 1
-                                        && self
-                                            .family
-                                            .iter()
-                                            .any(|(k, st)| k.scope == *s && st.in_flight == 0)
+                                .filter(|(donor, count)| {
+                                    *count > 1
+                                        && self.family.iter().any(|(key, state)| {
+                                            key.scope == *donor && state.in_flight == 0
+                                        })
                                 })
-                                .max_by_key(|(_, c)| *c)
-                                .map(|(s, _)| s)?;
-                            self.family
-                                .iter()
-                                .filter(|(k, st)| k.scope == donor_scope && st.in_flight == 0)
-                                .min_by_key(|(_, st)| (st.updated, st.generation))
-                                .map(|(k, _)| k.clone())
+                                .max_by_key(|(_, count)| *count)
+                                .map(|(donor, _)| donor)?;
+                            self.select_breaker_eviction(now, |key, _| key.scope == donor_scope)
                         });
                     let Some(oldest) = evict_key else {
                         return Err(SkipReason::FamilyBudget);
                     };
-                    self.family.remove(&oldest);
+                    if !self.evict_breaker(&oldest, now) {
+                        return Err(SkipReason::FamilyBudget);
+                    }
                 }
             }
             let next_gen = self.next_breaker_generation;
             let inserted = !self.family.contains_key(&family_key);
-            let family = self
-                .family
+            self.family
                 .entry(family_key.clone())
                 .or_insert_with(|| Family::new(now, next_gen));
             if inserted {
                 self.next_breaker_generation = self.next_breaker_generation.wrapping_add(1).max(1);
+                if let Some(tomb) = expired_restore {
+                    if let Some(family) = self.family.get_mut(&family_key) {
+                        family.consecutive = tomb.consecutive;
+                        family.open_until = Some(tomb.open_until);
+                        family.last_failure = tomb.last_failure;
+                    }
+                }
             }
-            let gen = family.generation;
+            let Some(family) = self.family.get(&family_key).copied() else {
+                return Err(SkipReason::FamilyBudget);
+            };
             if let Some(until) = family.open_until {
                 if now < until || family.in_flight != 0 {
                     return Err(SkipReason::FamilyCooling);
                 }
-                Some((FamilyAttempt::Probe, gen))
+                Some((FamilyAttempt::Probe, family.generation))
             } else if family.consecutive + family.in_flight >= FAMILY_THRESHOLD {
                 return Err(SkipReason::FamilyBudget);
             } else {
-                Some((FamilyAttempt::Dial, gen))
+                Some((FamilyAttempt::Dial, family.generation))
             }
         } else {
             None
@@ -2689,6 +2808,293 @@ mod tests {
         // Protected active in-flight permit MUST still be present and untouched.
         assert!(routes.family.contains_key(protected_key.as_ref().unwrap()));
         assert_eq!(routes.family[protected_key.as_ref().unwrap()].in_flight, 1);
+    }
+
+    #[test]
+    fn audit_cooling_victim_can_dial_with_active_original_backoff() {
+        let now = Instant::now();
+        let epoch = (70u64 << 3) | 1;
+        let mut routes = manager();
+        let mut original = Vec::new();
+        for scope_idx in 0..8 {
+            let scope = Scope {
+                epoch,
+                dc: DcKey::new(scope_idx + 1, false, false),
+            };
+            for slot in 0..MAX_BREAKERS_PER_SCOPE {
+                let candidate = Candidate::new(
+                    Route::CfWss,
+                    format!("kws{}.cool{scope_idx}-{slot}.example", scope_idx + 1),
+                    format!("cool{scope_idx}-{slot}.example"),
+                    true,
+                );
+                for _ in 0..FAMILY_THRESHOLD {
+                    assert_eq!(
+                        routes.start(scope, &candidate, now),
+                        Ok((false, Some(FamilyAttempt::Dial)))
+                    );
+                }
+                for _ in 0..FAMILY_THRESHOLD {
+                    routes.finish_family(scope, &candidate, Some(FailureClass::Timeout), now);
+                }
+                original.push((scope, candidate));
+            }
+        }
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+        assert!(routes
+            .family
+            .values()
+            .all(|family| family.in_flight == 0 && family.open_until == Some(now + FAMILY_BACKOFF)));
+
+        let worker_dc5 = Scope {
+            epoch,
+            dc: DcKey::new(5, false, true),
+        };
+        let worker = Candidate::new(
+            Route::WorkerWss,
+            "worker5.example".into(),
+            "149.154.175.50".into(),
+            true,
+        );
+        let admitted = routes.start_with_gen(worker_dc5, &worker, now).unwrap();
+        assert_eq!(admitted.1.map(|(kind, _)| kind), Some(FamilyAttempt::Dial));
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+        assert_eq!(routes.cooldown_tombstones.len(), 1);
+        assert!(routes.family.values().all(|family| family.in_flight <= 1));
+        let protected_in_flight = routes
+            .family
+            .values()
+            .filter(|family| family.in_flight > 0)
+            .count();
+        assert_eq!(protected_in_flight, 1);
+
+        let (victim_scope, victim) = routes
+            .cooldown_tombstones
+            .keys()
+            .next()
+            .map(|key| {
+                original
+                    .iter()
+                    .find(|(scope, candidate)| Manager::breaker_key(*scope, candidate) == *key)
+                    .unwrap()
+                    .clone()
+            })
+            .unwrap();
+        let old_gen = routes.cooldown_tombstones.values().next().unwrap().generation;
+        let deadline = routes.cooldown_tombstones.values().next().unwrap().open_until;
+
+        // Evict the victim from the separate Health table, as the independent audit did.
+        for i in 0..MAX_ROUTES {
+            let filler = Candidate::new(
+                Route::DirectWss,
+                format!("kws2.filler{i}.example"),
+                "149.154.167.220".into(),
+                true,
+            );
+            let filler_scope = Scope {
+                epoch,
+                dc: DcKey::new(20 + (i % 4) as i32, i % 2 == 0, false),
+            };
+            let _ = routes.start_route(filler_scope, &filler, now + Duration::from_millis(1));
+        }
+        assert!(!routes.health.contains_key(&(victim_scope, victim.clone())));
+
+        let retry_at = now + Duration::from_millis(50);
+        let remaining = deadline.saturating_duration_since(retry_at);
+        assert_eq!(remaining, Duration::from_millis(3950));
+        assert_eq!(
+            routes.start(victim_scope, &victim, retry_at),
+            Err(SkipReason::FamilyCooling),
+            "evicted endpoint must not dial before the original cooldown deadline"
+        );
+
+        // A second displacement of the same endpoint keeps the original deadline.
+        assert_eq!(
+            routes.start(victim_scope, &victim, retry_at + Duration::from_millis(10)),
+            Err(SkipReason::FamilyCooling)
+        );
+        assert_eq!(
+            routes.cooldown_tombstones[&Manager::breaker_key(victim_scope, &victim)].open_until,
+            deadline
+        );
+
+        // Late completion of the evicted generation cannot create or mutate a breaker.
+        routes.finish_family_gen(
+            victim_scope,
+            &victim,
+            Some(old_gen),
+            Some(FailureClass::Timeout),
+            retry_at,
+        );
+        assert_eq!(
+            routes.start(victim_scope, &victim, retry_at + Duration::from_millis(20)),
+            Err(SkipReason::FamilyCooling)
+        );
+
+        // After the original deadline the endpoint is a half-open probe, not a fresh dial.
+        let restored = routes
+            .start_with_gen(victim_scope, &victim, deadline)
+            .unwrap();
+        assert_eq!(restored.1.map(|(kind, _)| kind), Some(FamilyAttempt::Probe));
+        let new_gen = restored.1.unwrap().1;
+        assert_ne!(new_gen, old_gen);
+        routes.finish_family_gen(
+            victim_scope,
+            &victim,
+            Some(old_gen),
+            Some(FailureClass::Timeout),
+            deadline,
+        );
+        assert_eq!(
+            routes.family[&Manager::breaker_key(victim_scope, &victim)].in_flight,
+            1,
+            "stale generation must not release the new probe"
+        );
+
+        // A new network epoch drops the previous tombstones and still caps the table.
+        let next_epoch = Scope {
+            epoch: epoch + 8,
+            dc: DcKey::new(5, false, false),
+        };
+        routes.order(next_epoch, &mut [], deadline, true);
+        assert!(routes.cooldown_tombstones.is_empty());
+        assert!(routes.family.len() <= MAX_BREAKERS);
+    }
+
+    #[test]
+    fn cooldown_tombstone_table_refuses_admission_when_full_without_dropping_deadlines() {
+        let now = Instant::now();
+        let epoch = (71u64 << 3) | 1;
+        let mut routes = manager();
+        for scope_idx in 0..8 {
+            let scope = Scope {
+                epoch,
+                dc: DcKey::new(scope_idx + 1, true, false),
+            };
+            for slot in 0..MAX_BREAKERS_PER_SCOPE {
+                let candidate = Candidate::new(
+                    Route::CfWss,
+                    format!("kws{}.full{scope_idx}-{slot}.example", scope_idx + 1),
+                    format!("full{scope_idx}-{slot}.example"),
+                    true,
+                );
+                for _ in 0..FAMILY_THRESHOLD {
+                    routes.start(scope, &candidate, now).unwrap();
+                }
+                for _ in 0..FAMILY_THRESHOLD {
+                    routes.finish_family(scope, &candidate, Some(FailureClass::Timeout), now);
+                }
+            }
+        }
+        let mut admitted = 0usize;
+        for i in 0..(MAX_COOLDOWN_TOMBSTONES + 4) {
+            let scope = Scope {
+                epoch,
+                dc: DcKey::new(100 + i as i32, false, false),
+            };
+            let candidate = Candidate::new(
+                Route::WorkerWss,
+                format!("worker-extra-{i}.example"),
+                "149.154.175.100".into(),
+                true,
+            );
+            if routes.start(scope, &candidate, now).is_ok() {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, MAX_COOLDOWN_TOMBSTONES);
+        assert_eq!(routes.cooldown_tombstones.len(), MAX_COOLDOWN_TOMBSTONES);
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+        let sample = routes.cooldown_tombstones.values().next().unwrap().open_until;
+        let sample_key = routes.cooldown_tombstones.keys().next().unwrap().clone();
+        let (sample_scope, sample_candidate) = (0..8)
+            .flat_map(|scope_idx| {
+                let scope = Scope {
+                    epoch,
+                    dc: DcKey::new(scope_idx + 1, true, false),
+                };
+                (0..MAX_BREAKERS_PER_SCOPE).map(move |slot| {
+                    (
+                        scope,
+                        Candidate::new(
+                            Route::CfWss,
+                            format!("kws{}.full{scope_idx}-{slot}.example", scope_idx + 1),
+                            format!("full{scope_idx}-{slot}.example"),
+                            true,
+                        ),
+                    )
+                })
+            })
+            .find(|(scope, candidate)| Manager::breaker_key(*scope, candidate) == sample_key)
+            .unwrap();
+        assert_eq!(
+            routes.start(sample_scope, &sample_candidate, now + Duration::from_millis(50)),
+            Err(SkipReason::FamilyCooling)
+        );
+        assert_eq!(
+            routes.cooldown_tombstones[&sample_key].open_until,
+            sample
+        );
+    }
+
+    #[test]
+    fn concurrent_fair_admission_preserves_cooling_deadlines() {
+        use std::sync::{Arc, Mutex};
+        let now = Instant::now();
+        let epoch = (72u64 << 3) | 1;
+        let routes = Arc::new(Mutex::new(manager()));
+        {
+            let mut guard = routes.lock().unwrap();
+            for scope_idx in 0..8 {
+                let scope = Scope {
+                    epoch,
+                    dc: DcKey::new(scope_idx + 1, false, false),
+                };
+                for slot in 0..MAX_BREAKERS_PER_SCOPE {
+                    let candidate = Candidate::new(
+                        Route::CfWss,
+                        format!("kws{}.race{scope_idx}-{slot}.example", scope_idx + 1),
+                        format!("race{scope_idx}-{slot}.example"),
+                        true,
+                    );
+                    for _ in 0..FAMILY_THRESHOLD {
+                        guard.start(scope, &candidate, now).unwrap();
+                    }
+                    for _ in 0..FAMILY_THRESHOLD {
+                        guard.finish_family(scope, &candidate, Some(FailureClass::Timeout), now);
+                    }
+                }
+            }
+        }
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let routes = Arc::clone(&routes);
+            handles.push(std::thread::spawn(move || {
+                let scope = Scope {
+                    epoch,
+                    dc: DcKey::new(200 + i, false, false),
+                };
+                let candidate = Candidate::new(
+                    Route::WorkerWss,
+                    format!("worker-race-{i}.example"),
+                    "149.154.175.200".into(),
+                    true,
+                );
+                let mut guard = routes.lock().unwrap();
+                let _ = guard.start(scope, &candidate, now);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let guard = routes.lock().unwrap();
+        assert!(guard.family.len() <= MAX_BREAKERS);
+        assert!(guard.cooldown_tombstones.len() <= MAX_COOLDOWN_TOMBSTONES);
+        assert!(guard
+            .cooldown_tombstones
+            .values()
+            .all(|tomb| tomb.open_until == now + FAMILY_BACKOFF));
+        assert!(guard.family.values().all(|family| family.in_flight <= 1));
     }
 
     #[test]
