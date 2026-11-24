@@ -608,7 +608,69 @@ pub fn is_http_transport(data: &[u8]) -> bool {
 // Сессионная статистика как в bridge_ws_reencrypt оригинала.
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+struct WsBridgeSummary {
+    close_reason: &'static str,
+    bytes_up: u64,
+    bytes_down: u64,
+    first_response_ms: Option<u64>,
+    last_down_age_ms: Option<u64>,
+    duration_ms: u64,
+    has_response: bool,
+    sustained: bool,
+    transport_error_code: Option<i32>,
+}
+
+impl WsBridgeSummary {
+    fn succeeded(&self) -> bool {
+        self.bytes_up > 0 && self.bytes_down >= 32
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn bridge_ws<R, W>(
+    conn_read: R,
+    conn_write: W,
+    ws: RawWebSocket,
+    label: String,
+    dc: i32,
+    is_media: bool,
+    splitter: Option<MsgSplitter>,
+    clt_dec: TrackedStream,
+    clt_enc: TrackedStream,
+    tg_enc: TrackedStream,
+    tg_dec: TrackedStream,
+    cancel_token: CancellationToken,
+    probe_timeout: Option<Duration>,
+    observe: impl FnMut(Evidence),
+) -> bool
+where
+    R: AsyncReadExt + Unpin + Send + 'static,
+    W: AsyncWriteExt + Unpin + Send + 'static,
+{
+    bridge_ws_detailed(
+        conn_read,
+        conn_write,
+        ws,
+        label,
+        dc,
+        is_media,
+        splitter,
+        clt_dec,
+        clt_enc,
+        tg_enc,
+        tg_dec,
+        cancel_token,
+        probe_timeout,
+        observe,
+    )
+    .await
+    .succeeded()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bridge_ws_detailed<R, W>(
     conn_read: R,
     conn_write: W,
     ws: RawWebSocket,
@@ -623,7 +685,7 @@ async fn bridge_ws<R, W>(
     cancel_token: CancellationToken,
     probe_timeout: Option<Duration>,
     mut observe: impl FnMut(Evidence),
-) -> bool
+) -> WsBridgeSummary
 where
     R: AsyncReadExt + Unpin + Send + 'static,
     W: AsyncWriteExt + Unpin + Send + 'static,
@@ -639,10 +701,13 @@ where
     let mut upstream_read = 0;
     let mut replies = trace::ReplyObserver::for_session();
     let mut last_relay_update = None;
+    let mut first_response_ms = None;
+    let mut last_down_at: Option<Instant> = None;
     let mut sustained = false;
     let mut has_response = false;
     let mut framed = false;
     let mut transport_error = false;
+    let mut transport_error_code: Option<i32> = None;
     let close_reason = {
         let up = async {
             let mut buf = vec![0; WS_BRIDGE_CHUNK_SIZE];
@@ -729,6 +794,7 @@ where
                     match class {
                         trace::ReplyClass::TransportError(code) if !transport_error => {
                             transport_error = true;
+                            transport_error_code = Some(code);
                             trace::event("transport_error", format_args!("code={code} after_payload={framed}"));
                             if !framed {
                                 observe(Evidence::TransportError(code));
@@ -752,10 +818,12 @@ where
                     ldebug!("[{}] stage=first_downstream_payload elapsed_ms={}", label, started.elapsed().as_millis());
                 }
                 down_bytes += data.len();
+                last_down_at = Some(std::time::Instant::now());
                 let verified = down_bytes >= 32 && framed && !transport_error
                     && sent_payload.load(Ordering::Relaxed);
                 if verified && !has_response {
                     has_response = true;
+                    first_response_ms = Some(started.elapsed().as_millis() as u64);
                     trace::event("transport_response", format_args!("delivered_bytes={down_bytes}"));
                     observe(Evidence::ProtocolResponse);
                 }
@@ -818,7 +886,17 @@ where
     );
     // A competing write may have been cancelled after sending part of a
     // frame. Drop the stream rather than appending a Close to partial bytes.
-    up_bytes > 0 && down_bytes >= 32
+    WsBridgeSummary {
+        close_reason,
+        bytes_up: up_bytes as u64,
+        bytes_down: down_bytes as u64,
+        first_response_ms,
+        last_down_age_ms: last_down_at.map(|t| t.elapsed().as_millis() as u64),
+        duration_ms: elapsed.as_millis() as u64,
+        has_response,
+        sustained,
+        transport_error_code,
+    }
 }
 
 
@@ -1823,6 +1901,13 @@ async fn serve_core<R, W>(
     //   fall through cleanly to the existing WS/CF/TCP routing plan without touching their breakers.
     // - Once the H2 lane is opened and bridge_h2_media starts reading client packets,
     //   the session is pinned to H2 and never replayed to another upstream.
+    let media_sid = if is_media {
+        Some((trace::next_media_session_id(), trace::now_unix_ms(), Instant::now()))
+    } else {
+        None
+    };
+    let signed_dc = if is_media { -dc.abs() } else { dc.abs() };
+
     if is_media
         && !is_test_dc
         && crate::cf_h2::h2_media_enabled()
@@ -1861,10 +1946,87 @@ async fn serve_core<R, W>(
                             h2_started.elapsed(),
                             &stats,
                         );
+                        if let Some((sid, started_ms, started_inst)) = media_sid {
+                            let has_resp = stats.packets_received > 0;
+                            let sustained = stats.bytes_down >= 32 * 1024;
+                            trace::record_media_session(trace::MediaSessionRecord {
+                                session_id: sid,
+                                started_unix_ms: started_ms,
+                                ended_unix_ms: trace::now_unix_ms(),
+                                epoch: scope.epoch,
+                                dc,
+                                signed_dc,
+                                is_test_dc,
+                                transport: "CfH2Media",
+                                secure: true,
+                                endpoint: host.clone(),
+                                phase: trace::classify_media_phase(
+                                    true,
+                                    "client_eof",
+                                    has_resp,
+                                    sustained,
+                                    stats.bytes_down,
+                                    0,
+                                    0,
+                                    0,
+                                ),
+                                close_reason: "client_eof",
+                                bytes_up: stats.bytes_up,
+                                bytes_down: stats.bytes_down,
+                                first_response_ms: None,
+                                last_down_age_ms: None,
+                                duration_ms: started_inst.elapsed().as_millis() as u64,
+                                has_mtproto_response: has_resp,
+                                sustained,
+                                transport_error_code: None,
+                                attempts: 1,
+                                dns_failures: 0,
+                                tls_ws_failures: 0,
+                                cooling_skips: 0,
+                                reconnect_count: 0,
+                            });
+                        }
                     }
                     Err(err) => {
                         crate::cf_h2::record_h2_failure(scope.epoch, dc, &host, &err);
                         lwarn!("[{}] CfH2Media bridge ended: {}", label, err);
+                        if let Some((sid, started_ms, started_inst)) = media_sid {
+                            let reason = match err {
+                                crate::cf_h2::H2Error::Cancelled => "service_stop",
+                                crate::cf_h2::H2Error::NetworkChanged => "network_changed",
+                                crate::cf_h2::H2Error::Timeout(_) => "idle_timeout",
+                                _ => "h2_error",
+                            };
+                            trace::record_media_session(trace::MediaSessionRecord {
+                                session_id: sid,
+                                started_unix_ms: started_ms,
+                                ended_unix_ms: trace::now_unix_ms(),
+                                epoch: scope.epoch,
+                                dc,
+                                signed_dc,
+                                is_test_dc,
+                                transport: "CfH2Media",
+                                secure: true,
+                                endpoint: host.clone(),
+                                phase: trace::classify_media_phase(
+                                    true, reason, false, false, 0, 0, 0, 0,
+                                ),
+                                close_reason: reason,
+                                bytes_up: 0,
+                                bytes_down: 0,
+                                first_response_ms: None,
+                                last_down_age_ms: None,
+                                duration_ms: started_inst.elapsed().as_millis() as u64,
+                                has_mtproto_response: false,
+                                sustained: false,
+                                transport_error_code: None,
+                                attempts: 1,
+                                dns_failures: 0,
+                                tls_ws_failures: 0,
+                                cooling_skips: 0,
+                                reconnect_count: 0,
+                            });
+                        }
                     }
                 }
                 return;
@@ -1906,6 +2068,8 @@ async fn serve_core<R, W>(
     let mut family_budget = 0u32;
     let mut busy_count = 0u32;
     let mut dial_failed = 0u32;
+    let mut dns_failures = 0u32;
+    let mut tls_ws_failures = 0u32;
     let mut busy_indices: Vec<usize> = Vec::new();
     let mut pass = 0u8;
 
@@ -1973,6 +2137,15 @@ async fn serve_core<R, W>(
                 Err(error) => {
                     dial_attempts += 1;
                     dial_failed += 1;
+                    let failure_class = connect_failure_class(&error);
+                    if failure_class == FailureClass::Dns {
+                        dns_failures += 1;
+                    } else if matches!(
+                        failure_class,
+                        FailureClass::Tls | FailureClass::Tcp | FailureClass::Timeout | FailureClass::Other
+                    ) {
+                        tls_ws_failures += 1;
+                    }
                     if candidate.kind == Route::CfWss {
                         if candidate.secure {
                             cf_tls_attempts += 1;
@@ -1983,8 +2156,8 @@ async fn serve_core<R, W>(
                     STATS.ws_errors.fetch_add(i64::from(candidate.kind != Route::Tcp), Ordering::Relaxed);
                     trace::event("candidate_failed", format_args!("kind={:?} host={} error={} class={}",
                         candidate.kind, trace::allowlisted_host(&candidate.host), error.compact(),
-                        connect_failure_class(&error).as_str()));
-                    route_use.observe_connect_failure(connect_failure_class(&error));
+                        failure_class.as_str()));
+                    route_use.observe_connect_failure(failure_class);
                     continue;
                 }
             };
@@ -2016,7 +2189,8 @@ async fn serve_core<R, W>(
                     let probe_timeout = Some(FIRST_RESPONSE_TIMEOUT);
                     let bg_cancel = cancel_token.clone();
                     let bg_pools_handle = Arc::clone(pools);
-                    bridge_ws(conn_read, conn_write, ws, label, dc, is_media, splitter,
+                    let ws_secure = ws.secure;
+                    let summary = bridge_ws_detailed(conn_read, conn_write, ws, label, dc, is_media, splitter,
                         clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token, probe_timeout,
                         |evidence| {
                             route_use.observe(evidence, peer);
@@ -2059,6 +2233,52 @@ async fn serve_core<R, W>(
                                 }
                             }
                         }).await;
+                    if let Some((sid, started_ms, _)) = media_sid {
+                        let transport = match (candidate.kind, ws_secure) {
+                            (Route::DirectWss, _) => "DirectWss",
+                            (Route::CfWss, true) => "CfWss443",
+                            (Route::CfWss, false) => "CfWs80",
+                            (Route::WorkerWss, true) => "WorkerWss443",
+                            (Route::WorkerWss, false) => "WorkerWs80",
+                            (Route::Tcp, _) => "TcpFallback",
+                        };
+                        trace::record_media_session(trace::MediaSessionRecord {
+                            session_id: sid,
+                            started_unix_ms: started_ms,
+                            ended_unix_ms: trace::now_unix_ms(),
+                            epoch: scope.epoch,
+                            dc,
+                            signed_dc,
+                            is_test_dc,
+                            transport,
+                            secure: ws_secure,
+                            endpoint: candidate.host.clone(),
+                            phase: trace::classify_media_phase(
+                                true,
+                                summary.close_reason,
+                                summary.has_response,
+                                summary.sustained,
+                                summary.bytes_down,
+                                dns_failures,
+                                tls_ws_failures,
+                                route_cooling + family_cooling,
+                            ),
+                            close_reason: summary.close_reason,
+                            bytes_up: summary.bytes_up,
+                            bytes_down: summary.bytes_down,
+                            first_response_ms: summary.first_response_ms,
+                            last_down_age_ms: summary.last_down_age_ms,
+                            duration_ms: summary.duration_ms,
+                            has_mtproto_response: summary.has_response,
+                            sustained: summary.sustained,
+                            transport_error_code: summary.transport_error_code,
+                            attempts: dial_attempts + 1,
+                            dns_failures,
+                            tls_ws_failures,
+                            cooling_skips: route_cooling + family_cooling,
+                            reconnect_count: 0,
+                        });
+                    }
                 }
                 Upstream::Tcp(mut remote) => {
                     if scope.epoch != trace::network() { return; }
@@ -2114,6 +2334,45 @@ async fn serve_core<R, W>(
         dial_attempts,
         Instant::now(),
     );
+    if let Some((sid, started_ms, started_inst)) = media_sid {
+        let cooling_skips = route_cooling + family_cooling;
+        trace::record_media_session(trace::MediaSessionRecord {
+            session_id: sid,
+            started_unix_ms: started_ms,
+            ended_unix_ms: trace::now_unix_ms(),
+            epoch: scope.epoch,
+            dc,
+            signed_dc,
+            is_test_dc,
+            transport: "none",
+            secure: false,
+            endpoint: String::new(),
+            phase: trace::classify_media_phase(
+                false,
+                primary_reason,
+                false,
+                false,
+                0,
+                dns_failures,
+                tls_ws_failures,
+                cooling_skips,
+            ),
+            close_reason: primary_reason,
+            bytes_up: 0,
+            bytes_down: 0,
+            first_response_ms: None,
+            last_down_age_ms: None,
+            duration_ms: started_inst.elapsed().as_millis() as u64,
+            has_mtproto_response: false,
+            sustained: false,
+            transport_error_code: None,
+            attempts: dial_attempts,
+            dns_failures,
+            tls_ws_failures,
+            cooling_skips,
+            reconnect_count: 0,
+        });
+    }
     // An immediate EOF while all routes are on cooldown makes Telegram reconnect in a tight loop.
     tokio::select! {
         _ = cancel_token.cancelled() => return,

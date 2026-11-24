@@ -439,6 +439,194 @@ impl ReplyObserver {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Privacy-safe bounded media session diagnostics (Stage 7: Wi-Fi media stalls)
+// Never stores filenames, message contents, auth keys, secrets, or account IDs.
+// ---------------------------------------------------------------------------
+
+const MAX_MEDIA_DIAG_SESSIONS: usize = 32;
+static NEXT_MEDIA_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+pub(crate) struct MediaSessionRecord {
+    pub(crate) session_id: u64,
+    pub(crate) started_unix_ms: u64,
+    pub(crate) ended_unix_ms: u64,
+    pub(crate) epoch: u64,
+    pub(crate) dc: i32,
+    pub(crate) signed_dc: i32,
+    pub(crate) is_test_dc: bool,
+    pub(crate) transport: &'static str,
+    pub(crate) secure: bool,
+    pub(crate) endpoint: String,
+    pub(crate) phase: &'static str,
+    pub(crate) close_reason: &'static str,
+    pub(crate) bytes_up: u64,
+    pub(crate) bytes_down: u64,
+    pub(crate) first_response_ms: Option<u64>,
+    pub(crate) last_down_age_ms: Option<u64>,
+    pub(crate) duration_ms: u64,
+    pub(crate) has_mtproto_response: bool,
+    pub(crate) sustained: bool,
+    pub(crate) transport_error_code: Option<i32>,
+    pub(crate) attempts: u32,
+    pub(crate) dns_failures: u32,
+    pub(crate) tls_ws_failures: u32,
+    pub(crate) cooling_skips: u32,
+    pub(crate) reconnect_count: u32,
+}
+
+static MEDIA_SESSIONS: once_cell::sync::Lazy<
+    parking_lot::Mutex<std::collections::VecDeque<MediaSessionRecord>>,
+> = once_cell::sync::Lazy::new(|| {
+    parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(
+        MAX_MEDIA_DIAG_SESSIONS,
+    ))
+});
+
+pub(crate) fn next_media_session_id() -> u64 {
+    NEXT_MEDIA_SESSION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn classify_media_phase(
+    pinned: bool,
+    close_reason: &str,
+    has_mtproto_response: bool,
+    sustained: bool,
+    bytes_down: u64,
+    dns_failures: u32,
+    tls_ws_failures: u32,
+    cooling_skips: u32,
+) -> &'static str {
+    if !pinned {
+        if dns_failures > 0 && tls_ws_failures == 0 {
+            return "dns_failed";
+        }
+        if tls_ws_failures > 0 {
+            return "tls_ws_waiting";
+        }
+        if cooling_skips > 0 {
+            return "cooling";
+        }
+        return "open_failed";
+    }
+    match close_reason {
+        "service_stop" => "cancelled",
+        "network_changed" => "handover",
+        "first_response_timeout" | "probe_timeout" => "first_response_timeout",
+        "idle_timeout" | "client_backpressure" => "stalled_after_pin",
+        "client_eof" | "client_read" => {
+            if has_mtproto_response && bytes_down > 0 {
+                "completed_bytes_client_closed"
+            } else {
+                "closed_before_response"
+            }
+        }
+        _ => {
+            if sustained {
+                "mid_transfer_drop"
+            } else if has_mtproto_response {
+                "error_after_mtproto_response"
+            } else {
+                "error_before_response"
+            }
+        }
+    }
+}
+
+pub(crate) fn record_media_session(mut record: MediaSessionRecord) {
+    // Enforce allowlisted endpoint only; never leak arbitrary hosts or identifiers.
+    record.endpoint = allowlisted_host(&record.endpoint).to_string();
+    let mut ring = MEDIA_SESSIONS.lock();
+    let window_start = record.ended_unix_ms.saturating_sub(60_000);
+    record.reconnect_count = ring
+        .iter()
+        .filter(|prev| {
+            prev.epoch == record.epoch
+                && prev.signed_dc == record.signed_dc
+                && prev.ended_unix_ms >= window_start
+        })
+        .count() as u32;
+    crate::linfo!(
+        "stage=media_diag sid={} ts_start_ms={} ts_end_ms={} signed_dc={} test={} net={} gen={} transport={} secure={} host={} phase={} reason={} up={} down={} first_resp_ms={:?} last_down_age_ms={:?} dur_ms={} resp={} sustained={} err_code={:?} attempts={} dns_fail={} tls_ws_fail={} cooling={} reconnects={}",
+        record.session_id,
+        record.started_unix_ms,
+        record.ended_unix_ms,
+        record.signed_dc,
+        record.is_test_dc,
+        NetworkKind::from_epoch(record.epoch) as u8,
+        NetworkKind::generation(record.epoch),
+        record.transport,
+        record.secure,
+        record.endpoint,
+        record.phase,
+        record.close_reason,
+        record.bytes_up,
+        record.bytes_down,
+        record.first_response_ms,
+        record.last_down_age_ms,
+        record.duration_ms,
+        record.has_mtproto_response,
+        record.sustained,
+        record.transport_error_code,
+        record.attempts,
+        record.dns_failures,
+        record.tls_ws_failures,
+        record.cooling_skips,
+        record.reconnect_count,
+    );
+    if ring.len() >= MAX_MEDIA_DIAG_SESSIONS {
+        ring.pop_front();
+    }
+    ring.push_back(record);
+}
+
+pub(crate) fn recent_media_sessions_json(epoch: u64) -> Vec<serde_json::Value> {
+    let ring = MEDIA_SESSIONS.lock();
+    ring.iter()
+        .rev()
+        .filter(|r| epoch == 0 || r.epoch == epoch)
+        .take(16)
+        .map(|r| {
+            serde_json::json!({
+                "sessionId": r.session_id,
+                "startedUnixMs": r.started_unix_ms,
+                "endedUnixMs": r.ended_unix_ms,
+                "dc": r.dc,
+                "signedDc": r.signed_dc,
+                "test": r.is_test_dc,
+                "network": NetworkKind::from_epoch(r.epoch) as u8,
+                "generation": NetworkKind::generation(r.epoch),
+                "transport": r.transport,
+                "secure": r.secure,
+                "endpoint": r.endpoint,
+                "phase": r.phase,
+                "closeReason": r.close_reason,
+                "bytesUp": r.bytes_up,
+                "bytesDown": r.bytes_down,
+                "firstResponseMs": r.first_response_ms,
+                "lastDownAgeMs": r.last_down_age_ms,
+                "durationMs": r.duration_ms,
+                "hasMtprotoResponse": r.has_mtproto_response,
+                "sustained": r.sustained,
+                "transportErrorCode": r.transport_error_code,
+                "attempts": r.attempts,
+                "dnsFailures": r.dns_failures,
+                "tlsWsFailures": r.tls_ws_failures,
+                "coolingSkips": r.cooling_skips,
+                "reconnectCount": r.reconnect_count,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +714,79 @@ mod tests {
         );
         assert!(observe(&mut reply, &ERROR).is_empty());
         assert!(!reply.incomplete());
+    }
+
+    #[test]
+    fn media_session_diagnostics_distinguishes_all_stall_and_failure_phases_safely() {
+        // 1. Unpinned failures: DNS, TLS/WS, cooling, generic open failure.
+        assert_eq!(classify_media_phase(false, "dial_failed", false, false, 0, 2, 0, 0), "dns_failed");
+        assert_eq!(classify_media_phase(false, "dial_failed", false, false, 0, 0, 2, 0), "tls_ws_waiting");
+        assert_eq!(classify_media_phase(false, "route_cooling", false, false, 0, 0, 0, 3), "cooling");
+        assert_eq!(classify_media_phase(false, "busy", false, false, 0, 0, 0, 0), "open_failed");
+
+        // 2. Pinned outcomes: first response timeout, error after MTProto response,
+        //    mid-transfer drop, stalled after pin, and completed bytes client-closed.
+        assert_eq!(
+            classify_media_phase(true, "first_response_timeout", false, false, 0, 0, 0, 0),
+            "first_response_timeout"
+        );
+        assert_eq!(
+            classify_media_phase(true, "upstream_ws_close", true, false, 128, 0, 0, 0),
+            "error_after_mtproto_response"
+        );
+        assert_eq!(
+            classify_media_phase(true, "upstream_eof", true, true, 65536, 0, 0, 0),
+            "mid_transfer_drop"
+        );
+        assert_eq!(
+            classify_media_phase(true, "idle_timeout", true, true, 40960, 0, 0, 0),
+            "stalled_after_pin"
+        );
+        assert_eq!(
+            classify_media_phase(true, "client_eof", true, true, 102400, 0, 0, 0),
+            "completed_bytes_client_closed"
+        );
+
+        // 3. Ring buffer enforces hard bound (32), tracks reconnect_count per (epoch, signed_dc),
+        //    and redacts non-allowlisted endpoints.
+        let test_epoch = (999u64 << 3) | 1;
+        let now_ms = now_unix_ms();
+        for i in 0..40u64 {
+            record_media_session(MediaSessionRecord {
+                session_id: next_media_session_id(),
+                started_unix_ms: now_ms,
+                ended_unix_ms: now_ms + i,
+                epoch: test_epoch,
+                dc: 4,
+                signed_dc: -4,
+                is_test_dc: false,
+                transport: "CfWss443",
+                secure: true,
+                endpoint: "secret-user-host.invalid".into(),
+                phase: "stalled_after_pin",
+                close_reason: "idle_timeout",
+                bytes_up: 512,
+                bytes_down: 4096,
+                first_response_ms: Some(120),
+                last_down_age_ms: Some(15_000),
+                duration_ms: 15_200,
+                has_mtproto_response: true,
+                sustained: false,
+                transport_error_code: None,
+                attempts: 1,
+                dns_failures: 0,
+                tls_ws_failures: 0,
+                cooling_skips: 0,
+                reconnect_count: 0,
+            });
+        }
+        assert!(MEDIA_SESSIONS.lock().len() <= MAX_MEDIA_DIAG_SESSIONS);
+        let recent = recent_media_sessions_json(test_epoch);
+        assert!(!recent.is_empty());
+        assert_eq!(recent[0]["signedDc"], -4);
+        assert_eq!(recent[0]["phase"], "stalled_after_pin");
+        // Non-allowlisted host MUST be redacted (never leaked).
+        assert_ne!(recent[0]["endpoint"].as_str().unwrap(), "secret-user-host.invalid");
+        assert!(recent[0]["reconnectCount"].as_u64().unwrap() >= 1);
     }
 }

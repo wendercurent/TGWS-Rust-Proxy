@@ -1375,6 +1375,7 @@ impl Manager {
             "activeH2Lanes": crate::cf_h2::GLOBAL_H2_POOL.active_lanes(epoch),
             "breakerCount": self.family.len(),
             "transports": transports,
+            "mediaSessions": crate::trace::recent_media_sessions_json(epoch),
         })
     }
 }
