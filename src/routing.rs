@@ -439,20 +439,15 @@ impl Manager {
                 let mut degraded = false;
                 let mut best_latency_ms = u32::MAX;
                 let mut last_attempt: Option<Instant> = None;
-                let domain_key = Self::cf_domain_key(candidate);
                 for ((key, seen), state) in &self.health {
-                    // On Wi-Fi, never sum successes of different DCs into one
-                    // availability signal: require same epoch and same DC.
-                    let scope_match = if net_kind == crate::trace::NetworkKind::Wifi {
-                        key.epoch == scope.epoch
-                            && key.dc.dc == scope.dc.dc
-                            && key.dc.is_test == scope.dc.is_test
-                    } else {
-                        key.epoch == scope.epoch
-                    };
-                    if scope_match
+                    // Rank only the exact route context. A main proof must not
+                    // raise the same host for media, another endpoint, or another epoch.
+                    // Cellular WS/80 promotion of a degraded DirectWss stays in the
+                    // later direct-degraded policy and is not decided here.
+                    if key.epoch == scope.epoch
+                        && key.dc == scope.dc
                         && seen.kind == Route::CfWss
-                        && Self::cf_domain_key(seen) == domain_key
+                        && seen.host.eq_ignore_ascii_case(&candidate.host)
                         && seen.secure == candidate.secure
                     {
                         // For plaintext WS/80, only fresh confirmed MTProto protocol responses
@@ -477,7 +472,13 @@ impl Manager {
                         last_attempt = Some(last_attempt.map_or(state.updated, |prev| prev.max(state.updated)));
                     }
                 }
-                (!usable, !usable && degraded, best_latency_ms, last_attempt)
+                (
+                    !usable,
+                    !candidate.secure && !usable,
+                    !usable && degraded,
+                    best_latency_ms,
+                    last_attempt,
+                )
             });
         }
 
@@ -1670,7 +1671,8 @@ mod tests {
 
         let mut ordered = original.clone();
         routes.order(media, &mut ordered, now, true);
-        assert_eq!(ordered, [direct, verified, fresh, failed, tcp]);
+        // Main's verified endpoint must not reorder media's own CF candidates.
+        assert_eq!(ordered, [direct.clone(), fresh.clone(), verified.clone(), failed.clone(), tcp.clone()]);
         assert!(!routes.health.contains_key(&(media, ordered[1].clone())));
 
         let mut ordered = original.clone();
@@ -1969,9 +1971,16 @@ mod tests {
         routes.record(main, &working, Evidence::Reachable, None, now);
         routes.record(main, &working, Evidence::ProtocolResponse, None, now);
 
-        let mut candidates = vec![untested.clone(), working.clone()];
-        routes.order(media, &mut candidates, now + Duration::from_secs(1), true);
-        assert_eq!(candidates[0], working);
+        let mut main_candidates = vec![untested.clone(), working.clone()];
+        routes.order(main, &mut main_candidates, now + Duration::from_secs(1), true);
+        assert_eq!(main_candidates[0], working);
+        let mut media_candidates = vec![untested.clone(), working.clone()];
+        routes.order(media, &mut media_candidates, now + Duration::from_secs(1), true);
+        assert_eq!(
+            media_candidates,
+            vec![untested, working],
+            "a main WS/80 proof must not raise the same plaintext route for media"
+        );
         assert_eq!(
             routes.diagnostics(main.epoch, now)["routes"][0]["tlsVerified"],
             false
@@ -3157,5 +3166,100 @@ mod tests {
         assert_eq!(cands_refreshed[0], cf_ws80);
 
         crate::config::CF_WS80_WIFI.store(prev, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn ws80_priority_stays_inside_the_exact_main_or_media_route() {
+        let now = Instant::now();
+        let wifi = (90u64 << 3) | 1;
+        let other_wifi = (91u64 << 3) | 1;
+        let cellular = (92u64 << 3) | 2;
+        let main = Scope { epoch: wifi, dc: DcKey::new(2, false, false) };
+        let media = Scope { epoch: wifi, dc: DcKey::new(2, true, false) };
+        let media_dc4 = Scope { epoch: wifi, dc: DcKey::new(4, true, false) };
+        let test_dc = Scope { epoch: wifi, dc: DcKey::new(2, false, true) };
+        let main_epoch2 = Scope { epoch: other_wifi, dc: DcKey::new(2, false, false) };
+        let direct = route(Route::DirectWss, "kws2.web.telegram.org");
+        let tls = Candidate::new(Route::CfWss, "kws2.edge.example".into(), "edge.example".into(), true);
+        let ws80 = Candidate::new(Route::CfWss, "kws2.edge.example".into(), "edge.example".into(), false);
+        let other_ws80 = Candidate::new(Route::CfWss, "kws2.other.example".into(), "other.example".into(), false);
+        let dc4_ws80 = Candidate::new(Route::CfWss, "kws4.edge.example".into(), "edge.example".into(), false);
+        let mut routes = manager();
+        let prev_wifi = crate::config::CF_WS80_WIFI.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let prev_cell = crate::config::CFPROXY_PLAIN_WS80.swap(true, std::sync::atomic::Ordering::Relaxed);
+
+        let _ = routes.start(main, &direct, now).unwrap();
+        routes.record(main, &direct, Evidence::ResponseTimeout, None, now);
+        let _ = routes.start(main, &tls, now).unwrap();
+        routes.record(main, &tls, Evidence::ResponseTimeout, None, now);
+        let _ = routes.start(main, &ws80, now).unwrap();
+        routes.record(main, &ws80, Evidence::ProtocolResponse, None, now);
+        let _ = routes.start(media, &direct, now).unwrap();
+        routes.record(media, &direct, Evidence::ResponseTimeout, None, now);
+        let _ = routes.start(media, &tls, now).unwrap();
+        routes.record(media, &tls, Evidence::ResponseTimeout, None, now);
+
+        let mut main_order = vec![direct.clone(), tls.clone(), ws80.clone(), other_ws80.clone()];
+        routes.order(main, &mut main_order, now + Duration::from_secs(1), true);
+        assert_eq!(main_order[0], ws80, "the proven main route keeps its own priority");
+        assert_eq!(main_order[1], direct);
+
+        let mut media_order = vec![direct.clone(), tls.clone(), ws80.clone(), other_ws80.clone()];
+        routes.order(media, &mut media_order, now + Duration::from_secs(1), true);
+        assert_eq!(media_order[0], direct, "main proof must not move media ahead of DirectWss");
+        let media_cf: Vec<_> = media_order.iter().filter(|c| c.kind == Route::CfWss).cloned().collect();
+        assert_eq!(media_cf, vec![tls.clone(), ws80.clone(), other_ws80.clone()]);
+        assert!(media_cf[0].secure, "media CF group stays on TLS without its own WS/80 proof");
+        assert!(!routes.has_fresh_scope_ws80_proof(media, &ws80, now + Duration::from_secs(1)));
+
+        // The opposite direction: media proof does not raise main.
+        routes.record(media, &ws80, Evidence::ProtocolResponse, None, now + Duration::from_secs(2));
+        let mut main_after_media = vec![direct.clone(), tls.clone(), other_ws80.clone()];
+        routes.order(main, &mut main_after_media, now + Duration::from_secs(2), true);
+        assert_ne!(main_after_media[0].host, other_ws80.host);
+
+        let mut dc4 = vec![direct.clone(), dc4_ws80.clone()];
+        routes.order(media_dc4, &mut dc4, now + Duration::from_secs(2), true);
+        assert_eq!(dc4[0], direct);
+
+        let mut other_epoch = vec![direct.clone(), ws80.clone()];
+        routes.order(main_epoch2, &mut other_epoch, now + Duration::from_secs(2), true);
+        assert_eq!(other_epoch[0], direct);
+
+        let mut test_order = vec![direct.clone(), ws80.clone()];
+        routes.order(test_dc, &mut test_order, now + Duration::from_secs(2), true);
+        assert_eq!(test_order[0], direct);
+
+        // Stale proof plus a fresh HTTP 101 does not revive priority.
+        let stale = now + Duration::from_secs(901);
+        routes.record(main, &ws80, Evidence::Reachable, None, stale);
+        let mut stale_order = vec![direct.clone(), tls.clone(), ws80.clone()];
+        routes.order(main, &mut stale_order, stale + Duration::from_secs(2), true);
+        assert_ne!(stale_order[0], ws80);
+
+        // Opt-in off keeps DirectWss first even with a fresh exact proof.
+        routes.record(main, &ws80, Evidence::ProtocolResponse, None, stale + Duration::from_secs(3));
+        crate::config::CF_WS80_WIFI.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut opted_out = vec![direct.clone(), tls.clone(), ws80.clone()];
+        routes.order(main, &mut opted_out, stale + Duration::from_secs(3), true);
+        assert_eq!(opted_out[0], direct);
+
+        // Cellular policy still promotes a proven cellular WS/80 and does not affect this Wi-Fi scope.
+        crate::config::CF_WS80_WIFI.store(true, std::sync::atomic::Ordering::Relaxed);
+        let cell = Scope { epoch: cellular, dc: DcKey::new(2, false, false) };
+        let _ = routes.start(cell, &direct, now).unwrap();
+        routes.record(cell, &direct, Evidence::DialFailure, None, now);
+        routes.record(cell, &direct, Evidence::DialFailure, None, now);
+        let _ = routes.start(cell, &ws80, now).unwrap();
+        routes.record(cell, &ws80, Evidence::ProtocolResponse, None, now);
+        let mut cell_order = vec![direct.clone(), ws80.clone()];
+        routes.order(cell, &mut cell_order, now + Duration::from_secs(1), true);
+        assert_eq!(cell_order[0], ws80);
+        let mut wifi_untouched = vec![direct.clone(), tls.clone()];
+        routes.order(media_dc4, &mut wifi_untouched, now + Duration::from_secs(3), true);
+        assert_eq!(wifi_untouched[0], direct);
+
+        crate::config::CF_WS80_WIFI.store(prev_wifi, std::sync::atomic::Ordering::Relaxed);
+        crate::config::CFPROXY_PLAIN_WS80.store(prev_cell, std::sync::atomic::Ordering::Relaxed);
     }
 }
