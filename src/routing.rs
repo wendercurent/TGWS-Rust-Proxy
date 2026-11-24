@@ -12,6 +12,9 @@ const CACHE_TTL: u64 = 12 * 60 * 60;
 const MAX_HINTS: usize = 64;
 const MAX_ROUTES: usize = 256;
 const MAX_BREAKERS: usize = 256;
+/// Maximum breaker entries a single `(epoch, dc, is_media, is_test)` scope may occupy,
+/// preventing any single failing DC/role from monopolizing the global `MAX_BREAKERS` table.
+const MAX_BREAKERS_PER_SCOPE: usize = 32;
 static CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static CACHE_IO: Mutex<()> = Mutex::new(());
 static NETWORK_ID: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -688,14 +691,63 @@ impl Manager {
         let attempt = if matches!(candidate.kind, Route::CfWss | Route::WorkerWss) {
             if !self.family.contains_key(&family_key) {
                 self.prune_breakers(scope.epoch, now);
+                let scope_count = self
+                    .family
+                    .keys()
+                    .filter(|k| k.scope == scope)
+                    .count();
+                if scope_count >= MAX_BREAKERS_PER_SCOPE {
+                    // Single scope reached its fair quota: only evict an inactive entry
+                    // from this same scope; never spill into other DCs' capacity.
+                    let Some(oldest_in_scope) = self
+                        .family
+                        .iter()
+                        .filter(|(k, state)| k.scope == scope && !state.is_active(now))
+                        .min_by_key(|(_, state)| (state.updated, state.generation))
+                        .map(|(k, _)| k.clone())
+                    else {
+                        return Err(SkipReason::FamilyBudget);
+                    };
+                    self.family.remove(&oldest_in_scope);
+                }
                 if self.family.len() >= MAX_BREAKERS {
-                    let Some(oldest) = self
+                    // 1. Prefer evicting any globally inactive entry.
+                    let evict_key = self
                         .family
                         .iter()
                         .filter(|(_, state)| !state.is_active(now))
                         .min_by_key(|(_, state)| (state.updated, state.generation))
                         .map(|(key, _)| key.clone())
-                    else {
+                        .or_else(|| {
+                            // 2. If a brand-new independent scope (scope_count == 0) arrives
+                            //    while all 256 slots hold active cooldowns across other scopes,
+                            //    reclaim one non-in-flight entry from the most-populated scope
+                            //    (count > 1). NEVER evict any active half-open / in-flight permit.
+                            if scope_count != 0 {
+                                return None;
+                            }
+                            let mut counts: HashMap<Scope, usize> = HashMap::new();
+                            for k in self.family.keys() {
+                                *counts.entry(k.scope).or_insert(0) += 1;
+                            }
+                            let donor_scope = counts
+                                .into_iter()
+                                .filter(|(s, c)| {
+                                    *c > 1
+                                        && self
+                                            .family
+                                            .iter()
+                                            .any(|(k, st)| k.scope == *s && st.in_flight == 0)
+                                })
+                                .max_by_key(|(_, c)| *c)
+                                .map(|(s, _)| s)?;
+                            self.family
+                                .iter()
+                                .filter(|(k, st)| k.scope == donor_scope && st.in_flight == 0)
+                                .min_by_key(|(_, st)| (st.updated, st.generation))
+                                .map(|(k, _)| k.clone())
+                        });
+                    let Some(oldest) = evict_key else {
                         return Err(SkipReason::FamilyBudget);
                     };
                     self.family.remove(&oldest);
@@ -734,6 +786,7 @@ impl Manager {
         Ok((route_probe, attempt))
     }
 
+    #[cfg(test)]
     fn start(
         &mut self,
         scope: Scope,
@@ -747,6 +800,7 @@ impl Manager {
     // A normal dial is settled at Upgrade. Only a half-open probe owns the
     // breaker slot through the first MTProto response. None releases a cancelled
     // or locally skipped attempt without changing its failure history.
+    #[cfg(test)]
     fn finish_family(
         &mut self,
         scope: Scope,
@@ -2232,10 +2286,11 @@ mod tests {
         let epoch = (15u64 << 3) | 1;
         let mut routes = manager();
 
-        // Fill all MAX_BREAKERS (256) slots with active cooldowns (in_flight == 0).
+        // Fill all MAX_BREAKERS (256) slots across 10 scopes with active cooldowns (in_flight == 0).
         for i in 0..MAX_BREAKERS {
             let dc = (i % 5 + 1) as i32;
-            let scope = Scope { epoch, dc: DcKey::new(dc, false, false) };
+            let media = (i / 5) % 2 == 1;
+            let scope = Scope { epoch, dc: DcKey::new(dc, media, false) };
             let cand = Candidate::new(
                 Route::CfWss,
                 format!("kws{dc}.cool{i}.example"),
@@ -2289,7 +2344,8 @@ mod tests {
         let mut first_pair = None;
         for i in 0..MAX_BREAKERS {
             let dc = (i % 5 + 1) as i32;
-            let scope = Scope { epoch, dc: DcKey::new(dc, false, false) };
+            let media = (i / 5) % 2 == 1;
+            let scope = Scope { epoch, dc: DcKey::new(dc, media, false) };
             let cand = Candidate::new(
                 Route::CfWss,
                 format!("kws{dc}.inflight{i}.example"),
@@ -2496,5 +2552,137 @@ mod tests {
         let diag2 = routes.diagnostics(epoch, now + Duration::from_secs(2));
         let t2 = diag2["transports"].as_array().unwrap().iter().find(|t| t["transport"] == "DirectWss").unwrap();
         assert_eq!(t2["auto_eligible"], true);
+    }
+
+    #[test]
+    fn single_dc_256_cooldowns_cannot_monopolize_table_or_block_independent_dc2_cf_and_dc3_worker() {
+        let now = Instant::now();
+        let epoch = (60u64 << 3) | 1;
+        let dc1_scope = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let dc2_scope = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let dc3_scope = Scope { epoch, dc: DcKey::new(3, false, false) };
+        let mut routes = manager();
+
+        // Attempt to saturate DC1 with 256 failing CF endpoints (cooldowns).
+        let mut admitted_dc1 = 0usize;
+        for i in 0..MAX_BREAKERS {
+            let cand = Candidate::new(
+                Route::CfWss,
+                format!("kws1.flood{i}.example"),
+                format!("flood{i}.example"),
+                true,
+            );
+            if routes.start(dc1_scope, &cand, now).is_ok() {
+                admitted_dc1 += 1;
+                for _ in 1..FAMILY_THRESHOLD {
+                    let _ = routes.start(dc1_scope, &cand, now);
+                }
+                for _ in 0..FAMILY_THRESHOLD {
+                    routes.finish_family(dc1_scope, &cand, Some(FailureClass::Timeout), now);
+                }
+            }
+        }
+        assert_eq!(admitted_dc1, MAX_BREAKERS_PER_SCOPE);
+        assert_eq!(routes.family.len(), MAX_BREAKERS_PER_SCOPE);
+
+        // Even with DirectWss unavailable on DC2/DC3, independent healthy CF DC2 and Worker DC3
+        // MUST be admitted immediately without FamilyBudget.
+        let dc2_cf = Candidate::new(Route::CfWss, "kws2.healthy.example".into(), "healthy.example".into(), true);
+        let dc3_worker = Candidate::new(Route::WorkerWss, "worker3.example".into(), "149.154.175.100".into(), true);
+
+        assert_eq!(routes.start(dc2_scope, &dc2_cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+        routes.finish_family(dc2_scope, &dc2_cf, Some(FailureClass::None), now);
+        routes.record(dc2_scope, &dc2_cf, Evidence::ProtocolResponse, None, now);
+
+        assert_eq!(routes.start(dc3_scope, &dc3_worker, now), Ok((false, Some(FamilyAttempt::Dial))));
+        routes.finish_family(dc3_scope, &dc3_worker, Some(FailureClass::None), now);
+        routes.record(dc3_scope, &dc3_worker, Evidence::ProtocolResponse, None, now);
+
+        assert!(routes.family.len() <= MAX_BREAKERS);
+    }
+
+    #[test]
+    fn single_dc_256_in_flight_permits_cannot_monopolize_table_or_block_independent_dcs() {
+        let now = Instant::now();
+        let epoch = (61u64 << 3) | 1;
+        let dc1_scope = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let dc2_scope = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let dc3_scope = Scope { epoch, dc: DcKey::new(3, false, false) };
+        let mut routes = manager();
+
+        // Attempt to hold 256 concurrent in-flight permits on DC1.
+        let mut admitted_dc1 = 0usize;
+        for i in 0..MAX_BREAKERS {
+            let cand = Candidate::new(
+                Route::CfWss,
+                format!("kws1.inflight{i}.example"),
+                format!("inflight{i}.example"),
+                true,
+            );
+            if routes.start(dc1_scope, &cand, now).is_ok() {
+                admitted_dc1 += 1;
+            }
+        }
+        assert_eq!(admitted_dc1, MAX_BREAKERS_PER_SCOPE);
+        assert_eq!(routes.family.len(), MAX_BREAKERS_PER_SCOPE);
+
+        // All admitted DC1 permits remain intact; independent DC2 CF & DC3 Worker get admitted.
+        let dc2_cf = Candidate::new(Route::CfWss, "kws2.clean.example".into(), "clean.example".into(), true);
+        let dc3_worker = Candidate::new(Route::WorkerWss, "w3.clean.example".into(), "149.154.175.100".into(), true);
+        assert_eq!(routes.start(dc2_scope, &dc2_cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(routes.start(dc3_scope, &dc3_worker, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert!(routes.family.len() <= MAX_BREAKERS);
+
+        // Verify none of DC1's active in-flight permits were evicted.
+        let dc1_in_flight = routes
+            .family
+            .iter()
+            .filter(|(k, st)| k.scope == dc1_scope && st.in_flight > 0)
+            .count();
+        assert_eq!(dc1_in_flight, MAX_BREAKERS_PER_SCOPE);
+    }
+
+    #[test]
+    fn multi_scope_256_cooldown_saturation_admits_new_independent_dc_without_evicting_in_flight() {
+        let now = Instant::now();
+        let epoch = (62u64 << 3) | 1;
+        let mut routes = manager();
+
+        // Fill all 256 slots across 8 scopes (32 each): slot 0 of scope 0 holds an active in-flight
+        // permit, all other 255 hold active cooldowns (in_flight == 0).
+        let mut protected_key = None;
+        for i in 0..MAX_BREAKERS {
+            let dc = (i % 4 + 1) as i32;
+            let media = (i / 4) % 2 == 1;
+            let scope = Scope { epoch, dc: DcKey::new(dc, media, false) };
+            let cand = Candidate::new(
+                Route::CfWss,
+                format!("kws{dc}.sat{i}.example"),
+                format!("sat{i}.example"),
+                true,
+            );
+            if i == 0 {
+                assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+                protected_key = Some(Manager::breaker_key(scope, &cand));
+            } else {
+                for _ in 0..FAMILY_THRESHOLD {
+                    assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+                }
+                for _ in 0..FAMILY_THRESHOLD {
+                    routes.finish_family(scope, &cand, Some(FailureClass::Timeout), now);
+                }
+            }
+        }
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+
+        // Brand-new 9th independent scope (DC5 main) MUST still be admitted while cap stays 256.
+        let dc5_scope = Scope { epoch, dc: DcKey::new(5, false, false) };
+        let dc5_cf = Candidate::new(Route::CfWss, "kws5.fresh.example".into(), "fresh.example".into(), true);
+        assert_eq!(routes.start(dc5_scope, &dc5_cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+
+        // Protected active in-flight permit MUST still be present and untouched.
+        assert!(routes.family.contains_key(protected_key.as_ref().unwrap()));
+        assert_eq!(routes.family[protected_key.as_ref().unwrap()].in_flight, 1);
     }
 }
