@@ -97,6 +97,7 @@ struct Health {
     probation: bool,
     probing: bool,
     response: bool,
+    last_protocol_response_at: Option<Instant>,
     sustained: u8,
     verified: bool,
     latency_ms: Option<u32>,
@@ -113,12 +114,21 @@ impl Health {
             probation: false,
             probing: false,
             response: false,
+            last_protocol_response_at: None,
             sustained: 0,
             verified: false,
             latency_ms: None,
             endpoints: HashMap::new(),
             updated: now,
         }
+    }
+
+    fn has_fresh_protocol_response(&self, now: Instant, ttl: Duration) -> bool {
+        self.response
+            && !self.probation
+            && self
+                .last_protocol_response_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= ttl)
     }
 
     fn state(&self, now: Instant) -> State {
@@ -428,18 +438,18 @@ impl Manager {
                         && Self::cf_domain_key(seen) == domain_key
                         && seen.secure == candidate.secure
                     {
-                        // For plaintext WS/80, only confirmed MTProto protocol responses
-                        // (never TCP connect or HTTP 101 alone) establish usability.
+                        // For plaintext WS/80, only fresh confirmed MTProto protocol responses
+                        // (tracked separately from HTTP 101 / Reachable) establish usability.
                         let confirmed = if candidate.secure {
-                            state.verified || state.response
+                            (state.verified
+                                && !state.probation
+                                && now.saturating_duration_since(state.updated)
+                                    <= self.policy.preference_ttl)
+                                || state.has_fresh_protocol_response(now, self.policy.preference_ttl)
                         } else {
-                            state.response
+                            state.has_fresh_protocol_response(now, self.policy.preference_ttl)
                         };
-                        if confirmed
-                            && !state.probation
-                            && now.saturating_duration_since(state.updated)
-                                <= self.policy.preference_ttl
-                        {
+                        if confirmed {
                             usable = true;
                             if let Some(ms) = state.latency_ms {
                                 best_latency_ms = best_latency_ms.min(ms);
@@ -529,10 +539,7 @@ impl Manager {
             if *key != scope || !candidate.secure {
                 continue;
             }
-            if state.response
-                && !state.probation
-                && now.saturating_duration_since(state.updated) <= self.policy.preference_ttl
-            {
+            if state.has_fresh_protocol_response(now, self.policy.preference_ttl) {
                 return false;
             }
             if state.failures > 0
@@ -551,11 +558,9 @@ impl Manager {
         if candidate.secure || !matches!(candidate.kind, Route::CfWss | Route::WorkerWss) {
             return false;
         }
-        self.health.get(&(scope, candidate.clone())).is_some_and(|state| {
-            state.response
-                && !state.probation
-                && now.saturating_duration_since(state.updated) <= self.policy.preference_ttl
-        })
+        self.health
+            .get(&(scope, candidate.clone()))
+            .is_some_and(|state| state.has_fresh_protocol_response(now, self.policy.preference_ttl))
     }
 
     /// Periodically selects one bounded TLS/443 candidate for a background safe probe
@@ -960,6 +965,7 @@ impl Manager {
                 state.cooldown = None;
                 state.probation = false;
                 state.response = true;
+                state.last_protocol_response_at = Some(now);
                 self.last_payload = Some((scope.epoch, now));
                 self.exhausted.remove(&scope);
                 if evidence == Evidence::Sustained {
@@ -1190,16 +1196,14 @@ impl Manager {
             if scope.epoch != epoch || cand.kind != kind || cand.secure != secure {
                 continue;
             }
-            if health.response {
+            if let Some(proto_at) = health.last_protocol_response_at.filter(|_| health.response) {
                 let ctx_count = u64::from(health.sustained.max(1));
                 verified_responses = verified_responses.saturating_add(ctx_count);
-                if !health.probation
-                    && now.saturating_duration_since(health.updated) <= self.policy.preference_ttl
-                {
+                if health.has_fresh_protocol_response(now, self.policy.preference_ttl) {
                     max_single_context_responses = max_single_context_responses.max(ctx_count);
                 }
-                if last_ok_at.is_none_or(|prev| health.updated > prev) {
-                    last_ok_at = Some(health.updated);
+                if last_ok_at.is_none_or(|prev| proto_at > prev) {
+                    last_ok_at = Some(proto_at);
                     last_dc = scope.dc.dc;
                     last_signed_dc = if scope.dc.is_media != 0 {
                         -scope.dc.dc
@@ -2684,5 +2688,67 @@ mod tests {
         // Protected active in-flight permit MUST still be present and untouched.
         assert!(routes.family.contains_key(protected_key.as_ref().unwrap()));
         assert_eq!(routes.family[protected_key.as_ref().unwrap()].in_flight, 1);
+    }
+
+    #[test]
+    fn ws80_stale_protocol_response_901s_is_not_refreshed_by_http_upgrade() {
+        let now = Instant::now();
+        let wifi_epoch = (65u64 << 3) | 1;
+        let scope = Scope { epoch: wifi_epoch, dc: DcKey::new(2, false, false) };
+        let direct = route(Route::DirectWss, "kws2.web.telegram.org");
+        let cf_tls = Candidate::new(Route::CfWss, "kws2.edge.example".into(), "edge.example".into(), true);
+        let cf_ws80 = Candidate::new(Route::CfWss, "kws2.edge.example".into(), "edge.example".into(), false);
+
+        let mut routes = manager();
+        let prev = crate::config::CF_WS80_WIFI.swap(true, std::sync::atomic::Ordering::Relaxed);
+
+        // Initial TLS failure + confirmed WS/80 ProtocolResponse at t=0.
+        let _ = routes.start(scope, &direct, now).unwrap();
+        routes.record(scope, &direct, Evidence::ResponseTimeout, None, now);
+        let _ = routes.start(scope, &cf_tls, now).unwrap();
+        routes.record(scope, &cf_tls, Evidence::ResponseTimeout, None, now);
+        let _ = routes.start(scope, &cf_ws80, now).unwrap();
+        routes.record(scope, &cf_ws80, Evidence::ProtocolResponse, None, now);
+
+        // Fresh proof at t+10s -> WS/80 IS prioritized ahead of failing TLS/443.
+        let mut cands_fresh = vec![direct.clone(), cf_tls.clone(), cf_ws80.clone()];
+        routes.order(scope, &mut cands_fresh, now + Duration::from_secs(10), true);
+        assert_eq!(cands_fresh[0], cf_ws80);
+
+        // Advance past preference_ttl (900s) -> t+901s: new HTTP Upgrade (Reachable) happens on WS/80,
+        // and DirectWss has a fresh failure, but NO new MTProto ProtocolResponse arrives.
+        let t_upgrade = now + Duration::from_secs(901);
+        let _ = routes.start(scope, &direct, t_upgrade).unwrap();
+        routes.record(scope, &direct, Evidence::ResponseTimeout, None, t_upgrade);
+        let _ = routes.start(scope, &cf_ws80, t_upgrade).unwrap();
+        routes.record(scope, &cf_ws80, Evidence::Reachable, None, t_upgrade);
+
+        // At t+903s (2s after HTTP Upgrade, 903s after last ProtocolResponse):
+        // stale WS/80 MUST NOT be prioritized over TLS/443!
+        let t_order = t_upgrade + Duration::from_secs(2);
+        let mut cands_stale = vec![direct.clone(), cf_tls.clone(), cf_ws80.clone()];
+        routes.order(scope, &mut cands_stale, t_order, true);
+        assert_eq!(
+            cands_stale[0], direct,
+            "HTTP Upgrade (Reachable) must never refresh a 901s-old ProtocolResponse proof"
+        );
+        // Diagnostics must still report the true protocol response age (>= 903s), NOT 2s!
+        let diag = routes.diagnostics(wifi_epoch, t_order);
+        let ws80_diag = diag["transports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["transport"] == "CfWs80")
+            .unwrap();
+        assert!(ws80_diag["last_protocol_response_age_s"].as_u64().unwrap() >= 903);
+
+        // A genuinely fresh ProtocolResponse at t+904s restores priority immediately.
+        let t_new_ok = t_order + Duration::from_secs(1);
+        routes.record(scope, &cf_ws80, Evidence::ProtocolResponse, None, t_new_ok);
+        let mut cands_refreshed = vec![direct.clone(), cf_tls.clone(), cf_ws80.clone()];
+        routes.order(scope, &mut cands_refreshed, t_new_ok + Duration::from_secs(1), true);
+        assert_eq!(cands_refreshed[0], cf_ws80);
+
+        crate::config::CF_WS80_WIFI.store(prev, std::sync::atomic::Ordering::Relaxed);
     }
 }
