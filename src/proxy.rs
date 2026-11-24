@@ -1948,7 +1948,9 @@ async fn serve_core<R, W>(
                             &stats,
                         );
                         if let Some((sid, started_ms, started_inst)) = media_sid {
-                            let has_resp = stats.packets_received > 0;
+                            // `resp` means a verified unencrypted resPQ, not merely an HTTP body.
+                            // Opaque encrypted replies still show up in bytes_down.
+                            let has_resp = stats.protocol_response_verified;
                             let sustained = stats.bytes_down >= 32 * 1024;
                             trace::record_media_session(trace::MediaSessionRecord {
                                 session_id: sid,
