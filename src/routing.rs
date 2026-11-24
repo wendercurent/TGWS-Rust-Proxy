@@ -706,8 +706,13 @@ impl Manager {
     }
 
     fn prune_cooldown_tombstones(&mut self, epoch: u64, now: Instant) {
-        self.cooldown_tombstones
-            .retain(|key, tomb| key.scope.epoch == epoch && tomb.open_until > now);
+        // An expired tombstone is the half-open ticket. `order()` runs before admission
+        // and must not drop it before `start_with_gen` restores consecutive failures.
+        // Entries stay bounded by `MAX_COOLDOWN_TOMBSTONES` and the route preference TTL.
+        let retain_for = self.policy.preference_ttl;
+        self.cooldown_tombstones.retain(|key, tomb| {
+            key.scope.epoch == epoch && now.saturating_duration_since(tomb.open_until) <= retain_for
+        });
     }
 
     /// Remember an active cooldown before its breaker slot is reused.
@@ -878,6 +883,7 @@ impl Manager {
             if inserted {
                 self.next_breaker_generation = self.next_breaker_generation.wrapping_add(1).max(1);
                 if let Some(tomb) = expired_restore {
+                    self.cooldown_tombstones.remove(&family_key);
                     if let Some(family) = self.family.get_mut(&family_key) {
                         family.consecutive = tomb.consecutive;
                         family.open_until = Some(tomb.open_until);
@@ -3272,5 +3278,193 @@ mod tests {
 
         crate::config::CF_WS80_WIFI.store(prev_wifi, std::sync::atomic::Ordering::Relaxed);
         crate::config::CFPROXY_PLAIN_WS80.store(prev_cell, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn tombstone_restore_fixture() -> (Manager, Scope, Candidate, BreakerKey, Instant, Instant, u64) {
+        let now = Instant::now();
+        let epoch = (120u64 << 3) | 1;
+        let mut routes = manager();
+        let mut originals = Vec::new();
+        for n in 0..MAX_BREAKERS {
+            let scope = Scope {
+                epoch,
+                dc: DcKey::new((n % 4) as i32 + 1, n % 8 >= 4, false),
+            };
+            let name = format!("base-{n}.example");
+            let candidate = Candidate::new(
+                Route::CfWss,
+                format!("kws{}.{name}", scope.dc.dc),
+                name,
+                true,
+            );
+            let permits: Vec<_> = (0..FAMILY_THRESHOLD)
+                .map(|_| routes.start_with_gen(scope, &candidate, now).unwrap().1.unwrap().1)
+                .collect();
+            for generation in permits {
+                routes.finish_family_gen(
+                    scope,
+                    &candidate,
+                    Some(generation),
+                    Some(FailureClass::Timeout),
+                    now,
+                );
+            }
+            let key = Manager::breaker_key(scope, &candidate);
+            let original = routes.family[&key];
+            originals.push((
+                scope,
+                candidate,
+                key,
+                original.open_until.unwrap(),
+                original.generation,
+                original.consecutive,
+            ));
+        }
+        let worker_scope = Scope {
+            epoch,
+            dc: DcKey::new(5, false, false),
+        };
+        let worker = Candidate::new(
+            Route::WorkerWss,
+            "healthy.example".into(),
+            "192.0.2.1".into(),
+            true,
+        );
+        let soon = now + Duration::from_millis(50);
+        let admission = routes
+            .start_with_gen(worker_scope, &worker, soon)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(admission.0, FamilyAttempt::Dial);
+        routes.finish_family_gen(
+            worker_scope,
+            &worker,
+            Some(admission.1),
+            Some(FailureClass::None),
+            soon,
+        );
+        let (scope, candidate, key, deadline, generation, consecutive) = originals
+            .into_iter()
+            .find(|row| routes.cooldown_tombstones.contains_key(&row.2))
+            .unwrap();
+        assert_eq!(consecutive, FAMILY_THRESHOLD);
+        for n in 0..MAX_ROUTES + 1 {
+            let filler = Candidate::new(
+                Route::DirectWss,
+                format!("new-{n}.example"),
+                "192.0.2.2".into(),
+                true,
+            );
+            routes.start_route(worker_scope, &filler, soon).unwrap();
+        }
+        assert!(!routes.health.contains_key(&(scope, candidate.clone())));
+        assert_eq!(
+            routes.start_with_gen(scope, &candidate, soon),
+            Err(SkipReason::FamilyCooling)
+        );
+        assert_eq!(routes.cooldown_tombstones[&key].open_until, deadline);
+        assert_eq!(routes.family.len(), MAX_BREAKERS);
+        assert!(routes.cooldown_tombstones.len() <= MAX_COOLDOWN_TOMBSTONES);
+        assert!(routes.health.len() <= MAX_ROUTES);
+        (routes, scope, candidate, key, now, deadline, generation)
+    }
+
+    #[test]
+    fn audit_tombstone_restore_across_routing_order_and_late_completion() {
+        let (mut routes, scope, candidate, key, _now, deadline, prior_gen) = tombstone_restore_fixture();
+        let after = deadline + Duration::from_millis(1);
+        let other = Scope {
+            epoch: scope.epoch,
+            dc: DcKey::new(9, true, false),
+        };
+        routes.order(other, &mut [], after, true);
+        assert!(
+            routes.cooldown_tombstones.contains_key(&key),
+            "ordering another scope must keep the expired half-open ticket"
+        );
+        let mut candidates = vec![candidate.clone()];
+        routes.order(scope, &mut candidates, after, true);
+        assert!(
+            routes.cooldown_tombstones.contains_key(&key),
+            "route ordering must not drop the half-open ticket before admission"
+        );
+
+        let (kind, generation) = routes.start_with_gen(scope, &candidate, after).unwrap().1.unwrap();
+        assert_eq!(kind, FamilyAttempt::Probe);
+        assert_ne!(generation, prior_gen);
+        assert_eq!(routes.family[&key].consecutive, FAMILY_THRESHOLD);
+        assert_eq!(routes.family[&key].in_flight, 1);
+        routes.finish_family_gen(
+            scope,
+            &candidate,
+            Some(prior_gen),
+            Some(FailureClass::Timeout),
+            after,
+        );
+        assert_eq!(
+            routes.start_with_gen(scope, &candidate, after),
+            Err(SkipReason::FamilyCooling)
+        );
+        assert_eq!(routes.family[&key].in_flight, 1);
+        assert_eq!(routes.family[&key].consecutive, FAMILY_THRESHOLD);
+
+        routes.finish_family_gen(
+            scope,
+            &candidate,
+            Some(generation),
+            Some(FailureClass::Timeout),
+            after,
+        );
+        let extended = routes.family[&key].open_until.unwrap();
+        assert_eq!(extended.duration_since(after), Duration::from_secs(8));
+        assert_eq!(routes.family[&key].consecutive, FAMILY_THRESHOLD + 1);
+        assert_eq!(
+            routes.start_with_gen(scope, &candidate, after + Duration::from_secs(7)),
+            Err(SkipReason::FamilyCooling)
+        );
+
+        assert!(routes.evict_breaker(&key, after + Duration::from_millis(5)));
+        routes.finish_family_gen(
+            scope,
+            &candidate,
+            Some(prior_gen),
+            Some(FailureClass::None),
+            after + Duration::from_millis(5),
+        );
+        routes.finish_family_gen(
+            scope,
+            &candidate,
+            Some(generation),
+            Some(FailureClass::None),
+            after + Duration::from_millis(5),
+        );
+        assert_eq!(routes.cooldown_tombstones[&key].open_until, extended);
+        routes.order(scope, &mut [], after + Duration::from_millis(20), true);
+        assert_eq!(
+            routes.start_with_gen(scope, &candidate, after + Duration::from_secs(7)),
+            Err(SkipReason::FamilyCooling)
+        );
+
+        let freed = Scope {
+            epoch: scope.epoch,
+            dc: DcKey::new(5, false, true),
+        };
+        let independent = Candidate::new(
+            Route::WorkerWss,
+            "after-expiry.example".into(),
+            "192.0.2.5".into(),
+            true,
+        );
+        assert_eq!(
+            routes
+                .start_with_gen(freed, &independent, extended + Duration::from_millis(1))
+                .unwrap()
+                .1
+                .map(|(kind, _)| kind),
+            Some(FamilyAttempt::Dial)
+        );
+        assert!(routes.family.len() <= MAX_BREAKERS);
+        assert!(routes.cooldown_tombstones.len() <= MAX_COOLDOWN_TOMBSTONES);
     }
 }
