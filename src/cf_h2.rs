@@ -211,11 +211,13 @@ impl Drop for ReceivingGuard {
 
 struct Upload {
     bytes: Bytes,
+    expected_res_pq_nonce: Option<[u8; 16]>,
     budget: OwnedSemaphorePermit,
 }
 
 struct Reply {
     bytes: Vec<u8>,
+    expected_res_pq_nonce: Option<[u8; 16]>,
     _budget: OwnedSemaphorePermit,
     _slot: OwnedSemaphorePermit,
 }
@@ -413,7 +415,12 @@ impl H2Lane {
             .clone()
             .try_acquire_many_owned(count)
             .map_err(|_| H2Error::BudgetExhausted)?;
-        Ok(Upload { bytes, budget })
+        let expected_res_pq_nonce = extract_req_pq_nonce(&bytes);
+        Ok(Upload {
+            bytes,
+            expected_res_pq_nonce,
+            budget,
+        })
     }
 
     async fn post(
@@ -452,6 +459,7 @@ impl H2Lane {
     async fn exchange(&self, upload: Upload, receiving: Arc<AtomicUsize>) -> Result<Reply, H2Error> {
         let Upload {
             bytes: mut body,
+            expected_res_pq_nonce,
             budget: upload_budget,
         } = upload;
         let slot = self
@@ -571,7 +579,7 @@ impl H2Lane {
                 .release_capacity(chunk.len())
                 .map_err(|e| H2Error::Transport(e.to_string()))?;
         }
-        if declared.is_some_and(|n| n != out.len()) || out.len() % 4 != 0 {
+        if declared.is_some_and(|n| n != out.len()) || !out.len().is_multiple_of(4) {
             return Err(H2Error::InvalidPacket(format!(
                 "invalid HTTP/2 MTProto response length: {}",
                 out.len()
@@ -597,6 +605,7 @@ impl H2Lane {
         stream.disarm();
         Ok(Reply {
             bytes: out,
+            expected_res_pq_nonce,
             _budget: reply_budget,
             _slot: slot,
         })
@@ -625,18 +634,88 @@ fn looks_like_html_or_text(body: &[u8]) -> bool {
         || lower.starts_with("{\"error")
 }
 
-fn is_verified_mtproto_reply(body: &[u8]) -> bool {
-    if body.len() < 20 || body.len() % 4 != 0 || looks_like_html_or_text(body) {
-        return false;
+/// Extract the 16-byte nonce from an unencrypted client `req_pq` or `req_pq_multi`
+/// MTProto message without modifying the payload.
+pub(crate) fn extract_req_pq_nonce(packet: &[u8]) -> Option<[u8; 16]> {
+    if packet.len() != 40 || packet[..8] != [0u8; 8] {
+        return None;
+    }
+    let msg_id = u64::from_le_bytes(packet[8..16].try_into().ok()?);
+    let msg_len = u32::from_le_bytes(packet[16..20].try_into().ok()?) as usize;
+    if msg_id == 0 || msg_len != 20 {
+        return None;
+    }
+    // req_pq_multi (0xbe7e8ef1) or req_pq (0x60469778)
+    let ctor = u32::from_le_bytes(packet[20..24].try_into().ok()?);
+    if ctor != 0xbe7e_8ef1 && ctor != 0x6046_9778 {
+        return None;
+    }
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&packet[24..40]);
+    Some(nonce)
+}
+
+/// Honest classification of an HTTP/2 200 response body according to what the
+/// proxy can actually observe without possessing the user's MTProto auth key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum H2ReplyClass {
+    /// HTTP 200 with empty body.
+    Empty,
+    /// HTTP 200 with binary body that is neither a verified `resPQ` nor a
+    /// valid encrypted MTProto envelope (e.g., arbitrary 20-byte or 44-byte junk).
+    BinaryBody,
+    /// Structurally valid unencrypted MTProto envelope (`auth_key_id == 0`),
+    /// but NOT a verified `resPQ` matching a client `req_pq` nonce.
+    PlainEnvelopeUnverified,
+    /// Structurally valid encrypted MTProto envelope (`auth_key_id != 0`,
+    /// `msg_key` + AES-IGE 16-byte-aligned ciphertext). The proxy does not hold
+    /// the user's auth key and therefore CANNOT claim cryptographic verification.
+    OpaqueEncryptedEnvelope,
+    /// Full unencrypted MTProto `resPQ` response whose 16-byte nonce matches
+    /// the corresponding client `req_pq` / `req_pq_multi` request.
+    VerifiedResPq,
+}
+
+impl H2ReplyClass {
+    pub(crate) fn is_protocol_verified(self) -> bool {
+        matches!(self, H2ReplyClass::VerifiedResPq)
+    }
+}
+
+pub(crate) fn classify_h2_reply(
+    body: &[u8],
+    expected_res_pq_nonce: Option<&[u8; 16]>,
+) -> H2ReplyClass {
+    if body.is_empty() {
+        return H2ReplyClass::Empty;
+    }
+    if body.len() < 20 || !body.len().is_multiple_of(4) || looks_like_html_or_text(body) {
+        return H2ReplyClass::BinaryBody;
     }
     if body[..8] == [0u8; 8] {
-        // Unencrypted MTProto message: non-zero message_id and exact message_data_length.
+        // Unencrypted MTProto message: validate exact header length first.
         let msg_id = u64::from_le_bytes(body[8..16].try_into().unwrap());
         let msg_len = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
-        msg_id != 0 && msg_len > 0 && msg_len % 4 == 0 && msg_len == body.len() - 20
+        if msg_id == 0 || msg_len == 0 || !msg_len.is_multiple_of(4) || msg_len != body.len() - 20 {
+            return H2ReplyClass::BinaryBody;
+        }
+        if let Some(nonce) = expected_res_pq_nonce {
+            let mut framed = Vec::with_capacity(4 + body.len());
+            framed.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            framed.extend_from_slice(body);
+            if crate::proxy::reply_is_res_pq(&framed, nonce) {
+                return H2ReplyClass::VerifiedResPq;
+            }
+        }
+        H2ReplyClass::PlainEnvelopeUnverified
     } else {
-        // Encrypted MTProto envelope: auth_key_id(8) + msg_key(16) + >=16 bytes ciphertext.
-        body.len() >= 40
+        // Encrypted MTProto 2.0 envelope: auth_key_id(8) + msg_key(16) + N*16 bytes ciphertext (N >= 1).
+        // Proxy has no auth key, so it can only report an opaque encrypted envelope, never verified.
+        if body.len() >= 40 && (body.len() - 24).is_multiple_of(16) {
+            H2ReplyClass::OpaqueEncryptedEnvelope
+        } else {
+            H2ReplyClass::BinaryBody
+        }
     }
 }
 
@@ -662,20 +741,11 @@ struct H2DomainState {
     consecutive_failures: u32,
 }
 
+#[derive(Default)]
 pub(crate) struct PoolState {
     highest_epoch: u64,
     slots: HashMap<(u64, String), Arc<tokio::sync::Mutex<LaneSlot>>>,
     domain_health: HashMap<(u64, String), H2DomainState>,
-}
-
-impl Default for PoolState {
-    fn default() -> Self {
-        Self {
-            highest_epoch: 0,
-            slots: HashMap::new(),
-            domain_health: HashMap::new(),
-        }
-    }
 }
 
 struct H2DomainProbeGuard<'a> {
@@ -805,6 +875,7 @@ impl H2Pool {
         entry.failed_until = Some(now + backoff);
     }
 
+    #[cfg(test)]
     pub(crate) fn domain_cooldown_remaining(&self, epoch: u64, base_domain: &str, now: Instant) -> Duration {
         let key = (epoch, base_domain.to_ascii_lowercase());
         let state = self.state.lock();
@@ -1063,13 +1134,21 @@ struct H2DiagState {
     last_latency_ms: Option<u64>,
     last_protocol_response_at: Option<Instant>,
     verified_responses: u64,
+    opaque_encrypted_replies: u64,
+    http_binary_replies: u64,
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
 }
 
 static H2_DIAG: Lazy<Mutex<H2DiagState>> = Lazy::new(|| Mutex::new(H2DiagState::default()));
 
-pub(crate) fn record_h2_success(epoch: u64, dc: i32, host: &str, latency: Duration, verified: bool) {
+pub(crate) fn record_h2_success(
+    epoch: u64,
+    dc: i32,
+    host: &str,
+    latency: Duration,
+    stats: &H2BridgeStats,
+) {
     let mut diag = H2_DIAG.lock();
     if diag.epoch != epoch {
         *diag = H2DiagState { epoch, ..Default::default() };
@@ -1080,7 +1159,13 @@ pub(crate) fn record_h2_success(epoch: u64, dc: i32, host: &str, latency: Durati
     diag.last_failure = FailureClass::None;
     diag.consecutive_failures = 0;
     diag.cooldown_until = None;
-    if verified {
+    diag.http_binary_replies = diag
+        .http_binary_replies
+        .saturating_add(stats.http_binary_replies);
+    diag.opaque_encrypted_replies = diag
+        .opaque_encrypted_replies
+        .saturating_add(stats.opaque_encrypted_replies);
+    if stats.protocol_response_verified {
         diag.last_protocol_response_at = Some(Instant::now());
         diag.verified_responses += 1;
     }
@@ -1145,6 +1230,9 @@ pub(crate) fn diagnostics_json(epoch: u64, now: Instant) -> serde_json::Value {
         "last_protocol_response_age_s": last_ok_age_s,
         "evidence_age_s": last_ok_age_s,
         "verified_responses": if same_epoch { diag.verified_responses } else { 0 },
+        "opaque_encrypted_replies": if same_epoch { diag.opaque_encrypted_replies } else { 0 },
+        "http_binary_replies": if same_epoch { diag.http_binary_replies } else { 0 },
+        "verification_scope": "unencrypted_res_pq_only",
         "failure_class": if same_epoch { diag.last_failure.as_str() } else { "none" },
         "latency_ms": if same_epoch { diag.last_latency_ms } else { None },
         "cooldown_s": cooldown_s,
@@ -1258,7 +1346,7 @@ pub fn strip_mtproto_padding(body: &mut Vec<u8>, proto_int: u32) -> Result<(), H
         }
         body.truncate(packet_len);
     }
-    if body.len() % 4 != 0 || body.len() > MAX_PACKET {
+    if !body.len().is_multiple_of(4) || body.len() > MAX_PACKET {
         return Err(H2Error::InvalidPacket(format!(
             "invalid MTProto packet alignment/size: {}",
             body.len()
@@ -1268,7 +1356,7 @@ pub fn strip_mtproto_padding(body: &mut Vec<u8>, proto_int: u32) -> Result<(), H
 }
 
 pub fn encode_mtproto_reply(body: &[u8], proto_int: u32) -> Result<Vec<u8>, H2Error> {
-    if body.is_empty() || body.len() % 4 != 0 || body.len() > MAX_PACKET {
+    if body.is_empty() || !body.len().is_multiple_of(4) || body.len() > MAX_PACKET {
         return Err(H2Error::InvalidPacket(format!(
             "invalid reply length: {}",
             body.len()
@@ -1302,7 +1390,28 @@ pub struct H2BridgeStats {
     pub packets_received: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    pub http_binary_replies: u64,
+    pub opaque_encrypted_replies: u64,
     pub protocol_response_verified: bool,
+}
+
+impl H2BridgeStats {
+    fn record_reply(&mut self, reply: &Reply) {
+        self.packets_received += 1;
+        self.bytes_down += reply.bytes.len() as u64;
+        self.http_binary_replies += 1;
+        match classify_h2_reply(&reply.bytes, reply.expected_res_pq_nonce.as_ref()) {
+            H2ReplyClass::VerifiedResPq => {
+                self.protocol_response_verified = true;
+            }
+            H2ReplyClass::OpaqueEncryptedEnvelope => {
+                self.opaque_encrypted_replies += 1;
+            }
+            H2ReplyClass::Empty
+            | H2ReplyClass::BinaryBody
+            | H2ReplyClass::PlainEnvelopeUnverified => {}
+        }
+    }
 }
 
 pub async fn bridge_h2_media<R, W>(
@@ -1371,11 +1480,7 @@ where
                                     epoch,
                                     &cancel,
                                 ).await?;
-                                stats.packets_received += 1;
-                                stats.bytes_down += reply.bytes.len() as u64;
-                                if is_verified_mtproto_reply(&reply.bytes) {
-                                    stats.protocol_response_verified = true;
-                                }
+                                stats.record_reply(&reply);
                             }
                         }
                         return Ok(stats);
@@ -1402,11 +1507,7 @@ where
                             epoch,
                             &cancel,
                         ).await?;
-                        stats.packets_received += 1;
-                        stats.bytes_down += reply.bytes.len() as u64;
-                        if is_verified_mtproto_reply(&reply.bytes) {
-                            stats.protocol_response_verified = true;
-                        }
+                        stats.record_reply(&reply);
                     }
                     last_progress = Instant::now();
                 }
@@ -1677,7 +1778,8 @@ mod tests {
                 let stats = bridge.await.unwrap().unwrap();
                 assert_eq!(stats.packets_sent, 1);
                 assert_eq!(stats.packets_received, 1);
-                assert!(stats.protocol_response_verified);
+                assert_eq!(stats.http_binary_replies, 1);
+                assert!(!stats.protocol_response_verified);
             }));
         }
         for h in handles {
@@ -2187,7 +2289,7 @@ mod tests {
                 CancellationToken::new(),
             ));
             let mut enc = new_aes_ctr(&[9; 32], &[8; 16]);
-            let mut frame = encode_mtproto_reply(&vec![0x55; 40], PROTO_INTERMEDIATE_INT).unwrap();
+            let mut frame = encode_mtproto_reply(&[0x55; 40], PROTO_INTERMEDIATE_INT).unwrap();
             enc.xor(&mut frame);
             client.write_all(&frame).await.unwrap();
             client.shutdown().await.unwrap();
@@ -2297,7 +2399,260 @@ mod tests {
         let stats = bridge.await.unwrap().unwrap();
         assert_eq!(stats.packets_sent, 2);
         assert_eq!(stats.packets_received, 2);
-        assert!(stats.protocol_response_verified);
+        // Opaque encrypted MTProto envelopes must be counted honestly without claiming
+        // cryptographic verification (proxy has no auth key).
+        assert_eq!(stats.opaque_encrypted_replies, 2);
+        assert!(!stats.protocol_response_verified);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn h2_reply_classification_distinguishes_verified_res_pq_from_junk_and_opaque_encrypted() {
+        let nonce: [u8; 16] = [
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+            0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        let mut req_bare = Vec::with_capacity(40);
+        req_bare.extend_from_slice(&0u64.to_le_bytes()); // auth_key_id = 0
+        req_bare.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes()); // msg_id
+        req_bare.extend_from_slice(&20u32.to_le_bytes()); // msg_len
+        req_bare.extend_from_slice(&0xbe7e_8ef1u32.to_le_bytes()); // req_pq_multi
+        req_bare.extend_from_slice(&nonce);
+        assert_eq!(extract_req_pq_nonce(&req_bare), Some(nonce));
+
+        let mut valid_res_pq_bare = Vec::new();
+        valid_res_pq_bare.extend_from_slice(&0u64.to_le_bytes()); // auth_key_id = 0
+        valid_res_pq_bare.extend_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes()); // msg_id
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x0516_2463u32.to_le_bytes()); // resPQ
+        payload.extend_from_slice(&nonce); // matching nonce
+        payload.extend_from_slice(&[0x22u8; 16]); // server_nonce
+        payload.push(8); // pq string len
+        payload.extend_from_slice(&[0x17, 0xED, 0x48, 0x94, 0x1A, 0x08, 0xF9, 0x81]);
+        payload.extend_from_slice(&[0u8; 3]); // pad to 4
+        payload.extend_from_slice(&0x1cb5_c415u32.to_le_bytes()); // vector
+        payload.extend_from_slice(&1u32.to_le_bytes()); // 1 fingerprint
+        payload.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        valid_res_pq_bare.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        valid_res_pq_bare.extend_from_slice(&payload);
+
+        // Plain envelope with wrong nonce
+        let mut wrong_nonce_res_pq = valid_res_pq_bare.clone();
+        wrong_nonce_res_pq[24] ^= 0xff;
+
+        // Pure classifier checks for all required classes
+        assert_eq!(classify_h2_reply(&[], Some(&nonce)), H2ReplyClass::Empty);
+        assert_eq!(classify_h2_reply(&[0x93; 44], Some(&nonce)), H2ReplyClass::BinaryBody);
+        assert_eq!(
+            classify_h2_reply(&wrong_nonce_res_pq, Some(&nonce)),
+            H2ReplyClass::PlainEnvelopeUnverified
+        );
+        assert_eq!(
+            classify_h2_reply(&valid_res_pq_bare, Some(&nonce)),
+            H2ReplyClass::VerifiedResPq
+        );
+        // Encrypted opaque envelope (auth_key_id != 0, 8 + 16 + 32 = 56 bytes): NOT protocol-verified
+        let mut opaque_enc = vec![0x77u8; 56];
+        opaque_enc[0] = 0x01;
+        assert_eq!(
+            classify_h2_reply(&opaque_enc, None),
+            H2ReplyClass::OpaqueEncryptedEnvelope
+        );
+        assert!(!H2ReplyClass::OpaqueEncryptedEnvelope.is_protocol_verified());
+        assert!(H2ReplyClass::VerifiedResPq.is_protocol_verified());
+
+        #[derive(Clone, Copy)]
+        enum Fixture {
+            Junk44,
+            EmptyBody,
+            Html200,
+            WrongNonceResPq,
+            ValidResPq,
+            Terminal404,
+            OpaqueEncrypted,
+        }
+
+        async fn run_fixture(
+            fixture: Fixture,
+            client_bare_req: Vec<u8>,
+            valid_res_pq: Vec<u8>,
+            wrong_nonce: Vec<u8>,
+            opaque_enc: Vec<u8>,
+        ) -> Result<H2BridgeStats, H2Error> {
+            let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let Ok((tcp, _)) = listener.accept().await else { return };
+                let Ok(tls) = acceptor.accept(tcp).await else { return };
+                let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    if req.method() == Method::HEAD {
+                        let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                        let _ = respond.send_response(resp, true);
+                        continue;
+                    }
+                    let mut body = req.into_body();
+                    while let Some(Ok(c)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(c.len());
+                    }
+                    let (status, raw): (StatusCode, Vec<u8>) = match fixture {
+                        Fixture::Junk44 => (StatusCode::OK, vec![0x93u8; 44]),
+                        Fixture::EmptyBody => (StatusCode::OK, Vec::new()),
+                        Fixture::Html200 => (StatusCode::OK, b"<!doctype html><html>denied</html>".to_vec()),
+                        Fixture::WrongNonceResPq => (StatusCode::OK, wrong_nonce.clone()),
+                        Fixture::ValidResPq => (StatusCode::OK, valid_res_pq.clone()),
+                        Fixture::Terminal404 => (StatusCode::OK, (-404i32).to_le_bytes().to_vec()),
+                        Fixture::OpaqueEncrypted => (StatusCode::OK, opaque_enc.clone()),
+                    };
+                    let resp = Response::builder()
+                        .status(status)
+                        .header("content-length", raw.len())
+                        .body(())
+                        .unwrap();
+                    if let Ok(mut send) = respond.send_response(resp, raw.is_empty()) {
+                        if !raw.is_empty() {
+                            let _ = send.send_data(Bytes::from(raw), true);
+                        }
+                    }
+                }
+            });
+
+            let lane = connect_loopback_lane_for_test(
+                addr,
+                "kws2.test.local",
+                client_cfg,
+                trace::network(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let (mut client, proxy) = duplex(8192);
+            let (pr, pw) = tokio::io::split(proxy);
+            let bridge = tokio::spawn(bridge_h2_media(
+                pr,
+                pw,
+                lane,
+                PROTO_INTERMEDIATE_INT,
+                new_aes_ctr(&[3; 32], &[4; 16]),
+                new_aes_ctr(&[3; 32], &[4; 16]),
+                CancellationToken::new(),
+            ));
+            let mut enc = new_aes_ctr(&[3; 32], &[4; 16]);
+            let mut frame = encode_mtproto_reply(&client_bare_req, PROTO_INTERMEDIATE_INT).unwrap();
+            enc.xor(&mut frame);
+            client.write_all(&frame).await.unwrap();
+            client.shutdown().await.unwrap();
+            let res = bridge.await.unwrap();
+            srv.abort();
+            res
+        }
+
+        // 1. HEAD 200 + POST 44-byte junk: NOT verified, NOT opaque encrypted!
+        let s_junk = run_fixture(
+            Fixture::Junk44,
+            req_bare.clone(),
+            valid_res_pq_bare.clone(),
+            wrong_nonce_res_pq.clone(),
+            opaque_enc.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!s_junk.protocol_response_verified);
+        assert_eq!(s_junk.opaque_encrypted_replies, 0);
+        assert_eq!(s_junk.http_binary_replies, 1);
+
+        // 2. Empty body: NOT verified
+        let s_empty = run_fixture(
+            Fixture::EmptyBody,
+            req_bare.clone(),
+            valid_res_pq_bare.clone(),
+            wrong_nonce_res_pq.clone(),
+            opaque_enc.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!s_empty.protocol_response_verified);
+        assert_eq!(s_empty.packets_received, 0);
+
+        // 3. HTTP 200 + HTML: rejected
+        assert!(matches!(
+            run_fixture(
+                Fixture::Html200,
+                req_bare.clone(),
+                valid_res_pq_bare.clone(),
+                wrong_nonce_res_pq.clone(),
+                opaque_enc.clone(),
+            )
+            .await,
+            Err(H2Error::InvalidPacket(_))
+        ));
+
+        // 4. Plain envelope with wrong nonce: NOT verified
+        let s_wrong = run_fixture(
+            Fixture::WrongNonceResPq,
+            req_bare.clone(),
+            valid_res_pq_bare.clone(),
+            wrong_nonce_res_pq.clone(),
+            opaque_enc.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!s_wrong.protocol_response_verified);
+
+        // 5. Valid full resPQ matching client nonce: VERIFIED
+        let s_valid = run_fixture(
+            Fixture::ValidResPq,
+            req_bare.clone(),
+            valid_res_pq_bare.clone(),
+            wrong_nonce_res_pq.clone(),
+            opaque_enc.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(s_valid.protocol_response_verified);
+
+        // 6. Terminal transport error (-404): rejected
+        assert!(matches!(
+            run_fixture(
+                Fixture::Terminal404,
+                req_bare.clone(),
+                valid_res_pq_bare.clone(),
+                wrong_nonce_res_pq.clone(),
+                opaque_enc.clone(),
+            )
+            .await,
+            Err(H2Error::Transport(_))
+        ));
+
+        // 7. Encrypted opaque envelope without auth key: forwarded honestly, NOT protocol-verified
+        let s_opaque = run_fixture(
+            Fixture::OpaqueEncrypted,
+            opaque_enc.clone(),
+            valid_res_pq_bare.clone(),
+            wrong_nonce_res_pq.clone(),
+            opaque_enc.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!s_opaque.protocol_response_verified);
+        assert_eq!(s_opaque.opaque_encrypted_replies, 1);
+
+        // Verify diagnostics JSON reflects exact counts and never promotes junk/opaque to verified.
+        reset_h2_state();
+        let ep = trace::network();
+        record_h2_success(ep, 2, "kws2.test.local", Duration::from_millis(25), &s_junk);
+        record_h2_success(ep, 2, "kws2.test.local", Duration::from_millis(25), &s_opaque);
+        let diag_before = diagnostics_json(ep, Instant::now());
+        assert_eq!(diag_before["verified_responses"], 0);
+        assert_eq!(diag_before["opaque_encrypted_replies"], 1);
+        assert_eq!(diag_before["http_binary_replies"], 2);
+        assert!(diag_before["last_protocol_response_age_s"].is_null());
+
+        record_h2_success(ep, 2, "kws2.test.local", Duration::from_millis(25), &s_valid);
+        let diag_after = diagnostics_json(ep, Instant::now());
+        assert_eq!(diag_after["verified_responses"], 1);
+        assert!(diag_after["last_protocol_response_age_s"].is_u64());
+        reset_h2_state();
     }
 }

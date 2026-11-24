@@ -1859,7 +1859,7 @@ async fn serve_core<R, W>(
                             dc,
                             &host,
                             h2_started.elapsed(),
-                            stats.protocol_response_verified,
+                            &stats,
                         );
                     }
                     Err(err) => {

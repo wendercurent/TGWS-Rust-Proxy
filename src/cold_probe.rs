@@ -300,7 +300,7 @@ async fn client_reply_with_budget(stream: &mut TcpStream, dc: i16, budget: Durat
             stream.read_exact(&mut hdr).await?;
             rx.xor(&mut hdr);
             let size = u32::from_le_bytes(hdr) as usize;
-            if size < 8 || size > 4096 {
+            if !(8..=4096).contains(&size) {
                 break;
             }
             let mut response = vec![0u8; 4 + size];
