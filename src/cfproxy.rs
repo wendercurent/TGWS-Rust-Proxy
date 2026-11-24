@@ -1527,7 +1527,7 @@ mod rate_limit_tests {
         ];
         for (errors, expected) in cases {
             let orders = permutations(&errors);
-            assert!(orders.len() >= 1);
+            assert!(!orders.is_empty());
             for order in orders {
                 assert_eq!(
                     DnsErrorKind::aggregate(&order, false),

@@ -946,6 +946,17 @@ impl Manager {
     ) {
         let family_key = Self::breaker_key(scope, candidate);
         let Some(family) = self.family.get_mut(&family_key) else {
+            // The evicted generation lives only in the tombstone. A late finish must not
+            // recreate the breaker or shorten the preserved deadline.
+            if let Some(expected) = expected_gen {
+                if self
+                    .cooldown_tombstones
+                    .get(&family_key)
+                    .is_some_and(|tomb| tomb.generation == expected)
+                {
+                    return;
+                }
+            }
             return;
         };
         if let Some(gen) = expected_gen {
