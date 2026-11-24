@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0
+
+- Keep Telegram sessions stable across temporary DNS and route failures, including several accounts on one device.
+- Improve loading of fresh photos, videos and files on the routes that already worked in field checks. This is not a guarantee for every network.
+- Restore a cooled route as a single half-open probe instead of repeating a full dial burst.
+- Keep experimental Wi-Fi WS/80 and HTTP/2 Media off until the user turns them on.
+- Check for a newer stable GitHub release from the Information screen, at most once every 12 hours, and open the release page in the browser. The app does not download or install an APK by itself.
+
 ## 1.0.0 · ARM64 release candidate
 
 - Put appearance controls and the three palettes in the floating theme button.

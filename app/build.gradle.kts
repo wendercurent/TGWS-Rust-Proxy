@@ -15,8 +15,8 @@ val supportUrl = branding.getProperty("SUPPORT_URL").trim()
 val productionId = branding.getProperty("APPLICATION_ID").trim()
 val production = providers.gradleProperty("tgwsProduction").map(String::toBoolean).getOrElse(false)
 val releasePreview = providers.gradleProperty("tgwsReleasePreview").map(String::toBoolean).getOrElse(false)
-val versionNameDefault = "1.0.0"
-val versionCodeDefault = 1250
+val versionNameDefault = "1.1.0"
+val versionCodeDefault = 1251
 val releaseVersionCode = providers.gradleProperty("tgwsReleaseVersionCode")
     .map(String::toInt).getOrElse(versionCodeDefault)
 val releaseVersionName = providers.gradleProperty("tgwsReleaseVersionName").getOrElse(versionNameDefault)
