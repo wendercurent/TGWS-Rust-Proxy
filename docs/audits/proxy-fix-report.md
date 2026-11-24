@@ -168,3 +168,31 @@
 
 Подробный разбор DNS-инцидента и валидации восстановления вынесен в [`docs/audits/network-recovery-validation.md`](network-recovery-validation.md).
 
+---
+
+## 8. Закрытие 6 релиз-блокеров независимой приёмки GPT-6.2 Sol и диагностика свежих медиа на Wi-Fi (поверх `b294600`)
+
+Полный детальный отчёт с причинами дефектов, независимыми регрессионными сценариями, метриками DNS-восстановления, методикой A/B-диагностики медиа на TECNO и задачами для контрольной проверки Sol вынесен в [`docs/audits/proxy-release-blockers-resolution.md`](proxy-release-blockers-resolution.md).
+
+### 8.1. Коммиты исправлений (`b294600..163b6a5`)
+
+| Этап | Дефект / задача | Коммит | Файлы |
+| --- | --- | --- | --- |
+| **Этап 1** | Circuit breaker: монополизация 256 слотов одним DC блокировала независимые DC2 CF и DC3 Worker | `ce8bc51` | `src/routing.rs` |
+| **Этап 2** | Native stop: `FAILED`/`TIMEOUT`/`CANCELLED` снимали foreground/wakelock и публиковали `STOPPED` при живом Rust listener | `3484510` | `NativeStopCoordinator.kt`, `ProxyService.kt`, `NativeStopCoordinatorTest.kt` |
+| **Этап 3** | Фоновая TLS-проба обрезала буфер до `&buf[..total]`, скрывая мусорный хвост и частичные фреймы | `a0ca9e4` | `src/proxy.rs` |
+| **Этап 4** | DNS recovery: глобальный gate блокировал холодный здоровый CF-хост; старый epoch prune стирал новый кэш; `WsError::Busy` считался DNS success; Google DoH получал HTTP 400 (`/dns-query` вместо `/resolve`) | `d890a58` | `src/cfproxy.rs` |
+| **Этап 5** | WS/80 freshness: `Health.updated` продлевал свежесть 901-секундного `ProtocolResponse` новым HTTP Upgrade (101) | `ee78bd8` | `src/routing.rs` |
+| **Этап 6** | HTTP/2: `is_verified_mtproto_reply` считал произвольный мусор 44 байта и opaque encrypted тело подтверждённым MTProto | `b9038ed` | `src/cf_h2.rs`, `src/proxy.rs`, `src/cold_probe.rs` |
+| **Этап 7** | Диагностика зависания свежих медиа на Wi-Fi: ограниченный ring buffer (`32` записи) без PII/секретов в `GetRouteDiagnostics()["mediaSessions"]` и `stage=media_diag` | `6fd53ba` | `src/trace.rs`, `src/proxy.rs`, `src/routing.rs` |
+| **Этап 8** | Устранение Clippy-предупреждений в изменённых файлах (`61 -> 27` по всему крейту) | `163b6a5` | `src/cf_h2.rs`, `src/proxy.rs`, `src/cfproxy.rs`, `src/trace.rs` |
+
+### 8.2. Свежие проверки и контрольные суммы (HEAD `163b6a5`)
+
+- **Rust full suite** (`cargo test --locked -- --test-threads=1`): **PASS** (`118 passed; 0 failed; 11 ignored`, exit 0).
+- **Kotlin JVM unit tests** (`.\gradlew.bat :app:testArm64DebugUnitTest --no-daemon --rerun-tasks`): **PASS** (`BUILD SUCCESSFUL`, exit 0; Gradle Test Executor сработал штатно без fallback).
+- **Clippy** (`cargo clippy --all-targets`): **27** предупреждений по всему workspace (снижение с `61` до `27`, `0` новых предупреждений в изменённых строках).
+- **Fresh ARM64 `.so`** (`build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so`): SHA-256 `ADECC6F05EE53D42A71573F6CF77618AD7832873700B53ECE51669739C67D92A`.
+- **Embedded `lib/arm64-v8a/libtgwsproxy.so` внутри APK**: SHA-256 `ADECC6F05EE53D42A71573F6CF77618AD7832873700B53ECE51669739C67D92A` (**побайтовое совпадение: `True`**).
+- **ARM64 Debug APK** (`app\build\outputs\apk\arm64\debug\app-arm64-debug.apk`): SHA-256 `ECDBAC7142FC62B5BBD8429912CE3BB0B983B1149FE238C8F4CA395CF928F6BD`.
+- **Статус релиза:** **NOT READY FOR PUBLIC RELEASE (PENDING LIVE TECNO VALIDATION)** — все 6 автоматических релиз-блокеров закрыты и подтверждены регрессионными тестами, однако живое устройство TECNO не было подключено в этой сессии (`adb devices` пуст), а причина зависания свежих медиа на Wi-Fi требует A/B-снятия новой телеметрии на живом TECNO.
