@@ -95,8 +95,13 @@
     <string name="clear">Очистить</string>
     <string name="null_logs_disabled">NULL - логи отключены</string>
     <string name="info">Информация</string>
-    <string name="update_checking">Проверяем GitHub releases...</string>
-    <string name="update_available_on_github">На GitHub доступна версия %1$s</string>
+    <string name="update_checking">Проверяем обновления…</string>
+    <string name="update_available_on_github">Доступна новая версия %1$s.</string>
+    <string name="update_current">У вас установлена актуальная версия.</string>
+    <string name="update_failed_retry">Не удалось проверить обновления. Попробуйте позже.</string>
+    <string name="update_details_download">Подробнее и скачать</string>
+    <string name="update_auto_check">Автоматически проверять обновления</string>
+    <string name="update_last_checked">Последняя успешная проверка: %1$s</string>
     <string name="update_latest_version">Последняя версия: %1$s</string>
     <string name="update_last_check_failed">Последняя проверка завершилась ошибкой</string>
     <string name="update_check_manually">Проверить GitHub вручную</string>

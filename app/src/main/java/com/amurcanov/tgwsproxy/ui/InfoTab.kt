@@ -34,16 +34,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.amurcanov.tgwsproxy.AppReleaseInfo
 import com.amurcanov.tgwsproxy.BuildConfig
-import com.amurcanov.tgwsproxy.FORK_UPDATES_ENABLED
+import com.amurcanov.tgwsproxy.DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
 import com.amurcanov.tgwsproxy.LauncherIcon
 import com.amurcanov.tgwsproxy.LogEntry
 import com.amurcanov.tgwsproxy.LogManager
 import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
-import com.amurcanov.tgwsproxy.UPDATE_DIALOG_ACTION_POSTPONED
-import com.amurcanov.tgwsproxy.UPDATE_DIALOG_ACTION_UPDATE
+import com.amurcanov.tgwsproxy.UPDATE_CHECK_NEVER
 import com.amurcanov.tgwsproxy.fetchLatestReleaseInfo
 import com.amurcanov.tgwsproxy.isNewerVersion
+import com.amurcanov.tgwsproxy.isUpdateAvailable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,9 +67,11 @@ fun InfoTab(settingsStore: SettingsStore) {
     val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(true)
     val updateLatestVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle("")
     val updateLastError by settingsStore.updateLastError.collectAsStateWithLifecycle("")
+    val updateLastCheckAt by settingsStore.updateLastCheckAt.collectAsStateWithLifecycle(0L)
+    val updateInterval by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS)
     var checking by remember { mutableStateOf(false) }
     var pendingRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
-    val releaseCheckAvailable = FORK_UPDATES_ENABLED && BuildConfig.RELEASE_REPO.isNotBlank()
+    var sawCurrent by remember { mutableStateOf(false) }
     val sourceUrl = if (BuildConfig.RELEASE_REPO.isNotBlank()) "https://github.com/${BuildConfig.RELEASE_REPO}" else AndroidForkRepoUrl
     val currentVersion = "v${BuildConfig.VERSION_NAME.removePrefix("v")}"
     val colors = MaterialTheme.colorScheme
@@ -179,70 +181,92 @@ fun InfoTab(settingsStore: SettingsStore) {
                 InfoRow(R.drawable.ic_tabler_scale, R.string.info_licenses, stringResource(R.string.info_licenses_summary)) {
                     showLicenses = true
                 }
-                if (releaseCheckAvailable) {
-                    InfoDivider()
-                    val subtitle = when {
-                        checking -> stringResource(R.string.update_checking)
-                        updateLatestVersion.isNotBlank() && isNewerVersion(currentVersion, updateLatestVersion) ->
-                            stringResource(R.string.update_available_on_github, updateLatestVersion)
-                        updateLatestVersion.isNotBlank() -> stringResource(R.string.update_latest_version, updateLatestVersion)
-                        updateLastError.isNotBlank() -> stringResource(R.string.update_last_check_failed)
-                        else -> stringResource(R.string.update_check_manually)
+                InfoDivider()
+                val newer = pendingRelease?.versionTag?.let { isNewerVersion(currentVersion, it) } == true
+                    || (updateLatestVersion.isNotBlank() && isNewerVersion(currentVersion, updateLatestVersion))
+                val subtitle = when {
+                    checking -> stringResource(R.string.update_checking)
+                    newer -> stringResource(R.string.update_available_on_github, pendingRelease?.versionTag ?: updateLatestVersion)
+                    sawCurrent || (updateLastCheckAt > 0L && updateLastError.isBlank() && updateLatestVersion.isNotBlank()) ->
+                        stringResource(R.string.update_current)
+                    updateLastError.isNotBlank() -> stringResource(R.string.update_failed_retry)
+                    else -> stringResource(R.string.update_check_manually)
+                }
+                InfoRow(R.drawable.ic_tabler_refresh, R.string.check_updates, subtitle, enabled = !checking) {
+                    if (checking) return@InfoRow
+                    checking = true
+                    scope.launch {
+                        try {
+                            val checkedAt = System.currentTimeMillis()
+                            val release = fetchLatestReleaseInfo(currentVersion)
+                            val available = release != null && isUpdateAvailable(
+                                currentVersion,
+                                BuildConfig.VERSION_CODE,
+                                release.versionTag,
+                                release.versionCode
+                            )
+                            settingsStore.saveUpdateState(
+                                checkedAt,
+                                if (available) release.versionTag else release?.versionTag.orEmpty(),
+                                if (release == null) context.getString(R.string.update_failed_retry) else ""
+                            )
+                            sawCurrent = release != null && !available
+                            pendingRelease = if (available) release else null
+                        } finally {
+                            checking = false
+                        }
                     }
-                    InfoRow(R.drawable.ic_tabler_refresh, R.string.check_updates, subtitle, enabled = !checking) {
-                        checking = true
-                        scope.launch {
-                            try {
-                                val checkedAt = System.currentTimeMillis()
-                                val release = fetchLatestReleaseInfo(currentVersion)
-                                settingsStore.saveUpdateState(
-                                    checkedAt,
-                                    release?.versionTag.orEmpty(),
-                                    if (release == null) context.getString(R.string.update_check_failed_short) else ""
+                }
+                if (updateLastCheckAt > 0L && updateLastError.isBlank()) {
+                    Text(
+                        stringResource(
+                            R.string.update_last_checked,
+                            java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+                                .format(java.util.Date(updateLastCheckAt))
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        stringResource(R.string.update_auto_check),
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Switch(
+                        checked = updateInterval != UPDATE_CHECK_NEVER,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                settingsStore.saveUpdateCheckIntervalHours(
+                                    if (enabled) DEFAULT_UPDATE_CHECK_INTERVAL_HOURS else UPDATE_CHECK_NEVER
                                 )
-                                when {
-                                    release == null -> {
-                                        val message = if (updateLatestVersion.isNotBlank()) {
-                                            context.getString(R.string.update_check_failed_known, updateLatestVersion)
-                                        } else context.getString(R.string.update_check_failed)
-                                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                                    }
-                                    isNewerVersion(currentVersion, release.versionTag) -> {
-                                        settingsStore.saveUpdateDialogShown(release.versionTag, checkedAt)
-                                        pendingRelease = release
-                                    }
-                                    else -> Toast.makeText(context, context.getString(R.string.update_already_latest, release.versionTag), Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    )
+                }
+                if (newer) {
+                    val releaseUrl = pendingRelease?.releaseUrl
+                        ?: "https://github.com/${BuildConfig.RELEASE_REPO}/releases/latest"
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.primaryContainer
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                stringResource(R.string.update_available_on_github, pendingRelease?.versionTag ?: updateLatestVersion),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            if (releaseUrl.startsWith("https://")) {
+                                TextButton(onClick = { openUrlInBrowser(context, releaseUrl) }) {
+                                    Text(stringResource(R.string.update_details_download))
                                 }
-                            } finally {
-                                checking = false
                             }
                         }
                     }
                 }
             }
         }
-    }
-
-    pendingRelease?.let { release ->
-        AppUpdateDialog(
-            release = release,
-            onPostpone = {
-                pendingRelease = null
-                Toast.makeText(context, R.string.update_postponed_24h, Toast.LENGTH_SHORT).show()
-                scope.launch {
-                    val now = System.currentTimeMillis()
-                    settingsStore.saveUpdatePostpone(release.versionTag, now + 24L * 60L * 60L * 1000L)
-                    settingsStore.saveUpdateDialogAction(release.versionTag, UPDATE_DIALOG_ACTION_POSTPONED, now)
-                }
-            },
-            onUpdate = {
-                pendingRelease = null
-                scope.launch {
-                    settingsStore.saveUpdateDialogAction(release.versionTag, UPDATE_DIALOG_ACTION_UPDATE, System.currentTimeMillis())
-                    openUrlInBrowser(context, release.releaseUrl)
-                }
-            }
-        )
     }
 
     if (showHelp) {

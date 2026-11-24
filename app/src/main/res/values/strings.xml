@@ -95,8 +95,13 @@
     <string name="clear">Clear</string>
     <string name="null_logs_disabled">NULL - logs disabled</string>
     <string name="info">Info</string>
-    <string name="update_checking">Checking GitHub releases...</string>
-    <string name="update_available_on_github">Version %1$s is available on GitHub</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_available_on_github">A new version %1$s is available.</string>
+    <string name="update_current">You have the current version.</string>
+    <string name="update_failed_retry">Could not check for updates. Try again later.</string>
+    <string name="update_details_download">Details and download</string>
+    <string name="update_auto_check">Check for updates automatically</string>
+    <string name="update_last_checked">Last successful check: %1$s</string>
     <string name="update_latest_version">Latest version: %1$s</string>
     <string name="update_last_check_failed">Last check failed</string>
     <string name="update_check_manually">Check GitHub manually</string>

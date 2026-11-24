@@ -12,8 +12,9 @@ import java.net.URL
 const val UPDATE_CHECK_NEVER = -1
 const val DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12
 private const val UPDATE_LOG_TAG = "TgWsProxy"
-// Release discovery can be enabled after an updater checks package and signing identity.
-internal const val FORK_UPDATES_ENABLED = false
+// Stable GitHub releases only. A blank RELEASE_REPO disables the check.
+// No token is embedded. A private repository simply reports that the check failed.
+internal const val FORK_UPDATES_ENABLED = true
 private val releaseBase = "https://github.com/${BuildConfig.RELEASE_REPO}"
 private val releaseApi = "https://api.github.com/repos/${BuildConfig.RELEASE_REPO}"
 private val GITHUB_RELEASES_URL = "$releaseApi/releases?per_page=30"
@@ -51,7 +52,10 @@ fun updateIntervalLabel(hours: Int): String = when (hours) {
 data class AppReleaseInfo(
     val versionTag: String,
     val releaseUrl: String,
-    val source: RemoteVersionSource
+    val source: RemoteVersionSource,
+    val versionCode: Int? = null,
+    val publishedAt: String = "",
+    val title: String = ""
 )
 
 enum class RemoteVersionSource {
@@ -64,34 +68,69 @@ const val UPDATE_DIALOG_ACTION_UPDATE = "update"
 
 suspend fun fetchLatestReleaseInfo(localVersion: String? = null): AppReleaseInfo? = withContext(Dispatchers.IO) {
     if (!FORK_UPDATES_ENABLED || BuildConfig.RELEASE_REPO.isBlank()) return@withContext null
-    val latestRelease = fetchReleaseFromLatestWebRedirect()
-        ?: fetchReleaseFromLatestEndpoint()
+    fetchReleaseFromLatestEndpoint()
         ?: fetchLatestStableReleaseFromList()
-    val latestTag = fetchLatestTagFromList()
+}
 
-    when {
-        latestRelease == null -> latestTag
-        latestTag == null -> latestRelease
-        isNewerVersion(latestRelease.versionTag, latestTag.versionTag) -> latestTag
-        else -> latestRelease
-    }
+fun isStableReleaseTag(version: String): Boolean {
+    val trimmed = version.trim().removePrefix("v").removePrefix("V")
+    if (trimmed.isBlank()) return false
+    if (trimmed.contains('-') || trimmed.contains('+')) return false
+    return trimmed.matches(Regex("\\d+(?:\\.\\d+)*"))
 }
 
 fun isNewerVersion(local: String, remote: String): Boolean {
+    if (!isStableReleaseTag(remote)) return false
     val localParts = versionParts(local)
     val remoteParts = versionParts(remote)
-    if (remoteParts.isEmpty()) return false
+    if (localParts.isEmpty() || remoteParts.isEmpty()) return false
 
     val maxLen = maxOf(localParts.size, remoteParts.size)
-
     for (i in 0 until maxLen) {
         val l = localParts.getOrElse(i) { 0 }
         val r = remoteParts.getOrElse(i) { 0 }
         if (r > l) return true
         if (r < l) return false
     }
-
     return false
+}
+
+fun isUpdateAvailable(localName: String, localCode: Int, remoteName: String, remoteCode: Int?): Boolean {
+    if (!isStableReleaseTag(remoteName)) return false
+    if (remoteCode != null && remoteCode > 0 && localCode > 0) return remoteCode > localCode
+    return isNewerVersion(localName, remoteName)
+}
+
+fun stableReleaseFromGithubLatest(json: String): AppReleaseInfo? {
+    if (!json.trim().startsWith("{")) return null
+    fun stringField(name: String): String? =
+        Regex(""""$name"\s*:\s*"((?:\\.|[^"\\])*)"""").find(json)?.groupValues?.get(1)
+    fun flag(name: String): Boolean = Regex(""""$name"\s*:\s*true""").containsMatchIn(json)
+    if (flag("draft") || flag("prerelease")) return null
+    val versionTag = normalizeVersionTag(stringField("tag_name").orEmpty())
+    val releaseUrl = stringField("html_url").orEmpty().trim()
+    if (!isStableReleaseTag(versionTag) || !releaseUrl.startsWith("https://")) return null
+    val versionCode = Regex("(?i)versionCode[\"'\\s:=]+(\\d+)")
+        .find(stringField("body").orEmpty())
+        ?.groupValues
+        ?.get(1)
+        ?.toIntOrNull()
+    return AppReleaseInfo(
+        versionTag = versionTag,
+        releaseUrl = releaseUrl,
+        source = RemoteVersionSource.Release,
+        versionCode = versionCode,
+        publishedAt = stringField("published_at").orEmpty(),
+        title = stringField("name").orEmpty()
+    )
+}
+
+fun updateHttpFailure(status: Int): String = when (status) {
+    403 -> "forbidden"
+    429 -> "rate_limited"
+    404 -> "not_found"
+    in 200..299 -> "ok"
+    else -> "unavailable"
 }
 
 private fun fetchLatestStableReleaseFromList(): AppReleaseInfo? {
@@ -107,6 +146,7 @@ private fun fetchLatestStableReleaseFromList(): AppReleaseInfo? {
     for (i in 0 until releases.length()) {
         val json = releases.optJSONObject(i) ?: continue
         if (json.optBoolean("draft") || json.optBoolean("prerelease")) continue
+        if (!isStableReleaseTag(json.optString("tag_name"))) continue
 
         val release = json.toAppReleaseInfo() ?: continue
         if (bestRelease == null || isNewerVersion(bestRelease.versionTag, release.versionTag)) {
@@ -313,12 +353,20 @@ private fun noteGitHubApiCooldown(conn: HttpURLConnection, responseCode: Int, re
 private fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
     val versionTag = normalizeVersionTag(optString("tag_name"))
     val releaseUrl = optString("html_url").trim()
-    if (versionTag.isBlank() || releaseUrl.isBlank()) return null
+    if (!isStableReleaseTag(versionTag) || !releaseUrl.startsWith("https://")) return null
+    val versionCode = Regex("(?i)versionCode[\"'\\s:=]+(\\d+)")
+        .find(optString("body"))
+        ?.groupValues
+        ?.getOrNull(1)
+        ?.toIntOrNull()
 
     return AppReleaseInfo(
         versionTag = versionTag,
         releaseUrl = releaseUrl,
-        source = RemoteVersionSource.Release
+        source = RemoteVersionSource.Release,
+        versionCode = versionCode,
+        publishedAt = optString("published_at"),
+        title = optString("name")
     )
 }
 

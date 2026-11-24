@@ -59,7 +59,7 @@ android {
         versionName = if (production) releaseVersionName else versionNameDefault
         resValue("string", "app_name", displayName)
         buildConfigField("String", "OWNER_GITHUB_LOGIN", buildStringLiteral(if (production) ownerLogin else ""))
-        buildConfigField("String", "RELEASE_REPO", buildStringLiteral(if (production) releaseRepo else ""))
+        buildConfigField("String", "RELEASE_REPO", buildStringLiteral(releaseRepo))
         buildConfigField("String", "SUPPORT_URL", buildStringLiteral(if (production) supportUrl else ""))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

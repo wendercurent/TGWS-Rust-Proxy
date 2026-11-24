@@ -51,14 +51,12 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.amurcanov.tgwsproxy.ui.AppUpdateDialog
 import com.amurcanov.tgwsproxy.ui.ConnectionTab
 import com.amurcanov.tgwsproxy.ui.FloatingToolbar
 import com.amurcanov.tgwsproxy.ui.InfoTab
 import com.amurcanov.tgwsproxy.ui.LogsTab
 import com.amurcanov.tgwsproxy.ui.SettingsTab
 import com.amurcanov.tgwsproxy.ui.TgWsProxyTheme
-import com.amurcanov.tgwsproxy.ui.openUrlInBrowser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -186,10 +184,10 @@ fun MainContent(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     val updatePostponeUntil by settingsStore.updatePostponeUntil.collectAsStateWithLifecycle(initialValue = 0L)
     val updatePostponeVersion by settingsStore.updatePostponeVersion.collectAsStateWithLifecycle(initialValue = "")
     val updateCheckIntervalHours by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(
-        initialValue = UPDATE_CHECK_NEVER
+        initialValue = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
     )
     val updateLastCheckAt by settingsStore.updateLastCheckAt.collectAsStateWithLifecycle(initialValue = 0L)
-    var pendingRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    val updateLatestVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
     val currentUpdatePostponeUntil by rememberUpdatedState(updatePostponeUntil)
     val currentUpdatePostponeVersion by rememberUpdatedState(updatePostponeVersion)
@@ -263,7 +261,6 @@ fun MainContent(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
 
             if (hasUpdate && !isPostponed) {
                 settingsStore.saveUpdateDialogShown(release.versionTag, checkedAt)
-                pendingRelease = release
             }
         }
     }
@@ -299,50 +296,20 @@ fun MainContent(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
             if (!keyboardVisible) ProxyNavigationBar(
                 navItems = navItems,
                 pager = pager,
+                updateAvailable = updateLatestVersion.isNotBlank() && isNewerVersion(currentVersion, updateLatestVersion),
                 onTabSelected = { index -> scope.launch { pager.animateScrollToPage(index) } },
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
         }
     }
 
-    pendingRelease?.let { release ->
-        AppUpdateDialog(
-            release = release,
-            onPostpone = {
-                pendingRelease = null
-                Toast.makeText(context, context.getString(R.string.update_postponed_24h), Toast.LENGTH_SHORT).show()
-                scope.launch {
-                    val now = System.currentTimeMillis()
-                    settingsStore.saveUpdatePostpone(
-                        version = release.versionTag,
-                        until = now + 24L * 60L * 60L * 1000L
-                    )
-                    settingsStore.saveUpdateDialogAction(
-                        version = release.versionTag,
-                        action = UPDATE_DIALOG_ACTION_POSTPONED,
-                        actedAt = now
-                    )
-                }
-            },
-            onUpdate = {
-                pendingRelease = null
-                scope.launch {
-                    settingsStore.saveUpdateDialogAction(
-                        version = release.versionTag,
-                        action = UPDATE_DIALOG_ACTION_UPDATE,
-                        actedAt = System.currentTimeMillis()
-                    )
-                    openUrlInBrowser(context, release.releaseUrl)
-                }
-            }
-        )
-    }
 }
 
 @Composable
 private fun ProxyNavigationBar(
     navItems: List<NavItem>,
     pager: PagerState,
+    updateAvailable: Boolean,
     onTabSelected: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -423,12 +390,23 @@ private fun ProxyNavigationBar(
                             verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(
-                                imageVector = item.iconRes,
-                                contentDescription = null,
-                                modifier = Modifier.size(22.dp),
-                                tint = iconColor
-                            )
+                            Box {
+                                Icon(
+                                    imageVector = item.iconRes,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(22.dp),
+                                    tint = iconColor
+                                )
+                                if (updateAvailable && item == NavItem.Info) {
+                                    Box(
+                                        Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(7.dp)
+                                            .clip(androidx.compose.foundation.shape.CircleShape)
+                                            .background(selectedColor)
+                                    )
+                                }
+                            }
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = if (useShortLabels && item == NavItem.Info) shortInfoLabel else label,
