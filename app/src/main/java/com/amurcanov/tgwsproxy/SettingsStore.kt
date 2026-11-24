@@ -56,7 +56,9 @@ class SettingsStore(private val context: Context) {
         val IS_EXPERIMENTAL_MODE = booleanPreferencesKey("is_experimental_mode")
         val UPDATE_LAST_CHECK_AT = longPreferencesKey("update_last_check_at")
         val UPDATE_LATEST_VERSION = stringPreferencesKey("update_latest_version")
-        val UPDATE_LAST_ERROR = stringPreferencesKey("update_last_error")
+        val UPDATE_STATUS = stringPreferencesKey("update_status")
+        val UPDATE_LATEST_CODE = intPreferencesKey("update_latest_code")
+        val UPDATE_RELEASE_URL = stringPreferencesKey("update_release_url")
         val UPDATE_CHECK_INTERVAL_HOURS = intPreferencesKey("update_check_interval_hours")
         val UPDATE_POSTPONE_UNTIL = longPreferencesKey("update_postpone_until")
         val UPDATE_POSTPONE_VERSION = stringPreferencesKey("update_postpone_version")
@@ -110,9 +112,16 @@ class SettingsStore(private val context: Context) {
     val logShowInfo: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_INFO] ?: DEFAULT_LOG_SHOW_INFO }
     val logShowError: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_ERROR] ?: DEFAULT_LOG_SHOW_ERROR }
     val logShowNull: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_NULL] ?: false }
-    val updateLastCheckAt: Flow<Long> = context.dataStore.data.map { it[Keys.UPDATE_LAST_CHECK_AT] ?: 0L }
-    val updateLatestVersion: Flow<String> = context.dataStore.data.map { it[Keys.UPDATE_LATEST_VERSION] ?: "" }
-    val updateLastError: Flow<String> = context.dataStore.data.map { it[Keys.UPDATE_LAST_ERROR] ?: "" }
+    internal val updateState: Flow<UpdateState> = context.dataStore.data.map { settings ->
+        val result = UpdateCheckStatus.entries.firstOrNull { it.name == settings[Keys.UPDATE_STATUS] }
+            ?: return@map UpdateState()
+        val release = settings[Keys.UPDATE_LATEST_VERSION]?.let { tag ->
+            settings[Keys.UPDATE_RELEASE_URL]?.let { url ->
+                AppReleaseInfo(tag, url, RemoteVersionSource.Release, settings[Keys.UPDATE_LATEST_CODE])
+            }
+        }
+        UpdateState(result, settings[Keys.UPDATE_LAST_CHECK_AT] ?: 0L, release)
+    }
     val updateCheckIntervalHours: Flow<Int> = context.dataStore.data.map {
         it[Keys.UPDATE_CHECK_INTERVAL_HOURS] ?: DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
     }
@@ -171,11 +180,18 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun saveUpdateState(lastCheckAt: Long, latestVersion: String, error: String) {
+    internal suspend fun saveUpdateState(state: UpdateState) {
         context.dataStore.edit {
-            it[Keys.UPDATE_LAST_CHECK_AT] = lastCheckAt
-            it[Keys.UPDATE_LATEST_VERSION] = latestVersion
-            it[Keys.UPDATE_LAST_ERROR] = error
+            it[Keys.UPDATE_LAST_CHECK_AT] = state.checkedAt
+            it[Keys.UPDATE_STATUS] = state.status.name
+            it.remove(Keys.UPDATE_LATEST_VERSION)
+            it.remove(Keys.UPDATE_LATEST_CODE)
+            it.remove(Keys.UPDATE_RELEASE_URL)
+            state.release?.let { release ->
+                it[Keys.UPDATE_LATEST_VERSION] = release.versionTag
+                it[Keys.UPDATE_RELEASE_URL] = release.releaseUrl
+                release.versionCode?.let { code -> it[Keys.UPDATE_LATEST_CODE] = code }
+            }
         }
     }
 

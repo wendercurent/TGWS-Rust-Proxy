@@ -98,6 +98,7 @@
     <string name="update_checking">Проверяем обновления…</string>
     <string name="update_available_on_github">Доступна новая версия %1$s.</string>
     <string name="update_current">У вас установлена актуальная версия.</string>
+    <string name="update_no_stable_release">Стабильный релиз пока не опубликован.</string>
     <string name="update_failed_retry">Не удалось проверить обновления. Попробуйте позже.</string>
     <string name="update_details_download">Подробнее и скачать</string>
     <string name="update_auto_check">Автоматически проверять обновления</string>

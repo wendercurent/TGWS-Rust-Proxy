@@ -32,7 +32,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.amurcanov.tgwsproxy.AppReleaseInfo
+import com.amurcanov.tgwsproxy.AppUpdateChecker
 import com.amurcanov.tgwsproxy.BuildConfig
 import com.amurcanov.tgwsproxy.DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
 import com.amurcanov.tgwsproxy.LauncherIcon
@@ -41,9 +41,8 @@ import com.amurcanov.tgwsproxy.LogManager
 import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
 import com.amurcanov.tgwsproxy.UPDATE_CHECK_NEVER
-import com.amurcanov.tgwsproxy.fetchLatestReleaseInfo
-import com.amurcanov.tgwsproxy.isNewerVersion
-import com.amurcanov.tgwsproxy.isUpdateAvailable
+import com.amurcanov.tgwsproxy.UpdateCheckStatus
+import com.amurcanov.tgwsproxy.UpdateState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -65,15 +64,11 @@ fun InfoTab(settingsStore: SettingsStore) {
     val savedPort by settingsStore.port.collectAsStateWithLifecycle("1443")
     val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(4)
     val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(true)
-    val updateLatestVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle("")
-    val updateLastError by settingsStore.updateLastError.collectAsStateWithLifecycle("")
-    val updateLastCheckAt by settingsStore.updateLastCheckAt.collectAsStateWithLifecycle(0L)
+    val updateState by settingsStore.updateState.collectAsStateWithLifecycle(UpdateState())
     val updateInterval by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS)
-    var checking by remember { mutableStateOf(false) }
-    var pendingRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
-    var sawCurrent by remember { mutableStateOf(false) }
+    val checking by AppUpdateChecker.checking.collectAsStateWithLifecycle()
+    val availableRelease = updateState.release?.takeIf { it.isAvailable() }
     val sourceUrl = if (BuildConfig.RELEASE_REPO.isNotBlank()) "https://github.com/${BuildConfig.RELEASE_REPO}" else AndroidForkRepoUrl
-    val currentVersion = "v${BuildConfig.VERSION_NAME.removePrefix("v")}"
     val colors = MaterialTheme.colorScheme
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -182,47 +177,23 @@ fun InfoTab(settingsStore: SettingsStore) {
                     showLicenses = true
                 }
                 InfoDivider()
-                val newer = pendingRelease?.versionTag?.let { isNewerVersion(currentVersion, it) } == true
-                    || (updateLatestVersion.isNotBlank() && isNewerVersion(currentVersion, updateLatestVersion))
                 val subtitle = when {
                     checking -> stringResource(R.string.update_checking)
-                    newer -> stringResource(R.string.update_available_on_github, pendingRelease?.versionTag ?: updateLatestVersion)
-                    sawCurrent || (updateLastCheckAt > 0L && updateLastError.isBlank() && updateLatestVersion.isNotBlank()) ->
-                        stringResource(R.string.update_current)
-                    updateLastError.isNotBlank() -> stringResource(R.string.update_failed_retry)
+                    availableRelease != null -> stringResource(R.string.update_available_on_github, availableRelease.versionTag)
+                    updateState.status == UpdateCheckStatus.Checked -> stringResource(R.string.update_current)
+                    updateState.status == UpdateCheckStatus.NoStableRelease -> stringResource(R.string.update_no_stable_release)
+                    updateState.status == UpdateCheckStatus.Failed -> stringResource(R.string.update_failed_retry)
                     else -> stringResource(R.string.update_check_manually)
                 }
                 InfoRow(R.drawable.ic_tabler_refresh, R.string.check_updates, subtitle, enabled = !checking) {
-                    if (checking) return@InfoRow
-                    checking = true
-                    scope.launch {
-                        try {
-                            val checkedAt = System.currentTimeMillis()
-                            val release = fetchLatestReleaseInfo(currentVersion)
-                            val available = release != null && isUpdateAvailable(
-                                currentVersion,
-                                BuildConfig.VERSION_CODE,
-                                release.versionTag,
-                                release.versionCode
-                            )
-                            settingsStore.saveUpdateState(
-                                checkedAt,
-                                if (available) release.versionTag else release?.versionTag.orEmpty(),
-                                if (release == null) context.getString(R.string.update_failed_retry) else ""
-                            )
-                            sawCurrent = release != null && !available
-                            pendingRelease = if (available) release else null
-                        } finally {
-                            checking = false
-                        }
-                    }
+                    AppUpdateChecker.check(settingsStore)
                 }
-                if (updateLastCheckAt > 0L && updateLastError.isBlank()) {
+                if (updateState.checkedAt > 0L && updateState.status != UpdateCheckStatus.Failed) {
                     Text(
                         stringResource(
                             R.string.update_last_checked,
                             java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
-                                .format(java.util.Date(updateLastCheckAt))
+                                .format(java.util.Date(updateState.checkedAt))
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onSurfaceVariant
@@ -245,22 +216,18 @@ fun InfoTab(settingsStore: SettingsStore) {
                         }
                     )
                 }
-                if (newer) {
-                    val releaseUrl = pendingRelease?.releaseUrl
-                        ?: "https://github.com/${BuildConfig.RELEASE_REPO}/releases/latest"
+                if (availableRelease != null) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = colors.primaryContainer
                     ) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                stringResource(R.string.update_available_on_github, pendingRelease?.versionTag ?: updateLatestVersion),
+                                stringResource(R.string.update_available_on_github, availableRelease.versionTag),
                                 style = MaterialTheme.typography.titleSmall
                             )
-                            if (releaseUrl.startsWith("https://")) {
-                                TextButton(onClick = { openUrlInBrowser(context, releaseUrl) }) {
-                                    Text(stringResource(R.string.update_details_download))
-                                }
+                            TextButton(onClick = { openUrlInBrowser(context, availableRelease.releaseUrl) }) {
+                                Text(stringResource(R.string.update_details_download))
                             }
                         }
                     }

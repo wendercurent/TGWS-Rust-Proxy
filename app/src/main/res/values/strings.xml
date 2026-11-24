@@ -98,6 +98,7 @@
     <string name="update_checking">Checking for updates…</string>
     <string name="update_available_on_github">A new version %1$s is available.</string>
     <string name="update_current">You have the current version.</string>
+    <string name="update_no_stable_release">No stable release has been published yet.</string>
     <string name="update_failed_retry">Could not check for updates. Try again later.</string>
     <string name="update_details_download">Details and download</string>
     <string name="update_auto_check">Check for updates automatically</string>

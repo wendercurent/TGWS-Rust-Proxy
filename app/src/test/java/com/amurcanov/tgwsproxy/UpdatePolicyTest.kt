@@ -1,66 +1,108 @@
 package com.amurcanov.tgwsproxy
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UpdatePolicyTest {
+    private val repo = "example/app"
+
+    private fun release(
+        tag: String = "v1.1.0",
+        body: String = "Change notes.\nversionCode: 1251",
+        draft: Boolean = false,
+        prerelease: Boolean = false
+    ): String = JSONObject()
+        .put("tag_name", tag)
+        .put("html_url", "https://github.com/$repo/releases/tag/$tag")
+        .put("body", body)
+        .put("draft", draft)
+        .put("prerelease", prerelease)
+        .toString()
+
     @Test
-    fun newerStableVersionIsAvailable() {
+    fun versionsCompareNumericallyAndIgnoreUnstableTags() {
         assertTrue(isNewerVersion("1.0.0", "1.1.0"))
-        assertTrue(isNewerVersion("v1.0.0", "v1.1.0"))
+        assertTrue(isNewerVersion("1.1.0", "1.1.1"))
         assertTrue(isNewerVersion("1.9.0", "1.10.0"))
-    }
-
-    @Test
-    fun sameOrOlderVersionIsNotAnUpdate() {
-        assertFalse(isNewerVersion("1.1.0", "1.1.0"))
-        assertFalse(isNewerVersion("1.1.0", "1.0.9"))
         assertFalse(isNewerVersion("v1.1.0", "1.1.0"))
-    }
-
-    @Test
-    fun prereleaseAndInvalidTagsAreNotOffered() {
-        assertTrue(isStableReleaseTag("v1.1.0"))
-        assertFalse(isStableReleaseTag("1.1.0-beta"))
-        assertFalse(isStableReleaseTag("1.1.0-rc.1"))
+        assertFalse(isNewerVersion("1.1.0", "1.0.9"))
         assertFalse(isNewerVersion("1.0.0", "1.2.0-beta"))
-        assertFalse(isNewerVersion("1.1.0", "not-a-version"))
-        assertFalse(isNewerVersion("", "1.1.0"))
+        assertFalse(isNewerVersion("1.0.0", "1.9999999999999.0"))
+        assertFalse(isNewerVersion("unknown", "1.1.0"))
     }
 
     @Test
-    fun versionCodeOverridesTheDisplayNameWhenPresent() {
+    fun versionCodePreventsIncompatibleUpdatesAndOlderTagsAreNeverOffered() {
+        assertTrue(isUpdateAvailable("1.0.0", 1250, "1.1.0", 1251))
+        assertFalse(isUpdateAvailable("1.1.0", 1251, "1.1.0", 1251))
+        assertTrue(isUpdateAvailable("1.1.0", 1251, "1.1.1", 1252))
         assertTrue(isUpdateAvailable("1.1.0", 1250, "1.1.0", 1251))
         assertFalse(isUpdateAvailable("1.1.0", 1251, "1.2.0", 1251))
+        assertFalse(isUpdateAvailable("1.1.0", 1251, "1.2.0", 1250))
+        assertFalse(isUpdateAvailable("1.1.0", 1251, "1.0.0", 1252))
         assertTrue(isUpdateAvailable("1.0.0", 1250, "1.1.0", null))
     }
 
     @Test
-    fun githubLatestJsonRejectsDraftPrereleaseAndBadPayload() {
-        val stable = """
-            {"tag_name":"v1.1.0","name":"1.1.0","draft":false,"prerelease":false,
-             "html_url":"https://github.com/example/app/releases/tag/v1.1.0",
-             "published_at":"2026-11-24T00:00:00Z","body":"versionCode: 1251"}
-        """.trimIndent()
-        val parsed = stableReleaseFromGithubLatest(stable)
-        assertEquals("v1.1.0", parsed?.versionTag)
-        assertEquals(1251, parsed?.versionCode)
-        assertTrue(parsed?.releaseUrl?.startsWith("https://") == true)
-
-        assertNull(stableReleaseFromGithubLatest("""{"tag_name":"v1.2.0","draft":true,"prerelease":false,"html_url":"https://github.com/example/app/releases/tag/v1.2.0"}"""))
-        assertNull(stableReleaseFromGithubLatest("""{"tag_name":"v1.2.0-beta","draft":false,"prerelease":true,"html_url":"https://github.com/example/app/releases/tag/v1.2.0-beta"}"""))
-        assertNull(stableReleaseFromGithubLatest("not-json"))
+    fun readsPublicStableReleaseAndMultilineVersionCode() {
+        val client = GitHubUpdateClient(repo) { path ->
+            assertEquals("/releases/latest", path)
+            UpdateHttpResponse(200, release(body = "Notes\r\nversionCode: 1251\r\nSecond paragraph"))
+        }
+        val state = client.check()
+        assertEquals(UpdateCheckStatus.Checked, state.status)
+        assertEquals("v1.1.0", state.release?.versionTag)
+        assertEquals(1251, state.release?.versionCode)
+        assertEquals("https://github.com/example/app/releases/tag/v1.1.0", state.release?.releaseUrl)
     }
 
     @Test
-    fun httpFailuresStayDistinctAndDoNotLookSuccessful() {
-        assertEquals("forbidden", updateHttpFailure(403))
-        assertEquals("rate_limited", updateHttpFailure(429))
-        assertEquals("not_found", updateHttpFailure(404))
-        assertEquals("unavailable", updateHttpFailure(500))
-        assertEquals("ok", updateHttpFailure(200))
+    fun latest404WithPublicListOfOnlyDraftsAndPrereleasesMeansNoStableRelease() {
+        val client = GitHubUpdateClient(repo) { path ->
+            if (path == "/releases/latest") UpdateHttpResponse(404)
+            else UpdateHttpResponse(200, "[${release(draft = true)},${release(prerelease = true)}]")
+        }
+        assertEquals(UpdateCheckStatus.NoStableRelease, client.check().status)
+    }
+
+    @Test
+    fun latestUnpublishedFallsBackToHighestStableVersion() {
+        val client = GitHubUpdateClient(repo) { path ->
+            if (path == "/releases/latest") UpdateHttpResponse(200, release(prerelease = true))
+            else UpdateHttpResponse(200, "[${release("v1.9.0")},${release("v1.10.0")},${release("v2.0.0", draft = true)}]")
+        }
+        assertEquals("v1.10.0", client.check().release?.versionTag)
+    }
+
+    @Test
+    fun unauthorizedRateLimitedPrivateAndServerErrorsStayFailures() {
+        for (status in listOf(403, 404, 429, 500)) {
+            val requests = mutableListOf<String>()
+            val client = GitHubUpdateClient(repo) { path ->
+                requests.add(path)
+                UpdateHttpResponse(status)
+            }
+            assertEquals(UpdateCheckStatus.Failed, client.check().status)
+            assertEquals(if (status == 404) 2 else 1, requests.size)
+        }
+    }
+
+    @Test
+    fun malformedJsonInvalidCodesAndUnrelatedDownloadUrlsStayFailures() {
+        val responses = listOf(
+            "not-json",
+            "{",
+            release() + "trailing content",
+            release(body = "versionCode: 0"),
+            release(body = "versionCode: 1251\nversionCode: 1252"),
+            release().replace("github.com", "unrelated.example")
+        )
+        for (body in responses) {
+            val client = GitHubUpdateClient(repo) { UpdateHttpResponse(200, body) }
+            assertEquals(UpdateCheckStatus.Failed, client.check().status)
+        }
     }
 }

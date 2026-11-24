@@ -181,16 +181,10 @@ fun MainContent(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     val scope = rememberCoroutineScope()
     var localWs80RequestId by remember { mutableIntStateOf(0) }
     val effectiveWs80RequestId = openWs80RequestId + localWs80RequestId
-    val updatePostponeUntil by settingsStore.updatePostponeUntil.collectAsStateWithLifecycle(initialValue = 0L)
-    val updatePostponeVersion by settingsStore.updatePostponeVersion.collectAsStateWithLifecycle(initialValue = "")
-    val updateCheckIntervalHours by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(
-        initialValue = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
-    )
-    val updateLastCheckAt by settingsStore.updateLastCheckAt.collectAsStateWithLifecycle(initialValue = 0L)
-    val updateLatestVersion by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
-    val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
-    val currentUpdatePostponeUntil by rememberUpdatedState(updatePostponeUntil)
-    val currentUpdatePostponeVersion by rememberUpdatedState(updatePostponeVersion)
+    val updateCheckIntervalHours: Int? by settingsStore.updateCheckIntervalHours
+        .collectAsStateWithLifecycle(initialValue = null)
+    val updateState: UpdateState? by settingsStore.updateState.collectAsStateWithLifecycle(initialValue = null)
+    val updateLastCheckAt = updateState?.checkedAt
     val developerMode by settingsStore.developerMode.collectAsStateWithLifecycle(initialValue = false)
     val navItems = remember(developerMode) {
         if (developerMode) NavItem.entries else NavItem.entries.filterNot { it == NavItem.Logs }
@@ -224,45 +218,13 @@ fun MainContent(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     }
 
     LaunchedEffect(updateCheckIntervalHours, updateLastCheckAt) {
-        if (!FORK_UPDATES_ENABLED || updateCheckIntervalHours == UPDATE_CHECK_NEVER) return@LaunchedEffect
-
-        val intervalMillis = updateIntervalHoursToMillis(updateCheckIntervalHours)
-            ?: updateIntervalHoursToMillis(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS)
-            ?: 12L * 60L * 60L * 1000L
-
-        if (updateLastCheckAt > 0L) {
-            val nextCheckAt = updateLastCheckAt + intervalMillis
-            val now = System.currentTimeMillis()
-            if (nextCheckAt > now) {
-                delay(nextCheckAt - now)
-            }
-        }
-
-        if (!isActive) return@LaunchedEffect
-
-        val checkedAt = System.currentTimeMillis()
-        val release = fetchLatestReleaseInfo(currentVersion)
-        settingsStore.saveUpdateState(
-            lastCheckAt = checkedAt,
-            latestVersion = release?.versionTag ?: "",
-            error = if (release == null) context.getString(R.string.update_check_failed_short) else ""
-        )
-
-        if (release == null) {
-            Log.w("TgWsProxy", "[WARN] Update check: no release info, local=$currentVersion")
-        } else {
-            val hasUpdate = isNewerVersion(currentVersion, release.versionTag)
-            val isPostponed =
-                currentUpdatePostponeVersion == release.versionTag && checkedAt < currentUpdatePostponeUntil
-            Log.i(
-                "TgWsProxy",
-                "Update check: local=$currentVersion remote=${release.versionTag} newer=$hasUpdate postponed=$isPostponed"
-            )
-
-            if (hasUpdate && !isPostponed) {
-                settingsStore.saveUpdateDialogShown(release.versionTag, checkedAt)
-            }
-        }
+        val interval = updateCheckIntervalHours ?: return@LaunchedEffect
+        val lastCheckAt = updateLastCheckAt ?: return@LaunchedEffect
+        if (interval == UPDATE_CHECK_NEVER) return@LaunchedEffect
+        val intervalMillis = DEFAULT_UPDATE_CHECK_INTERVAL_HOURS * 60L * 60L * 1000L
+        val nextCheckAt = lastCheckAt + intervalMillis
+        delay((nextCheckAt - System.currentTimeMillis()).coerceIn(0L, intervalMillis))
+        AppUpdateChecker.check(settingsStore)
     }
 
     Scaffold(
@@ -296,7 +258,7 @@ fun MainContent(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
             if (!keyboardVisible) ProxyNavigationBar(
                 navItems = navItems,
                 pager = pager,
-                updateAvailable = updateLatestVersion.isNotBlank() && isNewerVersion(currentVersion, updateLatestVersion),
+                updateAvailable = updateState?.release?.isAvailable() == true,
                 onTabSelected = { index -> scope.launch { pager.animateScrollToPage(index) } },
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
