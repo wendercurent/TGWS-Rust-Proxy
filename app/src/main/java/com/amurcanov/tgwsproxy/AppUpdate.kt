@@ -110,12 +110,13 @@ private fun JSONObject.releaseInfo(repo: String): AppReleaseInfo? {
     if (!isStableReleaseTag(rawTag)) return null
     val expectedUrl = "https://github.com/$repo/releases/tag/$rawTag"
     if (optString("html_url") != expectedUrl) return null
-    val versionCodeFields = releaseVersionCodePattern.findAll(optString("body")).iterator()
-    val versionCode = if (versionCodeFields.hasNext()) {
-        val code = versionCodeFields.next().groupValues[1].toIntOrNull()
-        if (code == null || code !in 1..2_100_000_000 || versionCodeFields.hasNext()) return null
-        code
-    } else null
+    var versionCode: Int? = null
+    for (field in releaseVersionCodePattern.findAll(optString("body"))) {
+        val code = field.groupValues[1].toIntOrNull()
+        if (code == null || code !in 1..2_100_000_000) return null
+        if (versionCode != null && versionCode != code) return null
+        versionCode = code
+    }
     val tag = "v" + rawTag.removePrefix("v").removePrefix("V")
     return AppReleaseInfo(tag, expectedUrl, RemoteVersionSource.Release, versionCode)
 }

@@ -50,7 +50,7 @@ class UpdatePolicyTest {
     fun readsPublicStableReleaseAndMultilineVersionCode() {
         val client = GitHubUpdateClient(repo) { path ->
             assertEquals("/releases/latest", path)
-            UpdateHttpResponse(200, release(body = "Notes\r\nversionCode: 1251\r\nSecond paragraph"))
+            UpdateHttpResponse(200, release(body = "Notes\r\nversionCode: 1251\r\nSecond paragraph\nversionCode: 1251"))
         }
         val state = client.check()
         assertEquals(UpdateCheckStatus.Checked, state.status)
