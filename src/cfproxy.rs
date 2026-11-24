@@ -872,6 +872,7 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
 /// - Cloudflare uses `/dns-query?name=...&type=A` with `Accept: application/dns-json`.
 /// - Google Public DNS JSON API uses `/resolve?name=...&type=A` (NOT `/dns-query`, which
 ///   is RFC 8484 wireformat-only and returns HTTP 400 for `?name=`).
+///
 /// IP-literal endpoints are listed first so DoH works even when the OS DNS resolver is down,
 /// while preserving strict TLS certificate + IP SAN verification.
 pub(crate) const DOH_ENDPOINTS: [&str; 4] = [

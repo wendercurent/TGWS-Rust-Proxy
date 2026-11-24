@@ -495,6 +495,7 @@ pub(crate) fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_media_phase(
     pinned: bool,
     close_reason: &str,

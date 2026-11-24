@@ -676,6 +676,7 @@ pub(crate) enum H2ReplyClass {
     VerifiedResPq,
 }
 
+#[cfg(test)]
 impl H2ReplyClass {
     pub(crate) fn is_protocol_verified(self) -> bool {
         matches!(self, H2ReplyClass::VerifiedResPq)

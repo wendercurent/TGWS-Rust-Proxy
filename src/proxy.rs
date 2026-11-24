@@ -621,6 +621,7 @@ struct WsBridgeSummary {
     transport_error_code: Option<i32>,
 }
 
+#[cfg(test)]
 impl WsBridgeSummary {
     fn succeeded(&self) -> bool {
         self.bytes_up > 0 && self.bytes_down >= 32
