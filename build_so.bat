@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal disableDelayedExpansion
 
 echo === Building Rust proxy library for Android (cdylib) ===
 echo === Architectures: arm64-v8a (SDK 21, 16KB), armeabi-v7a (SDK 21) ===
@@ -84,9 +84,17 @@ if not exist "%ROOT_DIR%build\generated\tgwsNative\arm64-v8a"   mkdir "%ROOT_DIR
 if not exist "%ROOT_DIR%build\generated\tgwsNative\armeabi-v7a" mkdir "%ROOT_DIR%build\generated\tgwsNative\armeabi-v7a"
 
 cd /d "%ROOT_DIR%"
+if errorlevel 1 exit /b 1
+
+set "CARGO_OUTPUT="
+for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "$metadata = cargo metadata --offline --locked --no-deps --format-version 1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ($metadata | ConvertFrom-Json).target_directory"`) do set "CARGO_OUTPUT=%%D"
+if not defined CARGO_OUTPUT (
+    echo Error: could not resolve Cargo target directory.
+    exit /b 1
+)
 
 echo.
-echo [1/2] arm64-v8a (release, API 24)...
+echo [1/2] arm64-v8a (release, API 21)...
 set "TGWS_BASE_RUSTFLAGS=%RUSTFLAGS%"
 set "RUSTFLAGS=%TGWS_BASE_RUSTFLAGS% -Clink-arg=-Wl,-z,max-page-size=16384 -Clink-arg=-Wl,-z,common-page-size=16384"
 cargo build --release --locked --target aarch64-linux-android
@@ -94,11 +102,8 @@ if %errorlevel% neq 0 (
     echo BUILD FAILED for arm64-v8a!
     exit /b 1
 )
-copy /y "target\aarch64-linux-android\release\libtgwsproxy.so" "build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so" >nul
-if %errorlevel% neq 0 (
-    echo COPY FAILED for arm64-v8a!
-    exit /b 1
-)
+call :StageLibrary aarch64-linux-android arm64-v8a
+if errorlevel 1 exit /b 1
 set "RUSTFLAGS=%TGWS_BASE_RUSTFLAGS%"
 
 if /I "%~1"=="--arm64-only" goto :Arm64Only
@@ -110,11 +115,8 @@ if %errorlevel% neq 0 (
     echo BUILD FAILED for armeabi-v7a!
     exit /b 1
 )
-copy /y "target\armv7-linux-androideabi\release\libtgwsproxy.so" "build\generated\tgwsNative\armeabi-v7a\libtgwsproxy.so" >nul
-if %errorlevel% neq 0 (
-    echo COPY FAILED for armeabi-v7a!
-    exit /b 1
-)
+call :StageLibrary armv7-linux-androideabi armeabi-v7a
+if errorlevel 1 exit /b 1
 
 for %%F in ("%ROOT_DIR%build\generated\tgwsNative\arm64-v8a\libtgwsproxy.so") do (
     echo arm64-v8a:   OK [%%~zF bytes]
@@ -135,3 +137,15 @@ exit /b 0
 :Arm64Only
 echo ARM64 library staged in build\generated\tgwsNative\arm64-v8a
 exit /b 0
+
+:StageLibrary
+set "TGWS_LIBRARY_SOURCE=%CARGO_OUTPUT%\%~1\release\libtgwsproxy.so"
+set "TGWS_LIBRARY_STAGED=%ROOT_DIR%build\generated\tgwsNative\%~2\libtgwsproxy.so"
+if not exist "%TGWS_LIBRARY_SOURCE%" (
+    echo Error: Cargo output missing for %~2 at "%TGWS_LIBRARY_SOURCE%".
+    exit /b 1
+)
+copy /y "%TGWS_LIBRARY_SOURCE%" "%TGWS_LIBRARY_STAGED%" >nul
+if errorlevel 1 exit /b 1
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; function HashFile($path) { $sha = [Security.Cryptography.SHA256]::Create(); try { $file = [IO.File]::OpenRead($path); try { [BitConverter]::ToString($sha.ComputeHash($file)).Replace('-', '') } finally { $file.Dispose() } } finally { $sha.Dispose() } }; $source = HashFile $env:TGWS_LIBRARY_SOURCE; $staged = HashFile $env:TGWS_LIBRARY_STAGED; if ($source -ne $staged) { throw 'Staged library SHA-256 mismatch' }; Write-Output ('%~2 SHA-256: ' + $staged)"
+exit /b %errorlevel%
