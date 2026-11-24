@@ -477,7 +477,7 @@ class ProxyService : Service() {
             return
         }
 
-        ++lifecycleGeneration
+        val restartGen = ++lifecycleGeneration
         _startupInProgress.value = false
         restartJob = serviceScope.launch(Dispatchers.Main.immediate) {
             Log.i(TAG, "Restarting proxy from notification")
@@ -488,6 +488,8 @@ class ProxyService : Service() {
 
             ProxyServiceStopWiring.executeRestart(
                 coordinator = nativeStopCoordinator,
+                expectedGeneration = restartGen,
+                currentGeneration = { lifecycleGeneration },
                 isDestroyed = { destroyed },
                 onStoppedCleanup = {
                     releaseWakeLock()
@@ -495,9 +497,11 @@ class ProxyService : Service() {
                     restartJob = null
                 },
                 onRestartBlocked = { stopOutcome ->
-                    Log.w(TAG, "Skipping proxy restart because native stop outcome was $stopOutcome")
+                    restartJob = null
+                    Log.w(TAG, "Skipping proxy restart because native stop outcome was $stopOutcome (listener still active)")
                     if (stopOutcome != NativeStopOutcome.CANCELLED) {
                         _startupError.value = getString(R.string.notification_start_failed)
+                        updateNotification(getString(R.string.notification_start_failed), force = true)
                     }
                 },
                 onStartNewInstance = {
@@ -532,20 +536,26 @@ class ProxyService : Service() {
         serviceScope.launch(Dispatchers.Main.immediate) {
             try {
                 updateNotification(getString(R.string.notification_stopping), force = true)
-                val stopOutcome = requestNativeStop("stop")
-                if (!stopOutcome.isCleanStop) {
-                    Log.w(TAG, "Proceeding with service teardown after native stop outcome=$stopOutcome")
-                }
-                releaseWakeLock()
-                updateRunningState(false)
-                inForeground = false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                } else {
-                    @Suppress("DEPRECATION")
-                    stopForeground(true)
-                }
-                stopSelf()
+                ProxyServiceStopWiring.executeStop(
+                    coordinator = nativeStopCoordinator,
+                    onConfirmedStopped = {
+                        releaseWakeLock()
+                        updateRunningState(false)
+                        inForeground = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            stopForeground(true)
+                        }
+                        stopSelf()
+                    },
+                    onStopIncomplete = { stopOutcome ->
+                        Log.w(TAG, "Native stop incomplete ($stopOutcome): keeping service alive while listener may still be active")
+                        _startupError.value = getString(R.string.notification_start_failed)
+                        updateNotification(getString(R.string.notification_stopping), force = true)
+                    },
+                )
             } finally {
                 stopInProgress = false
             }
@@ -748,7 +758,6 @@ class ProxyService : Service() {
     override fun onDestroy() {
         destroyed = true
         ++lifecycleGeneration
-        if (!stopInProgress && !nativeStopCoordinator.isStopActive()) queueNativeStop("destroy")
         if (observesDefaultNetwork) {
             connectivity.unregisterNetworkCallback(defaultNetworkCallback)
             observesDefaultNetwork = false
@@ -759,7 +768,19 @@ class ProxyService : Service() {
         statsJob?.cancel()
         statsJob = null
         releaseWakeLock()
-        updateRunningState(false)
+        if (nativeStopCoordinator.isStoppedConfirmed()) {
+            updateRunningState(false)
+        } else {
+            val stopDeferred = queueNativeStop("destroy")
+            stopDeferred.invokeOnCompletion {
+                if (stopDeferred.isCompleted && !stopDeferred.isCancelled) {
+                    val outcome = runCatching { stopDeferred.getCompleted() }.getOrNull()
+                    if (outcome?.isCleanStop == true || nativeStopCoordinator.isStoppedConfirmed()) {
+                        updateRunningState(false)
+                    }
+                }
+            }
+        }
         serviceScope.cancel()
         super.onDestroy()
     }

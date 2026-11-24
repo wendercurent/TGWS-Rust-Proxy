@@ -3,6 +3,7 @@ package com.amurcanov.tgwsproxy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executor
 import kotlin.time.Duration
@@ -11,10 +12,14 @@ import kotlin.time.Duration.Companion.milliseconds
 /**
  * Explicit outcome of native `StopProxy()` invocation:
  * - [SUCCESS]: native `StopProxy()` returned `0` (active instance stopped and listener released).
- * - [ALREADY_STOPPED]: native `StopProxy()` returned `-1` and `getProxyStatus() == 0` confirmed no active instance.
- * - [FAILED]: native `StopProxy()` threw an exception/`LinkageError` or returned an unexpected non-zero code (or `-1` while still running).
- * - [TIMEOUT]: native `StopProxy()` did not finish within the bounded wait budget.
- * - [CANCELLED]: waiting coroutine was cancelled before completion.
+ * - [ALREADY_STOPPED]: native `StopProxy()` returned `-1` (or bounded reconciliation confirmed)
+ *   and `getProxyStatus() == 0` confirmed no active instance.
+ * - [FAILED]: native `StopProxy()` threw an exception/`LinkageError` or returned an unexpected
+ *   non-zero code (or `-1` while still running).
+ * - [TIMEOUT]: native `StopProxy()` did not finish within the bounded wait budget and the native
+ *   instance could not be confirmed stopped.
+ * - [CANCELLED]: waiting coroutine was cancelled before completion and the native instance could
+ *   not be confirmed stopped.
  */
 enum class NativeStopOutcome {
     SUCCESS,
@@ -35,6 +40,8 @@ internal class NativeStopCoordinator(
     private val stopAction: () -> Int,
     private val isStoppedCheck: () -> Boolean = { true },
     private val timeout: Duration = 3_000L.milliseconds,
+    private val reconcileAttempts: Int = 3,
+    private val reconcileDelayMs: Long = 50L,
     private val onFailure: (reason: String, error: Throwable) -> Unit = { _, _ -> },
     private val onTimeout: (reason: String, timeoutMs: Long) -> Unit = { _, _ -> },
 ) {
@@ -43,6 +50,14 @@ internal class NativeStopCoordinator(
     private var activeStop: CompletableDeferred<NativeStopOutcome>? = null
 
     fun isStopActive(): Boolean = activeStop?.isActive == true
+
+    fun isStoppedConfirmed(): Boolean {
+        return try {
+            isStoppedCheck()
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     fun queueStop(reason: String): Deferred<NativeStopOutcome> {
         synchronized(lock) {
@@ -87,12 +102,7 @@ internal class NativeStopCoordinator(
         return when (code) {
             0 -> NativeStopOutcome.SUCCESS
             -1 -> {
-                val confirmedStopped = try {
-                    isStoppedCheck()
-                } catch (e: Throwable) {
-                    onFailure(reason, e)
-                    false
-                }
+                val confirmedStopped = isStoppedConfirmed()
                 if (confirmedStopped) {
                     NativeStopOutcome.ALREADY_STOPPED
                 } else {
@@ -126,6 +136,33 @@ internal class NativeStopCoordinator(
             NativeStopOutcome.CANCELLED
         }
     }
+
+    /**
+     * Requests a native stop and, if the outcome is uncertain ([TIMEOUT] or [FAILED]), performs
+     * a bounded reconciliation poll against [isStoppedCheck] to verify whether the native
+     * instance actually released its listener. Never claims [ALREADY_STOPPED] unless
+     * [isStoppedCheck] explicitly returns `true`.
+     */
+    suspend fun requestStopAndReconcile(reason: String): NativeStopOutcome {
+        val outcome = requestStop(reason)
+        if (outcome.isCleanStop || outcome == NativeStopOutcome.CANCELLED) {
+            return outcome
+        }
+        val attempts = reconcileAttempts.coerceAtLeast(1)
+        for (i in 0 until attempts) {
+            if (isStoppedConfirmed()) {
+                return NativeStopOutcome.ALREADY_STOPPED
+            }
+            if (i + 1 < attempts && reconcileDelayMs > 0L) {
+                try {
+                    delay(reconcileDelayMs)
+                } catch (_: CancellationException) {
+                    return NativeStopOutcome.CANCELLED
+                }
+            }
+        }
+        return outcome
+    }
 }
 
 /**
@@ -135,20 +172,45 @@ internal class NativeStopCoordinator(
 internal object ProxyServiceStopWiring {
     suspend fun executeRestart(
         coordinator: NativeStopCoordinator,
+        expectedGeneration: Long = 0L,
+        currentGeneration: () -> Long = { expectedGeneration },
         isDestroyed: () -> Boolean,
         onStoppedCleanup: () -> Unit,
         onRestartBlocked: (NativeStopOutcome) -> Unit,
         onStartNewInstance: () -> Unit,
     ): NativeStopOutcome {
-        val outcome = coordinator.requestStop("restart")
-        onStoppedCleanup()
-        if (!outcome.allowsRestart || isDestroyed()) {
-            if (!isDestroyed()) {
+        val outcome = coordinator.requestStopAndReconcile("restart")
+        val staleGeneration = currentGeneration() != expectedGeneration
+        if (!outcome.allowsRestart) {
+            // Native listener is NOT confirmed stopped: never run stopped-cleanup, never
+            // publish STOPPED, and never start a second instance over the active one.
+            if (!isDestroyed() && !staleGeneration) {
                 onRestartBlocked(outcome)
             }
             return outcome
         }
+        // Native instance IS confirmed stopped (SUCCESS or ALREADY_STOPPED).
+        onStoppedCleanup()
+        if (isDestroyed() || staleGeneration) {
+            return outcome
+        }
         onStartNewInstance()
+        return outcome
+    }
+
+    suspend fun executeStop(
+        coordinator: NativeStopCoordinator,
+        onConfirmedStopped: () -> Unit,
+        onStopIncomplete: (NativeStopOutcome) -> Unit,
+    ): NativeStopOutcome {
+        val outcome = coordinator.requestStopAndReconcile("stop")
+        if (outcome.isCleanStop) {
+            onConfirmedStopped()
+        } else {
+            // Native listener could not be confirmed stopped: keep foreground service and
+            // wakelock intact so the user can retry stopping and state stays honest.
+            onStopIncomplete(outcome)
+        }
         return outcome
     }
 }
