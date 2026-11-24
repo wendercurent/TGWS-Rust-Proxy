@@ -505,6 +505,7 @@ pub(crate) fn classify_media_phase(
     dns_failures: u32,
     tls_ws_failures: u32,
     cooling_skips: u32,
+    opaque_envelopes: u64,
 ) -> &'static str {
     if !pinned {
         if dns_failures > 0 && tls_ws_failures == 0 {
@@ -526,6 +527,12 @@ pub(crate) fn classify_media_phase(
         "client_eof" | "client_read" => {
             if has_mtproto_response && bytes_down > 0 {
                 "completed_bytes_client_closed"
+            } else if bytes_down > 0 && opaque_envelopes > 0 {
+                // Bytes arrived in a structurally opaque envelope. The proxy cannot
+                // verify it and does not claim that Telegram finished the file.
+                "opaque_bytes_client_closed"
+            } else if bytes_down > 0 {
+                "bytes_received_unverified"
             } else {
                 "closed_before_response"
             }
@@ -720,32 +727,41 @@ mod tests {
     #[test]
     fn media_session_diagnostics_distinguishes_all_stall_and_failure_phases_safely() {
         // 1. Unpinned failures: DNS, TLS/WS, cooling, generic open failure.
-        assert_eq!(classify_media_phase(false, "dial_failed", false, false, 0, 2, 0, 0), "dns_failed");
-        assert_eq!(classify_media_phase(false, "dial_failed", false, false, 0, 0, 2, 0), "tls_ws_waiting");
-        assert_eq!(classify_media_phase(false, "route_cooling", false, false, 0, 0, 0, 3), "cooling");
-        assert_eq!(classify_media_phase(false, "busy", false, false, 0, 0, 0, 0), "open_failed");
+        assert_eq!(classify_media_phase(false, "dial_failed", false, false, 0, 2, 0, 0, 0), "dns_failed");
+        assert_eq!(classify_media_phase(false, "dial_failed", false, false, 0, 0, 2, 0, 0), "tls_ws_waiting");
+        assert_eq!(classify_media_phase(false, "route_cooling", false, false, 0, 0, 0, 3, 0), "cooling");
+        assert_eq!(classify_media_phase(false, "busy", false, false, 0, 0, 0, 0, 0), "open_failed");
 
         // 2. Pinned outcomes: first response timeout, error after MTProto response,
         //    mid-transfer drop, stalled after pin, and completed bytes client-closed.
         assert_eq!(
-            classify_media_phase(true, "first_response_timeout", false, false, 0, 0, 0, 0),
+            classify_media_phase(true, "first_response_timeout", false, false, 0, 0, 0, 0, 0),
             "first_response_timeout"
         );
         assert_eq!(
-            classify_media_phase(true, "upstream_ws_close", true, false, 128, 0, 0, 0),
+            classify_media_phase(true, "upstream_ws_close", true, false, 128, 0, 0, 0, 0),
             "error_after_mtproto_response"
         );
         assert_eq!(
-            classify_media_phase(true, "upstream_eof", true, true, 65536, 0, 0, 0),
+            classify_media_phase(true, "upstream_eof", true, true, 65536, 0, 0, 0, 0),
             "mid_transfer_drop"
         );
         assert_eq!(
-            classify_media_phase(true, "idle_timeout", true, true, 40960, 0, 0, 0),
+            classify_media_phase(true, "idle_timeout", true, true, 40960, 0, 0, 0, 0),
             "stalled_after_pin"
         );
         assert_eq!(
-            classify_media_phase(true, "client_eof", true, true, 102400, 0, 0, 0),
+            classify_media_phase(true, "client_eof", true, true, 102400, 0, 0, 0, 0),
             "completed_bytes_client_closed"
+        );
+        // Two opaque H2 envelopes, 80 bytes, client EOF, no verified resPQ.
+        assert_eq!(
+            classify_media_phase(true, "client_eof", false, false, 80, 0, 0, 0, 2),
+            "opaque_bytes_client_closed"
+        );
+        assert_eq!(
+            classify_media_phase(true, "client_eof", false, false, 0, 0, 0, 0, 0),
+            "closed_before_response"
         );
 
         // 3. Ring buffer enforces hard bound (32), tracks reconnect_count per (epoch, signed_dc),
