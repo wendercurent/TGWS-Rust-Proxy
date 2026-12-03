@@ -12,6 +12,8 @@
 
     <queries>
         <package android:name="org.telegram.messenger" />
+        <package android:name="org.telegram.messenger.web" />
+        <package android:name="org.telegram.messenger.beta" />
         <package android:name="com.radolyn.ayugram" />
         <package android:name="com.exteragram.messenger" />
         <package android:name="org.telegram.plus" />
