@@ -39,7 +39,7 @@ impl Balancer {
         let mut rng = rand::thread_rng();
 
         self.dc_to_domain.clear();
-        for dc_id in [1, 2, 3, 4, 5, 203] {
+        for dc_id in [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 203, -203] {
             if let Some(domain) = self.domains.choose(&mut rng) {
                 self.dc_to_domain.insert(dc_id, domain.clone());
             }

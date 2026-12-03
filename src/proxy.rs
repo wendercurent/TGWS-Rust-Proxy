@@ -36,13 +36,7 @@ fn configured_target(map: &HashMap<i32, String>, dc: i32, is_media: bool) -> Opt
 }
 
 fn select_direct_target(map: &HashMap<i32, String>, key: DcKey) -> Option<&str> {
-    configured_target(map, key.dc, key.is_media != 0)
-        .map(String::as_str)
-        .or_else(|| {
-            // Telegram's DC203 WSS hostname alias uses the same verified DC2
-            // service. The relay init keeps the original positive 203 ID.
-            (key == DcKey::new(203, false, false)).then_some(SHARED_DIRECT_WSS_IP)
-        })
+    configured_target(map, key.dc, key.is_media != 0).map(String::as_str)
 }
 
 pub fn resolve_fallback_target(dc: i32, is_media: bool, is_test: bool) -> String {
@@ -1262,88 +1256,125 @@ async fn acquire_candidate(
     }
 }
 
-/// Validates a complete unencrypted MTProto Intermediate `resPQ#05162463` frame.
-/// Never accepts truncated prefixes, wrong constructors/nonces, invalid TL lengths,
-/// transport errors (`raw_len == 4`), or trailing bytes.
-pub(crate) fn reply_is_res_pq(reply: &[u8], nonce: &[u8; 16]) -> bool {
+/// Validates a complete unencrypted MTProto Intermediate (`0xEEEEEEEE`) or
+/// Padded Intermediate (`0xDDDDDDDD`, 0..=15 trailing random padding bytes inside
+/// the length envelope) `resPQ#05162463` frame and extracts its RSA public key
+/// fingerprints. Never accepts truncated prefixes, wrong constructors/nonces,
+/// invalid TL lengths, transport errors (`raw_len == 4`), or trailing bytes
+/// outside the frame.
+pub(crate) fn parse_res_pq_fingerprints(
+    reply: &[u8],
+    nonce: &[u8; 16],
+    padded: bool,
+) -> Option<Vec<u64>> {
     if reply.len() < 80 {
-        return false;
+        return None;
     }
     let raw_len = LittleEndian::read_u32(&reply[0..4]);
     if (raw_len & 0x8000_0000) != 0 || raw_len == 4 {
-        return false;
+        return None;
     }
     let frame_len = raw_len as usize;
-    if frame_len < 76 || !frame_len.is_multiple_of(4) || reply.len() != 4 + frame_len {
-        return false;
+    if frame_len < 76 || (!padded && !frame_len.is_multiple_of(4)) || reply.len() != 4 + frame_len {
+        return None;
     }
     // Unencrypted MTProto header: auth_key_id == 0, non-zero message_id, exact message_data_length.
     if reply[4..12] != [0; 8] {
-        return false;
+        return None;
     }
     if LittleEndian::read_u64(&reply[12..20]) == 0 {
-        return false;
+        return None;
     }
     let msg_len = LittleEndian::read_u32(&reply[20..24]) as usize;
-    if msg_len != frame_len - 20 || !msg_len.is_multiple_of(4) {
-        return false;
+    if msg_len < 56 || !msg_len.is_multiple_of(4) {
+        return None;
     }
+    let body_total = 20usize.checked_add(msg_len)?;
+    if padded {
+        if frame_len < body_total || frame_len - body_total > 15 {
+            return None;
+        }
+    } else if frame_len != body_total {
+        return None;
+    }
+    let msg_end = 24usize.checked_add(msg_len)?;
+    if msg_end > reply.len() {
+        return None;
+    }
+    let msg_slice = &reply[..msg_end];
     // resPQ#05162463 nonce:int128 server_nonce:int128 pq:string server_public_key_fingerprints:Vector<long>
-    if LittleEndian::read_u32(&reply[24..28]) != 0x05162463 {
-        return false;
+    if LittleEndian::read_u32(&msg_slice[24..28]) != 0x05162463 {
+        return None;
     }
-    if &reply[28..44] != nonce {
-        return false;
+    if &msg_slice[28..44] != nonce {
+        return None;
     }
     // server_nonce occupies [44..60]. Parse TL string `pq` starting at offset 60.
     let mut pos = 60usize;
-    let Some(&first) = reply.get(pos) else {
-        return false;
-    };
+    let &first = msg_slice.get(pos)?;
     let (header_len, pq_len) = if first < 254 {
         (1usize, first as usize)
     } else if first == 254 {
-        if pos + 4 > reply.len() {
-            return false;
+        if pos + 4 > msg_slice.len() {
+            return None;
         }
-        let len = u32::from_le_bytes([reply[pos + 1], reply[pos + 2], reply[pos + 3], 0]) as usize;
+        let len = u32::from_le_bytes([
+            msg_slice[pos + 1],
+            msg_slice[pos + 2],
+            msg_slice[pos + 3],
+            0,
+        ]) as usize;
         if len < 254 {
-            return false;
+            return None;
         }
         (4usize, len)
     } else {
-        return false;
+        return None;
     };
     if pq_len == 0 || pq_len > 64 {
-        return false;
+        return None;
     }
-    let Some(data_end) = pos.checked_add(header_len).and_then(|s| s.checked_add(pq_len)) else {
-        return false;
-    };
+    let data_end = pos.checked_add(header_len)?.checked_add(pq_len)?;
     let pad = (4 - ((header_len + pq_len) % 4)) % 4;
-    let Some(next_pos) = data_end.checked_add(pad) else {
-        return false;
-    };
-    if next_pos > reply.len() || reply[data_end..next_pos].iter().any(|&b| b != 0) {
-        return false;
+    let next_pos = data_end.checked_add(pad)?;
+    if next_pos > msg_slice.len() || msg_slice[data_end..next_pos].iter().any(|&b| b != 0) {
+        return None;
     }
     pos = next_pos;
 
     // Parse TL Vector<long> server_public_key_fingerprints.
-    if pos + 8 > reply.len() {
-        return false;
+    if pos + 8 > msg_slice.len() {
+        return None;
     }
-    if LittleEndian::read_u32(&reply[pos..pos + 4]) != 0x1cb5c415 {
-        return false;
+    if LittleEndian::read_u32(&msg_slice[pos..pos + 4]) != 0x1cb5c415 {
+        return None;
     }
-    let count = LittleEndian::read_u32(&reply[pos + 4..pos + 8]) as usize;
+    let count = LittleEndian::read_u32(&msg_slice[pos + 4..pos + 8]) as usize;
     if count == 0 || count > 64 {
-        return false;
+        return None;
     }
-    let Some(end) = (pos + 8).checked_add(count.saturating_mul(8)) else {
-        return false;
-    };
-    end == reply.len()
+    let end = (pos + 8).checked_add(count.saturating_mul(8))?;
+    if end != msg_slice.len() {
+        return None;
+    }
+    let mut fingerprints = Vec::with_capacity(count);
+    for idx in 0..count {
+        let fp_off = pos + 8 + idx * 8;
+        fingerprints.push(LittleEndian::read_u64(&msg_slice[fp_off..fp_off + 8]));
+    }
+    Some(fingerprints)
+}
+
+/// Validates a complete unencrypted MTProto Intermediate `resPQ#05162463` frame.
+/// Never accepts truncated prefixes, wrong constructors/nonces, invalid TL lengths,
+/// transport errors (`raw_len == 4`), or trailing bytes.
+pub(crate) fn reply_is_res_pq(reply: &[u8], nonce: &[u8; 16]) -> bool {
+    parse_res_pq_fingerprints(reply, nonce, false).is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn reply_is_res_pq_padded(reply: &[u8], nonce: &[u8; 16]) -> bool {
+    parse_res_pq_fingerprints(reply, nonce, true).is_some()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2198,6 +2229,13 @@ async fn serve_core<R, W>(
                         clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token, probe_timeout,
                         |evidence| {
                             route_use.observe(evidence, peer);
+                            if evidence == Evidence::ProtocolResponse && candidate.kind == Route::CfWss
+                                && scope.epoch == trace::network() && !candidate.target.is_empty()
+                            {
+                                crate::balancer::BALANCER
+                                    .write()
+                                    .update_domain_for_dc(signed_dc, &candidate.target);
+                            }
                             if evidence == Evidence::ProtocolResponse && candidate.kind == Route::DirectWss && candidate.secure
                                 && scope.epoch == trace::network() && !is_test_dc {
                                 if let Some(target) = direct_target.clone() {
@@ -2211,7 +2249,8 @@ async fn serve_core<R, W>(
                                         }
                                     });
                                 }
-                            } else if evidence == Evidence::ProtocolResponse
+                            }
+                            if evidence == Evidence::ProtocolResponse
                                 && !candidate.secure
                                 && matches!(candidate.kind, Route::CfWss | Route::WorkerWss)
                                 && scope.epoch == trace::network()
@@ -2621,18 +2660,105 @@ mod route_policy_tests {
     }
 
     #[test]
-    fn validated_dc203_alias_only_supplies_a_missing_production_main_target() {
-        let mut map = HashMap::new();
+    fn unconfigured_dc203_routes_via_cdn_fallbacks_without_hijacking_to_dc2() {
+        let mut map = apply_default_dc_redirects(HashMap::new());
         let main = DcKey::new(203, false, false);
         let media = DcKey::new(203, true, false);
         let test = DcKey::new(203, false, true);
-        assert_eq!(select_direct_target(&map, main), Some("149.154.167.220"));
+        assert_eq!(select_direct_target(&map, main), None);
         assert_eq!(select_direct_target(&map, media), None);
         assert_eq!(select_direct_target(&map, test), None);
+
+        static DC203_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+        let _guard = DC203_LOCK.lock();
+        let prev_dc_opt = DC_OPT.read().clone();
+        let prev_cf = CFPROXY_ENABLED.swap(true, Ordering::Relaxed);
+        let prev_tcp = TCP_FALLBACK_ENABLED.swap(true, Ordering::Relaxed);
+        let prev_workers = CF_WORKER_DOMAINS.read().clone();
+        let prev_domains = crate::balancer::BALANCER.read().get_domains_for_dc(203);
+
+        *DC_OPT.write() = map.clone();
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&["cdn-test.co.uk".into()]);
+        *CF_WORKER_DOMAINS.write() = vec!["worker-cdn.example".into()];
+        let wifi_epoch = trace::change_network(1, 8801, true);
+
+        for dc_key in [main, media] {
+            let candidates = route_candidates(Scope {
+                epoch: wifi_epoch,
+                dc: dc_key,
+            });
+            assert!(
+                candidates.iter().all(|c| c.kind != Route::DirectWss),
+                "unconfigured CDN DC 203 must never hijack to DC 2 DirectWss: {candidates:?}"
+            );
+            assert!(candidates.iter().any(|c| {
+                c.kind == Route::WorkerWss
+                    && c.host == "worker-cdn.example"
+                    && c.target == "91.105.192.100"
+            }));
+            assert!(candidates.iter().any(|c| {
+                c.kind == Route::CfWss
+                    && c.host == "kws203.cdn-test.co.uk"
+                    && c.target == "cdn-test.co.uk"
+            }));
+            assert!(candidates.iter().any(|c| {
+                c.kind == Route::Tcp && c.target == "91.105.192.100"
+            }));
+        }
+
+        *DC_OPT.write() = prev_dc_opt;
+        CFPROXY_ENABLED.store(prev_cf, Ordering::Relaxed);
+        TCP_FALLBACK_ENABLED.store(prev_tcp, Ordering::Relaxed);
+        *CF_WORKER_DOMAINS.write() = prev_workers;
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&prev_domains);
+
         map.insert(203, "192.0.2.3".into());
         map.insert(-203, "192.0.2.4".into());
         assert_eq!(select_direct_target(&map, main), Some("192.0.2.3"));
         assert_eq!(select_direct_target(&map, media), Some("192.0.2.4"));
+    }
+
+    #[test]
+    fn parse_res_pq_fingerprints_handles_padded_and_unpadded_frames() {
+        let (_, nonce) = request_pq();
+        let expected_fp = 0xC3B4_2B02_6CE8_6B21u64;
+        let base = build_valid_res_pq_frame(&nonce);
+        assert_eq!(
+            parse_res_pq_fingerprints(&base, &nonce, false),
+            Some(vec![expected_fp])
+        );
+        assert_eq!(
+            parse_res_pq_fingerprints(&base, &nonce, true),
+            Some(vec![expected_fp])
+        );
+
+        // Padded Intermediate allows 0..=15 random padding bytes inside raw_len.
+        for pad_len in 1usize..=15 {
+            let mut padded = base.clone();
+            let orig_len = LittleEndian::read_u32(&padded[0..4]);
+            LittleEndian::write_u32(&mut padded[0..4], orig_len + pad_len as u32);
+            padded.extend(std::iter::repeat_n(0xA7u8, pad_len));
+            assert!(
+                !reply_is_res_pq(&padded, &nonce),
+                "unpadded validator must reject {pad_len}-byte padding"
+            );
+            assert_eq!(
+                parse_res_pq_fingerprints(&padded, &nonce, true),
+                Some(vec![expected_fp]),
+                "padded validator must accept {pad_len}-byte random padding"
+            );
+        }
+
+        // 16 padding bytes exceeds MTProto Padded Intermediate spec (0..=15).
+        let mut over_padded = base.clone();
+        let orig_len = LittleEndian::read_u32(&over_padded[0..4]);
+        LittleEndian::write_u32(&mut over_padded[0..4], orig_len + 16);
+        over_padded.extend(std::iter::repeat_n(0xA7u8, 16));
+        assert_eq!(parse_res_pq_fingerprints(&over_padded, &nonce, true), None);
     }
 
     #[test]
@@ -2765,7 +2891,7 @@ mod route_policy_tests {
         let secret = [0x42; 16];
         let secret_argument = CString::new(hex::encode(secret)).unwrap();
         let selected = std::env::var("TGWS_PROBE_DC").ok().and_then(|value| value.parse::<i16>().ok());
-        let candidates: Vec<_> = [2i16, 4, -2, -4, 203].into_iter()
+        let candidates: Vec<_> = [2i16, 4, -2, -4].into_iter()
             .filter(|dc| selected.is_none_or(|selected| selected == *dc)).collect();
         assert!(!candidates.is_empty(), "select one of the supported signed DCs");
         let expected = candidates.len();
@@ -2808,7 +2934,7 @@ mod route_policy_tests {
                         socket.write_all(&init).await?;
                         socket.write_all(&request).await?;
                         let reply = read_full_intermediate_frame_tcp(&mut socket, &mut down).await?;
-                        Ok::<_, std::io::Error>(reply_is_res_pq(&reply, &nonce))
+                        Ok::<_, std::io::Error>(reply_is_res_pq_padded(&reply, &nonce))
                     }).await;
                     println!("local_proxy dc={dc} elapsed_ms={} result={result:?}", started.elapsed().as_millis());
                     matches!(result, Ok(Ok(true)))
@@ -2843,7 +2969,7 @@ mod route_policy_tests {
         ws.send(&request).await.map_err(|e| format!("send {}", e.compact()))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let reply = read_full_intermediate_frame_ws(&ws, &mut down, deadline).await?;
-        if !reply_is_res_pq(&reply, &nonce) {
+        if !reply_is_res_pq_padded(&reply, &nonce) {
             return Err(format!("invalid_resPQ bytes={}", reply.len()));
         }
         Ok::<_, String>(reply.len())
@@ -3086,7 +3212,7 @@ mod route_policy_tests {
                 ws.send(&request).await.map_err(|e| e.compact())?;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
                 let reply = read_full_intermediate_frame_ws(&ws, &mut down, deadline).await?;
-                if reply_is_res_pq(&reply, &nonce) {
+                if reply_is_res_pq_padded(&reply, &nonce) {
                     Ok(())
                 } else {
                     Err(format!("invalid_resPQ bytes={}", reply.len()))
@@ -3123,7 +3249,7 @@ mod route_policy_tests {
                         let reply = read_full_intermediate_frame_tcp(&mut socket, &mut down)
                             .await
                             .map_err(|_| "reply_read_error")?;
-                        reply_is_res_pq(&reply, &nonce).then_some(()).ok_or("invalid_resPQ")
+                        reply_is_res_pq_padded(&reply, &nonce).then_some(()).ok_or("invalid_resPQ")
                     }).await.map_err(|_| "reply_timeout")?
                 }.await;
                 println!("raw_tcp dc={dc} elapsed_ms={} result={result:?}", started.elapsed().as_millis());
