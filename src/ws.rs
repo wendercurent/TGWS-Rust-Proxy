@@ -806,7 +806,7 @@ async fn ws_connect_once_full(
     let _permit = if matches!(profile, WsDialProfile::Preconnect) {
         crate::dial::try_preconnect(domain).ok_or(WsError::Busy)?
     } else {
-        crate::dial::acquire(domain, 3).await.map_err(|_| WsError::Busy)?
+        crate::dial::acquire(domain, 8).await.map_err(|_| WsError::Busy)?
     };
     #[cfg(test)]
     let fixture = if dial_addr == "127.0.0.1" { LOOPBACK_FIXTURE.lock().clone() } else { None };

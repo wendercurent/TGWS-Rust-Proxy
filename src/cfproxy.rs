@@ -210,6 +210,13 @@ pub fn acquire_cfproxy_attempt_slot() -> Option<tokio::sync::SemaphorePermit<'st
     CFPROXY_SEM.try_acquire().ok()
 }
 
+pub async fn acquire_cfproxy_attempt_slot_bounded() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    tokio::time::timeout(Duration::from_millis(750), CFPROXY_SEM.acquire())
+        .await
+        .ok()?
+        .ok()
+}
+
 // ---------------------------------------------------------------------------
 // Cache files
 // ---------------------------------------------------------------------------
@@ -867,6 +874,13 @@ pub fn clear_dns_state() {
 
 pub fn prune_dns_state(epoch: u64) {
     DNS_STATE.lock().prune(epoch, Instant::now());
+}
+
+#[cfg(test)]
+pub(crate) fn seed_dns_cache_for_test(epoch: u64, domain: &str, ip: &str) {
+    DNS_STATE
+        .lock()
+        .record_success(epoch, domain, Some(ip), Instant::now());
 }
 
 pub(crate) fn public_fallback_ip(ip: std::net::IpAddr) -> bool {

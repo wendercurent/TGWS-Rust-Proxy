@@ -479,16 +479,20 @@ impl WsPool {
     }
 
     pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
-        let mut ndcs = 0;
+        let mut warmed = HashSet::new();
         for &dc in dc_opt_map.keys() {
             let logical_dc = dc.abs();
-            let is_media = dc < 0;
-            let Some(target) = resolve_configured_target(DcKey::new(logical_dc, is_media, false)) else { continue };
-            ndcs += 1;
-            let slot = DcSlot { dc: logical_dc, is_media: is_media_int(is_media) };
-            self.schedule_refill(slot, target, ws_domains(logical_dc, is_media), 1).await;
+            let roles: &[bool] = if dc > 0 { &[false, true] } else { &[true] };
+            for &is_media in roles {
+                let slot = DcSlot { dc: logical_dc, is_media: is_media_int(is_media) };
+                if !warmed.insert(slot) {
+                    continue;
+                }
+                let Some(target) = resolve_configured_target(DcKey::new(logical_dc, is_media, false)) else { continue };
+                self.schedule_refill(slot, target, ws_domains(logical_dc, is_media), 1).await;
+            }
         }
-        linfo!("WS pool warmup started for {} DC(s)", ndcs);
+        linfo!("WS pool warmup started for {} slot(s)", warmed.len());
     }
 
     pub async fn idle_count(&self) -> usize {
@@ -801,7 +805,7 @@ where
                     }
                 });
                 clt_enc.xor(&mut data);
-                match tokio::time::timeout(WS_WRITE_TIMEOUT, conn_write.write_all(&data)).await {
+                match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, conn_write.write_all(&data)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         trace::event("client_end", format_args!("kind={} errno={:?}", error.kind(), error.raw_os_error()));
@@ -1086,7 +1090,7 @@ async fn bridge_tcp_observed<CR, CW>(
                 observe(Evidence::TransportError(code));
             }
             clt_enc.xor(chunk);
-            match tokio::time::timeout(WS_WRITE_TIMEOUT, c_write.write_all(chunk)).await {
+            match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, c_write.write_all(chunk)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     trace::event("tcp_relay_error", format_args!("side=client kind={} errno={:?}", error.kind(), error.raw_os_error()));
@@ -1208,8 +1212,10 @@ async fn try_cfproxy_base_domain(
     if !cfproxy_429_cooldown_remaining(scope.epoch, base_domain).is_zero() {
         return Err(WsError::Busy);
     }
-    let _permit = acquire_cfproxy_attempt_slot().ok_or(WsError::Busy)?;
-    let _host_permit = crate::dial::try_cf_domain(base_domain).ok_or(WsError::Busy)?;
+    let _permit = acquire_cfproxy_attempt_slot_bounded().await.ok_or(WsError::Busy)?;
+    let _host_permit = crate::dial::acquire_cf_domain(base_domain, 8)
+        .await
+        .map_err(|_| WsError::Busy)?;
     let result = cf_connect_domain(&candidate.host, ws_path, candidate.secure).await;
     match &result {
         Ok(_) => clear_cfproxy_429_cooldown(scope.epoch, base_domain),
@@ -2139,7 +2145,7 @@ async fn serve_core<R, W>(
                 }
                 Err(SkipReason::FamilyBudget) => {
                     family_budget += 1;
-                    if pass == 0 {
+                    if pass < 2 {
                         busy_indices.push(idx);
                     }
                     continue;
@@ -2163,7 +2169,7 @@ async fn serve_core<R, W>(
                 Err(WsError::NetworkChanged) => return,
                 Err(WsError::Busy) => {
                     busy_count += 1;
-                    if pass == 0 {
+                    if pass < 2 {
                         busy_indices.push(idx);
                     }
                     continue;
@@ -2342,12 +2348,13 @@ async fn serve_core<R, W>(
             }
             return;
         }
-        if pass == 0 && !busy_indices.is_empty() {
-            pass = 1;
+        if pass < 2 && !busy_indices.is_empty() {
+            let backoff_ms = if pass == 0 { 200 } else { 350 };
+            pass += 1;
             tokio::select! {
                 _ = cancel_token.cancelled() => return,
                 _ = trace::network_changed(scope.epoch) => return,
-                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
             }
             continue;
         }
@@ -4351,6 +4358,290 @@ mod route_policy_tests {
             validate_res_pq_stream(&res_pq_then_404, &nonce),
             ResPqStreamState::Invalid
         );
+    }
+
+    #[tokio::test]
+    async fn client_backpressure_over_6s_completes_chunked_download_without_abort() {
+        let (ws, mut upstream) = crate::ws::tests::loopback_ws().await;
+        let (mut client, proxy) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+
+        let expected: Vec<u8> = (0..(8 * 32 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_len = expected.len();
+        let expected_srv = expected.clone();
+        let upstream_task = tokio::spawn(async move {
+            for chunk in expected_srv.chunks(32 * 1024) {
+                upstream
+                    .write_all(&build_frame(OP_BINARY, chunk, false))
+                    .await
+                    .unwrap();
+            }
+            upstream
+                .write_all(&build_frame(OP_CLOSE, &[], false))
+                .await
+                .unwrap();
+        });
+
+        let client_task = tokio::spawn(async move {
+            let mut received = Vec::with_capacity(expected_len);
+            let mut first = [0u8; 1024];
+            client.read_exact(&mut first).await.unwrap();
+            received.extend_from_slice(&first);
+            // Simulate Telegram FileLoadOperation pausing reads on a sibling download
+            // socket for >5s while reordering chunks from slower connections.
+            tokio::time::sleep(Duration::from_millis(6200)).await;
+            client.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        let summary = tokio::time::timeout(
+            Duration::from_secs(15),
+            bridge_ws_detailed(
+                read,
+                write,
+                ws,
+                "bp-test".into(),
+                203,
+                false,
+                None,
+                cipher(),
+                cipher(),
+                cipher(),
+                cipher(),
+                CancellationToken::new(),
+                None,
+                |_| {},
+            ),
+        )
+        .await
+        .expect("backpressured download must complete well within timeout");
+
+        upstream_task.await.unwrap();
+        let received = client_task.await.unwrap();
+        assert_ne!(summary.close_reason, "client_backpressure");
+        assert_eq!(summary.bytes_down, expected.len() as u64);
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn eight_parallel_cdn_dc203_download_streams_succeed_on_single_cf_domain() {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+        static PARALLEL_CF_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+        let _lock = PARALLEL_CF_LOCK.lock();
+
+        let base_domain = "cf-cdn-burst.co.uk";
+        let cf_host = format!("kws203.{base_domain}");
+        let cert = rcgen::generate_simple_self_signed(vec![base_domain.to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let chunk_payload: Vec<u8> = (0..(4 * 64 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let ws_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let srv_payload = Arc::new(chunk_payload.clone());
+        let srv_cfg = server_cfg.clone();
+        let ws_server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((tcp, _)) = ws_listener.accept().await else { break };
+                let cfg = srv_cfg.clone();
+                let body = srv_payload.clone();
+                tokio::spawn(async move {
+                    // Simulate realistic TLS + WS handshake RTT (~120ms).
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let start = tokio_rustls::LazyConfigAcceptor::new(
+                        rustls::server::Acceptor::default(),
+                        tcp,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(start.client_hello().server_name(), Some(base_domain));
+                    let mut tls = start.into_stream(cfg).await.unwrap();
+                    let mut req_buf = [0u8; 2048];
+                    let n = tls.read(&mut req_buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    assert!(req.contains(&format!("Host: kws203.{base_domain}\r\n")));
+                    let key = req
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                        .unwrap();
+                    let accept = crate::ws::expected_ws_accept(&key);
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+                    );
+                    tls.write_all(resp.as_bytes()).await.unwrap();
+                    tls.flush().await.unwrap();
+
+                    // Read first masked binary WS frame containing 64-byte obfuscated2 relay_init.
+                    let mut hdr = [0u8; 2];
+                    tls.read_exact(&mut hdr).await.unwrap();
+                    let len7 = (hdr[1] & 0x7f) as usize;
+                    let frame_len = if len7 == 126 {
+                        let mut b = [0u8; 2];
+                        tls.read_exact(&mut b).await.unwrap();
+                        u16::from_be_bytes(b) as usize
+                    } else {
+                        len7
+                    };
+                    let mut mask = [0u8; 4];
+                    tls.read_exact(&mut mask).await.unwrap();
+                    let mut init = vec![0u8; frame_len];
+                    tls.read_exact(&mut init).await.unwrap();
+                    for (i, b) in init.iter_mut().enumerate() {
+                        *b ^= mask[i % 4];
+                    }
+                    assert!(init.len() >= 64);
+
+                    let mut rev = [0u8; 48];
+                    for i in 0..48 {
+                        rev[i] = init[8 + 47 - i];
+                    }
+                    let mut enc = new_aes_ctr(&rev[..32], &rev[32..]);
+
+                    // Stream 256 KiB of intermediate-framed chunks (4 x 64 KiB).
+                    for part in body.chunks(64 * 1024) {
+                        let mut frame = Vec::with_capacity(4 + part.len());
+                        frame.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                        frame.extend_from_slice(part);
+                        enc.xor(&mut frame);
+                        tls.write_all(&build_frame(OP_BINARY, &frame, false))
+                            .await
+                            .unwrap();
+                    }
+                    tls.write_all(&build_frame(OP_CLOSE, &[], false))
+                        .await
+                        .unwrap();
+                    tls.flush().await.unwrap();
+                });
+            }
+        });
+
+        let prev_dc_opt = DC_OPT.read().clone();
+        let prev_cf = CFPROXY_ENABLED.swap(true, Ordering::Relaxed);
+        let prev_tcp = TCP_FALLBACK_ENABLED.swap(false, Ordering::Relaxed);
+        let prev_workers = CF_WORKER_DOMAINS.read().clone();
+        let prev_domains = crate::balancer::BALANCER.read().get_domains_for_dc(203);
+        let epoch = trace::change_network(1, 99203, true);
+        *DC_OPT.write() = apply_default_dc_redirects(HashMap::new());
+        *CF_WORKER_DOMAINS.write() = Vec::new();
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&[base_domain.to_string()]);
+        crate::cfproxy::seed_dns_cache_for_test(epoch, &cf_host, "127.0.0.1");
+        *crate::ws::LOOPBACK_FIXTURE.lock() = Some((ws_addr.port(), client_cfg));
+
+        struct Restore {
+            dc_opt: HashMap<i32, String>,
+            cf: bool,
+            tcp: bool,
+            workers: Vec<String>,
+            domains: Vec<String>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::ws::LOOPBACK_FIXTURE.lock() = None;
+                *DC_OPT.write() = std::mem::take(&mut self.dc_opt);
+                CFPROXY_ENABLED.store(self.cf, Ordering::Relaxed);
+                TCP_FALLBACK_ENABLED.store(self.tcp, Ordering::Relaxed);
+                *CF_WORKER_DOMAINS.write() = std::mem::take(&mut self.workers);
+                crate::balancer::BALANCER
+                    .write()
+                    .update_domains_list(&self.domains);
+            }
+        }
+        let _restore = Restore {
+            dc_opt: prev_dc_opt,
+            cf: prev_cf,
+            tcp: prev_tcp,
+            workers: prev_workers,
+            domains: prev_domains,
+        };
+
+        let secret = [0x55u8; 16];
+        let cancel = CancellationToken::new();
+        let pools = Arc::new(ProxyPools::new(cancel.clone()));
+        let mut tasks = tokio::task::JoinSet::new();
+        for ordinal in 0u64..8 {
+            let pools = Arc::clone(&pools);
+            let cancel = cancel.clone();
+            let expected_len = chunk_payload.len();
+            let expected_bytes = chunk_payload.clone();
+            tasks.spawn(async move {
+                let (mut client, proxy) = tokio::io::duplex(64 * 1024);
+                let (p_read, p_write) = tokio::io::split(proxy);
+                let serve = tokio::spawn(trace::SESSION.scope(
+                    trace::Session::new(2030, ordinal + 1),
+                    async move {
+                        serve_core(
+                            &pools,
+                            p_read,
+                            p_write,
+                            format!("cdn203-{ordinal}"),
+                            secret.to_vec(),
+                            cancel,
+                        )
+                        .await;
+                    },
+                ));
+
+                let init = client_init(&secret, 203);
+                let reversed: Vec<u8> = init[8..56].iter().rev().copied().collect();
+                let down_key = Sha256::digest([&reversed[..32], secret.as_slice()].concat());
+                let mut down_dec = new_aes_ctr(&down_key, &reversed[32..]);
+                client.write_all(&init).await.unwrap();
+                let mut req = [0x11u8; 32];
+                let (_, mut up_enc, _) = decode_client_init(&init, &secret, false).unwrap();
+                up_enc.xor(&mut req);
+                client.write_all(&req).await.unwrap();
+
+                let mut raw = Vec::with_capacity(expected_len + 16);
+                tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut raw))
+                    .await
+                    .expect("parallel CDN stream timed out")
+                    .unwrap();
+                down_dec.xor(&mut raw);
+                serve.await.unwrap();
+
+                let mut assembled = Vec::with_capacity(expected_len);
+                let mut pos = 0usize;
+                while pos + 4 <= raw.len() {
+                    let len = LittleEndian::read_u32(&raw[pos..pos + 4]) as usize;
+                    pos += 4;
+                    assert!(pos + len <= raw.len(), "truncated frame on stream {ordinal}");
+                    assembled.extend_from_slice(&raw[pos..pos + len]);
+                    pos += len;
+                }
+                assert_eq!(assembled.len(), expected_len, "stream {ordinal} byte count mismatch");
+                assert_eq!(assembled, expected_bytes, "stream {ordinal} payload mismatch");
+            });
+        }
+
+        let mut completed = 0usize;
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap();
+            completed += 1;
+        }
+        assert_eq!(completed, 8, "all 8 parallel CDN DC 203 streams must succeed");
+        ws_server.await.unwrap();
     }
 }
 

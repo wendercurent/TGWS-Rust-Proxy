@@ -42,6 +42,9 @@ pub const BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Local loopback write budget while Telegram reorders chunks across parallel
+/// download streams; session cancellation and network handover still abort immediately.
+pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const WS_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WS_BRIDGE_CHUNK_SIZE: usize = 64 * 1024;
 pub const POOLED_FRAME_CAP: usize = WS_BRIDGE_CHUNK_SIZE + 32;
@@ -69,7 +72,7 @@ pub const CFPROXY_DIAL_PHASE_TIMEOUT: Duration = Duration::from_secs(4);
 pub const CFPROXY_FALLBACK_PARALLEL: usize = 2;
 pub const CFPROXY_429_COOLDOWN: Duration = Duration::from_secs(45);
 pub const CFPROXY_429_MAX_COOLDOWN: Duration = Duration::from_secs(300);
-pub const CFPROXY_GLOBAL_PARALLEL: usize = 4;
+pub const CFPROXY_GLOBAL_PARALLEL: usize = 12;
 
 pub static RECV_BUF: AtomicI32 = AtomicI32::new(DEFAULT_RECV_BUF as i32);
 pub static SEND_BUF: AtomicI32 = AtomicI32::new(DEFAULT_SEND_BUF as i32);

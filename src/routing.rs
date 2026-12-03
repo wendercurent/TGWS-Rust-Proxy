@@ -244,6 +244,7 @@ fn write_hint(path: PathBuf, hint: Hint) {
 }
 
 const FAMILY_THRESHOLD: u8 = 4;
+const FAMILY_HEALTHY_MAX_IN_FLIGHT: u8 = 8;
 const FAMILY_BACKOFF: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -894,12 +895,21 @@ impl Manager {
             let Some(family) = self.family.get(&family_key).copied() else {
                 return Err(SkipReason::FamilyBudget);
             };
+            let route_proven_healthy = self
+                .health
+                .get(&(scope, candidate.clone()))
+                .is_some_and(|h| h.response && !h.probation);
+            let in_flight_cap = if route_proven_healthy && family.consecutive == 0 {
+                FAMILY_HEALTHY_MAX_IN_FLIGHT
+            } else {
+                FAMILY_THRESHOLD.saturating_sub(family.consecutive)
+            };
             if let Some(until) = family.open_until {
                 if now < until || family.in_flight != 0 {
                     return Err(SkipReason::FamilyCooling);
                 }
                 Some((FamilyAttempt::Probe, family.generation))
-            } else if family.consecutive + family.in_flight >= FAMILY_THRESHOLD {
+            } else if family.in_flight >= in_flight_cap {
                 return Err(SkipReason::FamilyBudget);
             } else {
                 Some((FamilyAttempt::Dial, family.generation))

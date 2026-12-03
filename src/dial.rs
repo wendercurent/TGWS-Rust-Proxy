@@ -11,9 +11,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 const SLOT_WAIT: Duration = Duration::from_millis(750);
 const ADDRESS_FALLBACK_DELAY: Duration = Duration::from_millis(250);
-static TOTAL: Semaphore = Semaphore::const_new(10);
+static TOTAL: Semaphore = Semaphore::const_new(16);
 static PRECONNECT_TOTAL: Semaphore = Semaphore::const_new(2);
 static HOSTS: Lazy<Mutex<HashMap<(bool, String), Weak<Semaphore>>>> = Lazy::new(Mutex::default);
+static CF_DOMAINS: Lazy<Mutex<HashMap<String, Weak<Semaphore>>>> = Lazy::new(Mutex::default);
 
 type DialPermit = (OwnedSemaphorePermit, SemaphorePermit<'static>);
 
@@ -51,6 +52,28 @@ pub fn try_preconnect(host: &str) -> Option<DialPermit> {
 
 pub fn try_cf_domain(host: &str) -> Option<OwnedSemaphorePermit> {
     host_slots(host, 1, false).try_acquire_owned().ok()
+}
+
+pub async fn acquire_cf_domain(base_domain: &str, limit: usize) -> io::Result<OwnedSemaphorePermit> {
+    let slots = {
+        let mut domains = CF_DOMAINS.lock();
+        domains.retain(|_, sem| sem.strong_count() != 0);
+        if let Some(sem) = domains.get(base_domain).and_then(Weak::upgrade) {
+            sem
+        } else {
+            let sem = Arc::new(Semaphore::new(limit));
+            domains.insert(base_domain.to_owned(), Arc::downgrade(&sem));
+            sem
+        }
+    };
+    tokio::time::timeout(SLOT_WAIT, async {
+        slots
+            .acquire_owned()
+            .await
+            .expect("cf domain slots remain open")
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "cf domain dial budget busy"))
 }
 
 pub(crate) async fn connect_addresses(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
