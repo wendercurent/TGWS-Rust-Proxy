@@ -1,5 +1,5 @@
 use crate::config::*;
-use crate::ws::{ws_connect_once, RawWebSocket, WsError};
+use crate::ws::{ws_connect_once_with_sni, RawWebSocket, WsError};
 use crate::{ldebug, linfo, lwarn};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -1086,8 +1086,31 @@ async fn resolve_doh_classified(domain: &str) -> Result<String, DnsErrorKind> {
 // cfConnectDomain
 // ---------------------------------------------------------------------------
 
+/// Extracts the base zone domain to use as TLS SNI for Cloudflare proxy
+/// hosts of the form `kws<dc>.<base-domain>` (e.g. `kws2.example.co.uk` or
+/// `kws203.example.co.uk` -> `Some("example.co.uk")`).
+/// DNS resolution and the HTTP WebSocket `Host` header keep the full
+/// `kws<dc>.<base-domain>` name, while rustls strictly verifies the server
+/// certificate and hostname against `<base-domain>`.
+pub(crate) fn cf_sni_for_host(domain: &str) -> Option<&str> {
+    let (label, base) = domain.split_once('.')?;
+    if label.len() <= 3 || !label[..3].eq_ignore_ascii_case("kws") {
+        return None;
+    }
+    let suffix = &label[3..];
+    let dc_part = suffix.strip_suffix("-1").unwrap_or(suffix);
+    if dc_part.is_empty() || !dc_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !crate::config::is_valid_domain(base) {
+        return None;
+    }
+    Some(base)
+}
+
 pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result<RawWebSocket, WsError> {
     let timeout = CFPROXY_DIAL_PHASE_TIMEOUT;
+    let sni = cf_sni_for_host(domain);
     let epoch = crate::trace::network();
     let now = Instant::now();
     let (decision, cached_ip) = DNS_STATE.lock().begin_lookup(epoch, domain, now);
@@ -1102,18 +1125,18 @@ pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result
         }
         DnsLookupDecision::CachedIp => {
             if let Some(ip) = cached_ip {
-                return ws_connect_once(&ip, domain, path, timeout, secure).await;
+                return ws_connect_once_with_sni(&ip, domain, path, timeout, sni, secure).await;
             }
         }
         DnsLookupDecision::Proceed { probe } => {
             let mut guard = DnsProbeGuard::new(epoch, probe);
-            match ws_connect_once(domain, domain, path, timeout, secure).await {
+            match ws_connect_once_with_sni(domain, domain, path, timeout, sni, secure).await {
                 Err(error @ WsError::Dns(_)) => {
                     let sys_kind = DnsErrorKind::classify_error_message(&error.compact());
                     match resolve_doh_classified(domain).await {
                         Ok(ip) => {
                             guard.disarm();
-                            return ws_connect_once(&ip, domain, path, timeout, secure).await;
+                            return ws_connect_once_with_sni(&ip, domain, path, timeout, sni, secure).await;
                         }
                         Err(doh_kind) => {
                             guard.disarm();
@@ -1148,7 +1171,7 @@ pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result
             }
         }
     }
-    ws_connect_once(domain, domain, path, timeout, secure).await
+    ws_connect_once_with_sni(domain, domain, path, timeout, sni, secure).await
 }
 
 // активный домен set/save
@@ -1619,5 +1642,20 @@ mod rate_limit_tests {
             (3_000..8_000).contains(&elapsed_ms),
             "measured recovery elapsed_ms={elapsed_ms}"
         );
+    }
+
+    #[test]
+    fn cf_sni_for_host_splits_kws_subdomains_and_leaves_other_hosts_none() {
+        assert_eq!(cf_sni_for_host("kws1.example.co.uk"), Some("example.co.uk"));
+        assert_eq!(cf_sni_for_host("kws2.example.co.uk"), Some("example.co.uk"));
+        assert_eq!(cf_sni_for_host("kws203.example.co.uk"), Some("example.co.uk"));
+        assert_eq!(cf_sni_for_host("kws4-1.sub.example.com"), Some("sub.example.com"));
+        assert_eq!(cf_sni_for_host("KWS5.example.co.uk"), Some("example.co.uk"));
+
+        assert_eq!(cf_sni_for_host("example.co.uk"), None);
+        assert_eq!(cf_sni_for_host("worker.example.dev"), None);
+        assert_eq!(cf_sni_for_host("kws.example.com"), None);
+        assert_eq!(cf_sni_for_host("kwsabc.example.com"), None);
+        assert_eq!(cf_sni_for_host("kws2.localhost"), None);
     }
 }

@@ -762,6 +762,17 @@ pub async fn ws_connect_once(
     ws_connect_once_full(dial_addr, domain, path, timeout, None, secure, WsDialProfile::Standard).await
 }
 
+pub async fn ws_connect_once_with_sni(
+    dial_addr: &str,
+    domain: &str,
+    path: &str,
+    timeout: Duration,
+    sni: Option<&str>,
+    secure: bool,
+) -> Result<RawWebSocket, WsError> {
+    ws_connect_once_full(dial_addr, domain, path, timeout, sni, secure, WsDialProfile::Standard).await
+}
+
 #[cfg(test)]
 pub(crate) async fn ws_connect_profile(
     dial_addr: &str,
@@ -1259,5 +1270,141 @@ pub(crate) mod tests {
             )
         }).await;
         assert!(result.is_err(), "non-empty Sec-WebSocket-Extensions must be rejected");
+    }
+
+    #[tokio::test]
+    async fn cf_sni_split_sends_base_domain_sni_verifies_cert_and_preserves_kws_http_host() {
+        let cert = rcgen::generate_simple_self_signed(vec!["cf-zone.example".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut trusted_roots = RootCertStore::empty();
+        trusted_roots.add(cert_der).unwrap();
+        let trusted_client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(trusted_roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<(Option<String>, String)>();
+        let srv_cfg = server_cfg.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let start = tokio_rustls::LazyConfigAcceptor::new(
+                rustls::server::Acceptor::default(),
+                tcp,
+            )
+            .await
+            .unwrap();
+            let observed_sni = start.client_hello().server_name().map(str::to_owned);
+            let mut tls = start.into_stream(srv_cfg).await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = tls.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let host_hdr = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Host: ").map(|v| v.trim().to_string()))
+                .unwrap_or_default();
+            let key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                .unwrap();
+            let accept = expected_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            let _ = tx.send((observed_sni, host_hdr));
+
+            // Echo one unmasked binary frame back to confirm live tunnel.
+            let mut hdr = [0u8; 2];
+            tls.read_exact(&mut hdr).await.unwrap();
+            let len = (hdr[1] & 0x7f) as usize;
+            let mut mask = [0u8; 4];
+            tls.read_exact(&mut mask).await.unwrap();
+            let mut payload = vec![0u8; len];
+            tls.read_exact(&mut payload).await.unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            tls.write_all(&build_frame(OP_BINARY, &payload, false))
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        struct FixtureGuard;
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                *LOOPBACK_FIXTURE.lock() = None;
+            }
+        }
+        *LOOPBACK_FIXTURE.lock() = Some((addr.port(), trusted_client_cfg.clone()));
+        let _guard = FixtureGuard;
+
+        let ws = ws_connect_once_with_sni(
+            "127.0.0.1",
+            "kws203.cf-zone.example",
+            "/apiws",
+            Duration::from_secs(3),
+            Some("cf-zone.example"),
+            true,
+        )
+        .await
+        .expect("verified base-domain SNI + kws203 HTTP Host upgrade must succeed");
+
+        ws.send(b"cdn203-ok").await.unwrap();
+        let echoed = ws.recv().await.unwrap();
+        assert_eq!(echoed, b"cdn203-ok");
+        let (observed_sni, host_hdr) = rx.await.unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            observed_sni.as_deref(),
+            Some("cf-zone.example"),
+            "TLS ClientHello SNI must be the base domain without kws203"
+        );
+        assert_eq!(
+            host_hdr, "kws203.cf-zone.example",
+            "HTTP Host header inside TLS must preserve kws203.<base-domain>"
+        );
+
+        // Hostname mismatch / untrusted certificate MUST still be rejected with WsError::Tls.
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv_cfg2 = server_cfg.clone();
+        let server2 = tokio::spawn(async move {
+            let (tcp, _) = listener2.accept().await.unwrap();
+            let _ = TlsAcceptor::from(srv_cfg2).accept(tcp).await;
+        });
+        *LOOPBACK_FIXTURE.lock() = Some((addr2.port(), trusted_client_cfg));
+        let err = ws_connect_once_with_sni(
+            "127.0.0.1",
+            "kws203.other-zone.example",
+            "/apiws",
+            Duration::from_secs(3),
+            Some("other-zone.example"),
+            true,
+        )
+        .await
+        .err()
+        .expect("mismatched SNI certificate must be rejected");
+        let _ = server2.await;
+        assert!(
+            matches!(err, WsError::Tls(_)),
+            "expected WsError::Tls for mismatched cert, got {err:?}"
+        );
     }
 }

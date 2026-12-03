@@ -2999,6 +2999,57 @@ mod route_policy_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires public Cloudflare fallback connectivity for DC 2 and CDN DC 203"]
+    async fn cloudflare_dc2_and_dc203_sni_split_probe() {
+        init_logging(true);
+        let domains = std::env::var("TGWS_CF_PROBE_DOMAIN")
+            .ok()
+            .map(|domain| configured_user_domains(&domain))
+            .unwrap_or_else(default_cfproxy_domains);
+        let mut dc2_fps: Option<Vec<u64>> = None;
+        let mut dc203_fps: Option<Vec<u64>> = None;
+        for (index, base_domain) in domains.iter().take(2).enumerate() {
+            for dc in [2i16, 203i16] {
+                let host = format!("kws{dc}.{base_domain}");
+                let result = trace::SESSION
+                    .scope(trace::Session::new(203, (index * 2 + usize::from(dc == 203) + 1) as u64), async {
+                        trace::set_route(Route::CfWss);
+                        tokio::time::timeout(Duration::from_secs(16), async {
+                            let ws = cf_connect_domain(&host, WS_PATH, true)
+                                .await
+                                .map_err(|error| error.compact())?;
+                            let (init, mut up, mut down) = relay_init([0xdd; 4], dc);
+                            ws.send(&init).await.map_err(|e| format!("init {}", e.compact()))?;
+                            let (mut request, nonce) = request_pq();
+                            up.xor(&mut request);
+                            ws.send(&request).await.map_err(|e| format!("send {}", e.compact()))?;
+                            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                            let reply = read_full_intermediate_frame_ws(&ws, &mut down, deadline).await?;
+                            parse_res_pq_fingerprints(&reply, &nonce, true)
+                                .ok_or_else(|| format!("invalid_resPQ bytes={}", reply.len()))
+                        })
+                        .await
+                    })
+                    .await;
+                println!("cf_sni_split candidate={index} dc={dc} result={result:?}");
+                if let Ok(Ok(fps)) = result {
+                    if dc == 2 && dc2_fps.is_none() {
+                        dc2_fps = Some(fps);
+                    } else if dc == 203 && dc203_fps.is_none() {
+                        dc203_fps = Some(fps);
+                    }
+                }
+            }
+        }
+        let dc2 = dc2_fps.expect("DC 2 via CF base-domain SNI did not return validated resPQ");
+        let dc203 = dc203_fps.expect("CDN DC 203 via CF base-domain SNI did not return validated resPQ");
+        assert_ne!(
+            dc2, dc203,
+            "CDN DC 203 must return CDN RSA fingerprints distinct from DC 2 master fingerprints"
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "compares public Cloudflare TLS and MTProto on the device under test"]
     async fn cloudflare_client_hello_comparison() {
         init_logging(true);
