@@ -540,11 +540,15 @@ impl Manager {
             }
         } else if direct_degraded && net_kind != crate::trace::NetworkKind::Wifi {
             // Even for a newly contacted DC or media role on a cellular network where
-            // DirectWss is already known failing, try a proven healthy CF domain first.
-            if let Some(cf_idx) = candidates.iter().position(|candidate| {
-                candidate.kind == Route::CfWss && self.has_healthy_cf_domain(scope.epoch, candidate)
+            // DirectWss is already known failing, try a proven healthy Worker or CF
+            // fallback first (preserving configured Worker -> CF precedence).
+            if let Some(fallback_idx) = candidates.iter().position(|candidate| {
+                (candidate.kind == Route::WorkerWss
+                    && self.has_healthy_worker_host(scope.epoch, candidate))
+                    || (candidate.kind == Route::CfWss
+                        && self.has_healthy_cf_domain(scope.epoch, candidate))
             }) {
-                candidates[..=cf_idx].rotate_right(1);
+                candidates[..=fallback_idx].rotate_right(1);
             }
         }
     }
@@ -653,6 +657,17 @@ impl Manager {
         })
     }
 
+    fn has_healthy_worker_host(&self, epoch: u64, candidate: &Candidate) -> bool {
+        self.health.iter().any(|((scope, seen), state)| {
+            scope.epoch == epoch
+                && seen.kind == Route::WorkerWss
+                && seen.host.eq_ignore_ascii_case(&candidate.host)
+                && seen.secure == candidate.secure
+                && state.response
+                && !state.probation
+        })
+    }
+
     fn direct_is_degraded(&self, epoch: u64, now: Instant) -> bool {
         if self.has_healthy_route(epoch, Route::DirectWss) {
             return false;
@@ -667,7 +682,12 @@ impl Manager {
                 }
             }
         }
-        cooling && total_failures >= u32::from(self.policy.failures_before_cooldown)
+        // All default DirectWss DCs (2, -2, 4, -4) share 149.154.167.220:443.
+        // Once >= 2 DirectWss failures occur in the current epoch with 0 healthy
+        // DirectWss routes (whether on one DC or across DC 2 + DC 4), treat DirectWss
+        // as degraded so newly contacted scopes stop burning repeated 5s timeouts.
+        (cooling || total_failures >= u32::from(self.policy.failures_before_cooldown))
+            && total_failures >= u32::from(self.policy.failures_before_cooldown)
     }
 
     fn breaker_key(scope: Scope, candidate: &Candidate) -> BreakerKey {
@@ -3476,5 +3496,59 @@ mod tests {
         );
         assert!(routes.family.len() <= MAX_BREAKERS);
         assert!(routes.cooldown_tombstones.len() <= MAX_COOLDOWN_TOMBSTONES);
+    }
+
+    #[test]
+    fn lte_direct_degraded_after_two_cross_dc_failures_promotes_healthy_cf_and_worker() {
+        let now = Instant::now();
+        let lte_epoch = (130u64 << 3) | 2;
+        let wifi_epoch = (131u64 << 3) | 1;
+        let dc2_main = Scope { epoch: lte_epoch, dc: DcKey::new(2, false, false) };
+        let dc4_main = Scope { epoch: lte_epoch, dc: DcKey::new(4, false, false) };
+        let dc4_media = Scope { epoch: lte_epoch, dc: DcKey::new(4, true, false) };
+        let wifi_dc4_media = Scope { epoch: wifi_epoch, dc: DcKey::new(4, true, false) };
+
+        let direct2 = route(Route::DirectWss, "kws2.web.telegram.org");
+        let direct4 = route(Route::DirectWss, "kws4.web.telegram.org");
+        let direct4m = route(Route::DirectWss, "kws4-1.web.telegram.org");
+        let cf2 = Candidate::new(Route::CfWss, "kws2.edge.co.uk".into(), "edge.co.uk".into(), true);
+        let cf4m = Candidate::new(Route::CfWss, "kws4.edge.co.uk".into(), "edge.co.uk".into(), true);
+        let worker2 = Candidate::new(Route::WorkerWss, "w.example.dev".into(), "149.154.167.51".into(), true);
+        let worker4m = Candidate::new(Route::WorkerWss, "w.example.dev".into(), "149.154.167.91".into(), true);
+
+        let mut routes = manager();
+        // Single DirectWss failure on DC 2 is NOT yet degraded.
+        let _ = routes.start(dc2_main, &direct2, now).unwrap();
+        routes.record(dc2_main, &direct2, Evidence::DialFailure, None, now);
+        assert!(!routes.direct_is_degraded(lte_epoch, now));
+
+        // Second DirectWss failure on DC 4 (same shared IP) immediately marks DirectWss degraded.
+        let _ = routes.start(dc4_main, &direct4, now).unwrap();
+        routes.record(dc4_main, &direct4, Evidence::DialFailure, None, now);
+        assert!(routes.direct_is_degraded(lte_epoch, now));
+
+        // Proven healthy CfWss443 on DC 2 immediately promotes CfWss443 for untouched DC -4 media on LTE.
+        let _ = routes.start(dc2_main, &cf2, now).unwrap();
+        routes.record(dc2_main, &cf2, Evidence::ProtocolResponse, None, now);
+        let mut cands_cf = vec![direct4m.clone(), cf4m.clone()];
+        routes.order(dc4_media, &mut cands_cf, now, true);
+        assert_eq!(cands_cf[0], cf4m);
+
+        // Proven healthy WorkerWss443 also promotes ahead of degraded DirectWss on LTE.
+        let _ = routes.start(dc2_main, &worker2, now).unwrap();
+        routes.record(dc2_main, &worker2, Evidence::ProtocolResponse, None, now);
+        let mut cands_worker = vec![direct4m.clone(), worker4m.clone(), cf4m.clone()];
+        routes.order(dc4_media, &mut cands_worker, now, true);
+        assert_eq!(cands_worker[0], worker4m);
+
+        // Manual mode keeps configured order intact.
+        let mut manual = vec![direct4m.clone(), worker4m.clone(), cf4m.clone()];
+        routes.order(dc4_media, &mut manual, now, false);
+        assert_eq!(manual[0], direct4m);
+
+        // New Wi-Fi epoch starts clean with DirectWss first.
+        let mut wifi_cands = vec![direct4m.clone(), worker4m, cf4m];
+        routes.order(wifi_dc4_media, &mut wifi_cands, now + Duration::from_secs(1), true);
+        assert_eq!(wifi_cands[0], direct4m);
     }
 }

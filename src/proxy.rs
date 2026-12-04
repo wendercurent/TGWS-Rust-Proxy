@@ -1202,6 +1202,7 @@ async fn connect_tcp_candidate(dst: &str) -> Result<TcpStream, WsError> {
     };
     trace::event("tcp_connect", format_args!("outcome=connected port={port}"));
     let _ = remote.set_nodelay(true);
+    crate::ws::apply_tcp_keepalive(&remote);
     Ok(remote)
 }
 
