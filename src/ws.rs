@@ -74,6 +74,9 @@ static TLS_CONFIG_FRONTING: Lazy<Arc<ClientConfig>> = Lazy::new(|| TLS_CONFIG.cl
 pub(crate) static LOOPBACK_FIXTURE: parking_lot::Mutex<Option<(u16, Arc<ClientConfig>)>> =
     parking_lot::const_mutex(None);
 
+#[cfg(test)]
+pub(crate) static LOOPBACK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 // ---------------------------------------------------------------------------
 // WsHandshakeError
 // ---------------------------------------------------------------------------
@@ -1274,6 +1277,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cf_sni_split_sends_base_domain_sni_verifies_cert_and_preserves_kws_http_host() {
+        let _loopback_lock = LOOPBACK_TEST_LOCK.lock().await;
         let cert = rcgen::generate_simple_self_signed(vec!["cf-zone.example".to_string()]).unwrap();
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
         let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();

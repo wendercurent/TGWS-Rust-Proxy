@@ -4428,8 +4428,7 @@ mod route_policy_tests {
     async fn eight_parallel_cdn_dc203_download_streams_succeed_on_single_cf_domain() {
         use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
-        static PARALLEL_CF_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
-        let _lock = PARALLEL_CF_LOCK.lock();
+        let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
 
         let base_domain = "cf-cdn-burst.co.uk";
         let cf_host = format!("kws203.{base_domain}");
