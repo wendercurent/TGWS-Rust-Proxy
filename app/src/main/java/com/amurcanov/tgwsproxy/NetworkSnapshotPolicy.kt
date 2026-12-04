@@ -14,6 +14,37 @@ internal sealed class NetworkTransition {
 }
 
 internal object NetworkSnapshotPolicy {
+    /**
+     * Canonicalizes LinkProperties addresses and DNS servers so benign Android LTE
+     * jitter (reordered DNS servers, link-local fe80:: / 169.254.x.x entries, or
+     * LinkAddress flag suffixes) does not trigger spurious network-epoch bumps that
+     * wipe learned Rust route health and DNS caches.
+     */
+    fun normalizeLinks(
+        linkAddresses: Collection<String>,
+        dnsServers: Collection<String>,
+    ): Pair<List<String>, List<String>> {
+        val normalizedAddrs = linkAddresses
+            .asSequence()
+            .map { it.trim().substringBefore(' ') }
+            .filter { addr ->
+                addr.isNotEmpty() &&
+                    !addr.startsWith("fe80:", ignoreCase = true) &&
+                    !addr.startsWith("169.254.")
+            }
+            .distinct()
+            .sorted()
+            .toList()
+        val normalizedDns = dnsServers
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+            .toList()
+        return normalizedAddrs to normalizedDns
+    }
+
     fun isNetworkAvailable(snapshot: NetworkSnapshot): Boolean {
         return snapshot.networkHandle != null && (snapshot.hasInternet || snapshot.validated)
     }

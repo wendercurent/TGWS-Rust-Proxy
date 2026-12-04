@@ -41,8 +41,8 @@ class ProxyService : Service() {
         runCatching { Settings.Global.getInt(contentResolver, "boot_count", -1) }.getOrDefault(-1)
     }
     private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = scheduleNetworkSnapshot()
-        override fun onLost(network: Network) = scheduleNetworkSnapshot()
+        override fun onAvailable(network: Network) = scheduleImmediateNetworkSnapshot()
+        override fun onLost(network: Network) = scheduleImmediateNetworkSnapshot()
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
             scheduleNetworkSnapshot()
 
@@ -185,6 +185,11 @@ class ProxyService : Service() {
         networkHandler.postDelayed(networkSnapshot, NETWORK_SNAPSHOT_DELAY_MS)
     }
 
+    private fun scheduleImmediateNetworkSnapshot() {
+        networkHandler.removeCallbacks(networkSnapshot)
+        networkHandler.post(networkSnapshot)
+    }
+
     private fun reportDefaultNetwork() {
         if (destroyed || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val active = connectivity.activeNetwork
@@ -199,8 +204,10 @@ class ProxyService : Service() {
         val validated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         val hasInternet = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
         val links = connectivity.getLinkProperties(active)?.let {
-            it.linkAddresses.map { address -> address.toString() }.sorted() to
-                it.dnsServers.map { address -> address.hostAddress.orEmpty() }
+            NetworkSnapshotPolicy.normalizeLinks(
+                linkAddresses = it.linkAddresses.map { address -> address.toString() },
+                dnsServers = it.dnsServers.map { address -> address.hostAddress.orEmpty() },
+            )
         }
         val snapshot = NetworkSnapshot(
             networkHandle = active?.networkHandle,
@@ -332,6 +339,7 @@ class ProxyService : Service() {
                             _connectionState.value = ProxyConnectionState.LISTENING
                             _startupInProgress.value = false
                             updateNotification(getString(R.string.status_listening), force = true)
+                            scheduleImmediateNetworkSnapshot()
                             Log.i(TAG, "Proxy ready: listening on port $port")
                         }
                     }
