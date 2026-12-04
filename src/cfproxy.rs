@@ -660,6 +660,13 @@ impl DnsRecoveryState {
             .map(|(ip, _)| ip.clone())
     }
 
+    /// Drops a cached IP for `(epoch, domain)` immediately when dialing that IP
+    /// fails with a TCP/TLS/timeout error, preventing 300s stickiness to a dead
+    /// or carrier-blackholed edge IP on mobile networks.
+    pub(crate) fn invalidate_cached_ip(&mut self, epoch: u64, domain: &str) {
+        self.positive.remove(&(epoch, domain.to_ascii_lowercase()));
+    }
+
     pub(crate) fn begin_lookup(
         &mut self,
         epoch: u64,
@@ -838,13 +845,43 @@ impl DnsRecoveryState {
 static DNS_STATE: Lazy<parking_lot::Mutex<DnsRecoveryState>> =
     Lazy::new(|| parking_lot::Mutex::new(DnsRecoveryState::default()));
 
-static DOH_CLIENT: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
+/// Epoch-fenced DoH HTTP client. Recreated whenever `network_epoch` advances so
+/// idle keep-alive sockets from a previous interface (e.g. Wi-Fi -> LTE) are
+/// dropped immediately instead of hanging DoH fallbacks.
+static DOH_CLIENT_BY_EPOCH: Lazy<parking_lot::Mutex<(u64, Option<reqwest::Client>)>> =
+    Lazy::new(|| parking_lot::Mutex::new((u64::MAX, None)));
+
+fn build_doh_client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
         .pool_max_idle_per_host(2)
         .build()
         .ok()
-});
+}
+
+fn doh_client_for_epoch(epoch: u64) -> Option<reqwest::Client> {
+    let mut guard = DOH_CLIENT_BY_EPOCH.lock();
+    if guard.0 != epoch || guard.1.is_none() {
+        guard.0 = epoch;
+        guard.1 = build_doh_client();
+    }
+    guard.1.clone()
+}
+
+fn reset_doh_client_if_stale(epoch: Option<u64>) {
+    let mut guard = DOH_CLIENT_BY_EPOCH.lock();
+    match epoch {
+        None => {
+            guard.0 = u64::MAX;
+            guard.1 = None;
+        }
+        Some(new_epoch) if guard.0 != new_epoch => {
+            guard.0 = u64::MAX;
+            guard.1 = None;
+        }
+        Some(_) => {}
+    }
+}
 
 struct DnsProbeGuard {
     epoch: u64,
@@ -870,10 +907,12 @@ impl Drop for DnsProbeGuard {
 
 pub fn clear_dns_state() {
     DNS_STATE.lock().clear();
+    reset_doh_client_if_stale(None);
 }
 
 pub fn prune_dns_state(epoch: u64) {
     DNS_STATE.lock().prune(epoch, Instant::now());
+    reset_doh_client_if_stale(Some(epoch));
 }
 
 #[cfg(test)]
@@ -949,12 +988,14 @@ pub(crate) const DOH_ENDPOINTS: [&str; 4] = [
     "https://dns.google/resolve",
 ];
 
-pub(crate) async fn query_doh_endpoint(
+async fn query_doh_record(
     client: &reqwest::Client,
     endpoint: &str,
     domain: &str,
+    rr_type: &str,
+    expected_code: i32,
 ) -> Result<String, DnsErrorKind> {
-    let full = format!("{endpoint}?name={domain}&type=A");
+    let full = format!("{endpoint}?name={domain}&type={rr_type}");
     match client
         .get(&full)
         .header("Accept", "application/dns-json")
@@ -976,7 +1017,7 @@ pub(crate) async fn query_doh_endpoint(
                 return Err(DnsErrorKind::DohFallback);
             }
             for ans in r.answer {
-                if ans.type_ == 1
+                if ans.type_ == expected_code
                     && ans
                         .data
                         .parse::<std::net::IpAddr>()
@@ -993,6 +1034,20 @@ pub(crate) async fn query_doh_endpoint(
     }
 }
 
+pub(crate) async fn query_doh_endpoint(
+    client: &reqwest::Client,
+    endpoint: &str,
+    domain: &str,
+) -> Result<String, DnsErrorKind> {
+    match query_doh_record(client, endpoint, domain, "A", 1).await {
+        Ok(ip) => Ok(ip),
+        Err(DnsErrorKind::NoPublicIp) => {
+            query_doh_record(client, endpoint, domain, "AAAA", 28).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 async fn resolve_doh_classified(domain: &str) -> Result<String, DnsErrorKind> {
     let epoch = crate::trace::network();
     let now = Instant::now();
@@ -1000,7 +1055,7 @@ async fn resolve_doh_classified(domain: &str) -> Result<String, DnsErrorKind> {
         return Ok(ip);
     }
 
-    let Some(client) = DOH_CLIENT.as_ref().cloned() else {
+    let Some(client) = doh_client_for_epoch(epoch) else {
         return Err(DnsErrorKind::DohFallback);
     };
 
@@ -1061,6 +1116,10 @@ async fn resolve_doh_classified(domain: &str) -> Result<String, DnsErrorKind> {
     let mut timed_out = false;
     loop {
         tokio::select! {
+            _ = crate::trace::network_changed(epoch) => {
+                timed_out = true;
+                break;
+            }
             _ = &mut deadline => {
                 timed_out = true;
                 break;
@@ -1139,7 +1198,14 @@ pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result
         }
         DnsLookupDecision::CachedIp => {
             if let Some(ip) = cached_ip {
-                return ws_connect_once_with_sni(&ip, domain, path, timeout, sni, secure).await;
+                let res = ws_connect_once_with_sni(&ip, domain, path, timeout, sni, secure).await;
+                if matches!(
+                    res,
+                    Err(WsError::Tcp(_) | WsError::Tls(_) | WsError::Timeout | WsError::Io(_))
+                ) {
+                    DNS_STATE.lock().invalidate_cached_ip(epoch, domain);
+                }
+                return res;
             }
         }
         DnsLookupDecision::Proceed { probe } => {
@@ -1150,7 +1216,14 @@ pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result
                     match resolve_doh_classified(domain).await {
                         Ok(ip) => {
                             guard.disarm();
-                            return ws_connect_once_with_sni(&ip, domain, path, timeout, sni, secure).await;
+                            let res = ws_connect_once_with_sni(&ip, domain, path, timeout, sni, secure).await;
+                            if matches!(
+                                res,
+                                Err(WsError::Tcp(_) | WsError::Tls(_) | WsError::Timeout | WsError::Io(_))
+                            ) {
+                                DNS_STATE.lock().invalidate_cached_ip(epoch, domain);
+                            }
+                            return res;
                         }
                         Err(doh_kind) => {
                             guard.disarm();
@@ -1671,5 +1744,72 @@ mod rate_limit_tests {
         assert_eq!(cf_sni_for_host("kws.example.com"), None);
         assert_eq!(cf_sni_for_host("kwsabc.example.com"), None);
         assert_eq!(cf_sni_for_host("kws2.localhost"), None);
+    }
+
+    #[test]
+    fn cached_ip_is_invalidated_immediately_and_doh_client_rotates_on_epoch_change() {
+        let mut dns = DnsRecoveryState::default();
+        let wifi = (90u64 << 3) | 1;
+        let lte = (91u64 << 3) | 2;
+        let now = Instant::now();
+
+        dns.record_success(wifi, "kws2.edge.co.uk", Some("104.16.1.1"), now);
+        assert_eq!(
+            dns.begin_lookup(wifi, "kws2.edge.co.uk", now),
+            (DnsLookupDecision::CachedIp, Some("104.16.1.1".into()))
+        );
+        // After a TCP/TLS dial failure against the cached IP, invalidation clears it immediately.
+        dns.invalidate_cached_ip(wifi, "kws2.edge.co.uk");
+        assert_eq!(
+            dns.begin_lookup(wifi, "kws2.edge.co.uk", now),
+            (DnsLookupDecision::Proceed { probe: DnsProbeKind::None }, None)
+        );
+
+        // Epoch rotation clears cached IP and rotates DOH_CLIENT_BY_EPOCH.
+        dns.record_success(wifi, "kws2.edge.co.uk", Some("104.16.1.2"), now);
+        let _c1 = doh_client_for_epoch(wifi).expect("wifi DoH client");
+        assert_eq!(DOH_CLIENT_BY_EPOCH.lock().0, wifi);
+        prune_dns_state(lte);
+        assert_eq!(DOH_CLIENT_BY_EPOCH.lock().0, u64::MAX);
+        let _c2 = doh_client_for_epoch(lte).expect("lte DoH client");
+        assert_eq!(DOH_CLIENT_BY_EPOCH.lock().0, lte);
+        dns.prune(lte, now);
+        assert_eq!(dns.cached_ip(wifi, "kws2.edge.co.uk", now), None);
+    }
+
+    #[tokio::test]
+    async fn doh_falls_back_to_aaaa_ipv6_when_a_record_is_absent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("type=AAAA") {
+                    r#"{"Status":0,"Answer":[{"type":28,"data":"2606:4700::1111"}]}"#
+                } else {
+                    r#"{"Status":0,"Answer":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = build_doh_client().unwrap();
+        let endpoint = format!("http://{addr}/dns-query");
+        let resolved = query_doh_endpoint(&client, &endpoint, "kws2.ipv6-only.example")
+            .await
+            .expect("AAAA fallback must resolve public IPv6");
+        assert_eq!(resolved, "2606:4700::1111");
+        server.await.unwrap();
     }
 }
