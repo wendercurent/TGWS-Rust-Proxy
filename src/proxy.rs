@@ -4759,6 +4759,408 @@ mod route_policy_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn parallel_load_1_2_4_8_16_clients_measures_ttfb_throughput_and_zero_leaks() {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+        let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
+        let base_domain = "cf-load-bench.co.uk";
+        let cert = rcgen::generate_simple_self_signed(vec![base_domain.to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 17) % 251) as u8).collect();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_payload = Arc::new(payload.clone());
+        let srv_cfg = server_cfg.clone();
+        let server_cancel = CancellationToken::new();
+        let srv_cancel = server_cancel.clone();
+        let ws_server = tokio::spawn(async move {
+            loop {
+                let tcp = tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    acc = listener.accept() => match acc {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                let cfg = srv_cfg.clone();
+                let body = srv_payload.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let Ok(start) = tokio_rustls::LazyConfigAcceptor::new(
+                        rustls::server::Acceptor::default(),
+                        tcp,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    if start.client_hello().server_name() != Some(base_domain) {
+                        return;
+                    }
+                    let Ok(mut tls) = start.into_stream(cfg).await else { return };
+                    let mut req_buf = [0u8; 2048];
+                    let Ok(n) = tls.read(&mut req_buf).await else { return };
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let Some(key) = req
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                    else {
+                        return;
+                    };
+                    let accept = crate::ws::expected_ws_accept(&key);
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+                    );
+                    if tls.write_all(resp.as_bytes()).await.is_err() || tls.flush().await.is_err() {
+                        return;
+                    }
+                    let mut hdr = [0u8; 2];
+                    if tls.read_exact(&mut hdr).await.is_err() { return; }
+                    let len7 = (hdr[1] & 0x7f) as usize;
+                    let frame_len = if len7 == 126 {
+                        let mut b = [0u8; 2];
+                        if tls.read_exact(&mut b).await.is_err() { return; }
+                        u16::from_be_bytes(b) as usize
+                    } else {
+                        len7
+                    };
+                    let mut mask = [0u8; 4];
+                    if tls.read_exact(&mut mask).await.is_err() { return; }
+                    let mut init = vec![0u8; frame_len];
+                    if tls.read_exact(&mut init).await.is_err() { return; }
+                    for (i, b) in init.iter_mut().enumerate() {
+                        *b ^= mask[i % 4];
+                    }
+                    if init.len() < 64 { return; }
+                    let mut rev = [0u8; 48];
+                    for i in 0..48 {
+                        rev[i] = init[8 + 47 - i];
+                    }
+                    let mut enc = new_aes_ctr(&rev[..32], &rev[32..]);
+                    for part in body.chunks(32 * 1024) {
+                        let mut frame = Vec::with_capacity(4 + part.len());
+                        frame.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                        frame.extend_from_slice(part);
+                        enc.xor(&mut frame);
+                        if tls.write_all(&build_frame(OP_BINARY, &frame, false)).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tls.write_all(&build_frame(OP_CLOSE, &[], false)).await;
+                    let _ = tls.flush().await;
+                });
+            }
+        });
+
+        let prev_dc_opt = DC_OPT.read().clone();
+        let prev_cf = CFPROXY_ENABLED.swap(true, Ordering::Relaxed);
+        let prev_tcp = TCP_FALLBACK_ENABLED.swap(false, Ordering::Relaxed);
+        let prev_workers = CF_WORKER_DOMAINS.read().clone();
+        let prev_domains = crate::balancer::BALANCER.read().get_domains_for_dc(2);
+        let epoch = trace::change_network(2, 99810, true); // Simulated LTE epoch
+        *DC_OPT.write() = HashMap::new();
+        *CF_WORKER_DOMAINS.write() = Vec::new();
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&[base_domain.to_string()]);
+        for dc in [1, 2, 4, 5, 203] {
+            crate::cfproxy::seed_dns_cache_for_test(
+                epoch,
+                &format!("kws{dc}.{base_domain}"),
+                "127.0.0.1",
+            );
+        }
+        *crate::ws::LOOPBACK_FIXTURE.lock() = Some((addr.port(), client_cfg));
+
+        struct Restore {
+            dc_opt: HashMap<i32, String>,
+            cf: bool,
+            tcp: bool,
+            workers: Vec<String>,
+            domains: Vec<String>,
+            srv_cancel: CancellationToken,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.srv_cancel.cancel();
+                *crate::ws::LOOPBACK_FIXTURE.lock() = None;
+                *DC_OPT.write() = std::mem::take(&mut self.dc_opt);
+                CFPROXY_ENABLED.store(self.cf, Ordering::Relaxed);
+                TCP_FALLBACK_ENABLED.store(self.tcp, Ordering::Relaxed);
+                *CF_WORKER_DOMAINS.write() = std::mem::take(&mut self.workers);
+                crate::balancer::BALANCER
+                    .write()
+                    .update_domains_list(&self.domains);
+            }
+        }
+        let _restore = Restore {
+            dc_opt: prev_dc_opt,
+            cf: prev_cf,
+            tcp: prev_tcp,
+            workers: prev_workers,
+            domains: prev_domains,
+            srv_cancel: server_cancel,
+        };
+
+        let secret = [0x66u8; 16];
+        let cancel = CancellationToken::new();
+        let pools = Arc::new(ProxyPools::new(cancel.clone()));
+        let dcs: [i16; 6] = [1, 2, -2, 4, -4, 203];
+
+        for concurrency in [1usize, 2, 4, 8, 16] {
+            let wave_start = Instant::now();
+            let mut tasks = tokio::task::JoinSet::new();
+            for i in 0..concurrency {
+                let pools = Arc::clone(&pools);
+                let cancel = cancel.clone();
+                let dc = dcs[i % dcs.len()];
+                let expected = payload.clone();
+                tasks.spawn(async move {
+                    let started = Instant::now();
+                    let (mut client, proxy) = tokio::io::duplex(64 * 1024);
+                    let (p_read, p_write) = tokio::io::split(proxy);
+                    let serve = tokio::spawn(trace::SESSION.scope(
+                        trace::Session::new(8800 + concurrency as u64, i as u64 + 1),
+                        async move {
+                            serve_core(
+                                &pools,
+                                p_read,
+                                p_write,
+                                format!("load-{concurrency}-{i}"),
+                                secret.to_vec(),
+                                cancel,
+                            )
+                            .await;
+                        },
+                    ));
+
+                    let init = client_init(&secret, dc);
+                    let reversed: Vec<u8> = init[8..56].iter().rev().copied().collect();
+                    let down_key = Sha256::digest([&reversed[..32], secret.as_slice()].concat());
+                    let mut down_dec = new_aes_ctr(&down_key, &reversed[32..]);
+                    client.write_all(&init).await.unwrap();
+                    let mut req = [0x22u8; 32];
+                    let (_, mut up_enc, _) = decode_client_init(&init, &secret, false).unwrap();
+                    up_enc.xor(&mut req);
+                    client.write_all(&req).await.unwrap();
+
+                    let mut first_buf = [0u8; 16];
+                    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut first_buf))
+                        .await
+                        .expect("first byte timeout")
+                        .unwrap();
+                    let ttfb_ms = started.elapsed().as_millis() as u64;
+                    let mut raw = Vec::with_capacity(expected.len() + 32);
+                    raw.extend_from_slice(&first_buf);
+                    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut raw))
+                        .await
+                        .expect("stream completion timeout")
+                        .unwrap();
+                    down_dec.xor(&mut raw);
+                    serve.await.unwrap();
+
+                    let mut assembled = Vec::with_capacity(expected.len());
+                    let mut pos = 0usize;
+                    while pos + 4 <= raw.len() {
+                        let len = LittleEndian::read_u32(&raw[pos..pos + 4]) as usize;
+                        pos += 4;
+                        assert!(pos + len <= raw.len());
+                        assembled.extend_from_slice(&raw[pos..pos + len]);
+                        pos += len;
+                    }
+                    assert_eq!(assembled, expected);
+                    ttfb_ms
+                });
+            }
+            let mut ttfbs = Vec::with_capacity(concurrency);
+            while let Some(res) = tasks.join_next().await {
+                ttfbs.push(res.unwrap());
+            }
+            ttfbs.sort_unstable();
+            let elapsed_s = wave_start.elapsed().as_secs_f64().max(0.001);
+            let total_mib = (concurrency * payload.len()) as f64 / (1024.0 * 1024.0);
+            println!(
+                "load_wave concurrency={concurrency} ok={}/{} ttfb_p50_ms={} ttfb_max_ms={} throughput_mibs={:.2}",
+                ttfbs.len(),
+                concurrency,
+                ttfbs[ttfbs.len() / 2],
+                ttfbs.last().copied().unwrap_or(0),
+                total_mib / elapsed_s,
+            );
+            assert_eq!(ttfbs.len(), concurrency);
+        }
+        drop(_restore);
+        let _ = ws_server.await;
+    }
+
+    #[tokio::test]
+    async fn wifi_to_lte_to_wifi_handover_drops_old_sockets_and_recovers_cleanly() {
+        let cancel = CancellationToken::new();
+        let pools = Arc::new(ProxyPools::new(cancel.clone()));
+
+        // 1. Seed Wi-Fi epoch 1 with an idle pooled WS socket and an active slow-server relay.
+        let wifi1 = trace::change_network(1, 77001, true);
+        let (mut pooled_ws, _pooled_peer) = crate::ws::tests::loopback_ws().await;
+        pooled_ws.network = wifi1;
+        let slot = DcSlot { dc: 2, is_media: 0 };
+        {
+            let st = pools.ws.get_slot(slot).await;
+            st.queue.lock().await.push_back(PoolEntry {
+                ws: pooled_ws,
+                created: now_monotonic(),
+            });
+        }
+        assert_eq!(pools.ws.idle_count().await, 1);
+
+        let (active_ws, _stalled_upstream) = crate::ws::tests::loopback_ws().await;
+        let (_client, proxy) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let handover_fut = trace::network_handover();
+        let session_cancel = cancel.child_token();
+        let relay_cancel = session_cancel.clone();
+        let active_relay = tokio::spawn(async move {
+            let started = Instant::now();
+            let reason = tokio::select! {
+                biased;
+                _ = handover_fut => "network_handover",
+                _ = bridge_ws_detailed(
+                    read, write, active_ws, "wifi-active".into(), 2, false, None,
+                    cipher(), cipher(), cipher(), cipher(), relay_cancel, None, |_| {},
+                ) => "bridge_finished",
+            };
+            (reason, started.elapsed())
+        });
+        tokio::task::yield_now().await;
+
+        // 2. Handover Wi-Fi -> LTE (replaced = true) + evict stale pool sockets.
+        let handover_started = Instant::now();
+        let lte_epoch = trace::change_network(2, 77002, true);
+        pools.ws.evict_stale_epoch(lte_epoch).await;
+        let (end_reason, _) = tokio::time::timeout(Duration::from_millis(500), active_relay)
+            .await
+            .expect("stalled Wi-Fi relay must abort promptly on LTE handover")
+            .unwrap();
+        let teardown_ms = handover_started.elapsed().as_millis();
+        assert_eq!(end_reason, "network_handover");
+        assert_eq!(
+            pools.ws.idle_count().await,
+            0,
+            "old Wi-Fi pooled socket must be evicted and never reused on LTE"
+        );
+        assert!(
+            pools.ws.get(2, false, Some("loopback")).await.is_none(),
+            "pool checkout on LTE must miss after Wi-Fi eviction"
+        );
+
+        // 3. Handover LTE -> Wi-Fi 2 and confirm fresh epoch relays cleanly without residue.
+        let wifi2 = trace::change_network(1, 77003, true);
+        pools.ws.evict_stale_epoch(wifi2).await;
+        let (mut fresh_ws, mut fresh_upstream) = crate::ws::tests::loopback_ws().await;
+        fresh_ws.network = wifi2;
+        let (mut c2, p2) = tokio::io::duplex(4096);
+        let (r2, w2) = tokio::io::split(p2);
+        let recover_started = Instant::now();
+        let up_task = tokio::spawn(async move {
+            // Drain the masked client frame (2B header + 4B mask + 18B payload) so Windows loopback
+            // TCP never sends RST on close with unread bytes in the kernel recv buffer.
+            let mut req_frame = [0u8; 2 + 4 + 18];
+            fresh_upstream.read_exact(&mut req_frame).await.unwrap();
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&32u32.to_le_bytes());
+            reply.extend_from_slice(&[0x7Au8; 32]);
+            let mut enc = new_aes_ctr(&[0; 32], &[0; 16]);
+            enc.xor(&mut reply);
+            fresh_upstream
+                .write_all(&build_frame(OP_BINARY, &reply, false))
+                .await
+                .unwrap();
+            fresh_upstream
+                .write_all(&build_frame(OP_CLOSE, &[], false))
+                .await
+                .unwrap();
+            fresh_upstream.flush().await.unwrap();
+            let _ = fresh_upstream.shutdown().await;
+        });
+        c2.write_all(b"after-handover-req").await.unwrap();
+        let mut received = Vec::new();
+        let session = trace::Session::new(77003, 1);
+        let mut got_proto = false;
+        let (_, read_res) = tokio::join!(
+            trace::SESSION.scope(session, async {
+                trace::set_protocol(PROTO_INTERMEDIATE_INT);
+                let _ = bridge_ws_detailed(
+                    r2, w2, fresh_ws, "wifi2-recover".into(), 2, false, None,
+                    cipher(), cipher(), cipher(), cipher(), CancellationToken::new(),
+                    Some(Duration::from_secs(2)),
+                    |ev| {
+                        if ev == Evidence::ProtocolResponse {
+                            got_proto = true;
+                        }
+                    },
+                )
+                .await;
+            }),
+            c2.read_to_end(&mut received),
+        );
+        up_task.await.unwrap();
+        read_res.unwrap();
+        let recover_ms = recover_started.elapsed().as_millis();
+        println!("handover_bench teardown_ms={teardown_ms} recover_ms={recover_ms} bytes={}", received.len());
+        assert!(got_proto, "fresh post-handover epoch must verify ProtocolResponse");
+        assert_eq!(received.len(), 36);
+
+        // 4. Fault-injection check: abrupt upstream drop must terminate promptly with zero
+        //    ProtocolResponse evidence and leave pool state clean.
+        let (drop_ws, drop_upstream) = crate::ws::tests::loopback_ws().await;
+        drop(drop_upstream);
+        let (mut c3, p3) = tokio::io::duplex(1024);
+        let (r3, w3) = tokio::io::split(p3);
+        let mut drop_proto = false;
+        let mut drop_buf = Vec::new();
+        let (drop_end, _) = tokio::join!(
+            bridge_ws_detailed(
+                r3, w3, drop_ws, "wifi2-drop".into(), 2, false, None,
+                cipher(), cipher(), cipher(), cipher(), CancellationToken::new(),
+                Some(Duration::from_secs(2)),
+                |ev| {
+                    if ev == Evidence::ProtocolResponse {
+                        drop_proto = true;
+                    }
+                },
+            ),
+            c3.read_to_end(&mut drop_buf),
+        );
+        assert!(!drop_proto, "abrupt upstream drop must never count as ProtocolResponse");
+        assert!(
+            matches!(drop_end.close_reason, "upstream_eof" | "upstream_read"),
+            "unexpected abrupt drop end reason: {}",
+            drop_end.close_reason
+        );
+        assert_eq!(pools.ws.idle_count().await, 0);
+    }
 }
 
 pub fn parse_cidr_pool(cidrs_str: &str) -> HashMap<i32, String> {
