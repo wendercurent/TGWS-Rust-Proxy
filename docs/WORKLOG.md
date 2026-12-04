@@ -49,3 +49,66 @@
 ### Open Issues & Next Step
 - **Open**: Field verification of standalone `org.telegram.messenger.web` in-app APK self-update UI requires a device with an older standalone `org.telegram.messenger.web` build (with owner approval).
 - **Next stage**: P0 mobile LTE stability, route retention, DNS recovery, and diagnostics freshness audit on top of `fix/telegram-app-update` (or next dedicated branch after review).
+
+---
+
+## Stage 2: P0 Mobile LTE Stability, Adaptive Routing & Handover Recovery (`fix/lte-route-stability`)
+
+- **Baseline branch / SHA**: `fix/telegram-app-update` @ `b4d8eec` (preserved intact; `main`, `fix/proxy-stability`, `feat/calls` untouched).
+- **Working branch**: `fix/lte-route-stability` (isolated Git worktree; production app untouched).
+- **Invariants preserved**: `minSdk = 21`, dual-ABI `arm64-v8a` (16 KiB) + `armeabi-v7a`, strict `rustls` + `webpki_roots` TLS verification, opt-in-only WS/80, experimental H2 off by default, no process-wide `bindProcessToNetwork`.
+
+### Root Causes Fixed & Atomic Commits
+1. **`b4cddd0`** — `fix(proxy): guard ProtocolResponse against InvalidEnvelope and cap client write timeout at 30s`
+   - *Files*: `src/config.rs`, `src/proxy.rs`.
+   - *Root cause*: `bridge_ws_detailed` and `bridge_tcp_observed` could promote a route to `ProtocolResponse` / `Sustained` (and pin `BALANCER`) even after observing `ReplyClass::InvalidEnvelope`; `CLIENT_WRITE_TIMEOUT = 60s` left stalled local client tasks holding session slots (out of 64) for too long.
+   - *Fix*: Tracked `invalid_envelope = true` on `ReplyClass::InvalidEnvelope` and gated `ProtocolResponse` / `Sustained` on `!invalid_envelope`; capped `CLIENT_WRITE_TIMEOUT` at `30s` (6x headroom over legacy `5s`, 2x faster stuck-slot release). Added regression tests for unknown/additional DCs (`7`, `15`, `203`, `205`, `10002`, `-203`) and strict rejection of transport errors, quick ACKs, partial frames, and `InvalidEnvelope`.
+2. **`da6548e`** — `fix(dns): fence DoH client per epoch, invalidate failed cached IP, add AAAA fallback`
+   - *Files*: `src/cfproxy.rs`.
+   - *Root cause*: Process-lifetime `DOH_CLIENT` kept stale Wi-Fi keep-alive sockets across Wi-Fi↔LTE handovers; `resolve_doh_classified` did not cancel in-flight DoH queries on network epoch change; cached CF IPs remained pinned up to `300s` even after immediate `Tcp`/`Tls`/`Timeout`/`Io` dial failures; DoH queried only `type=A`, failing on IPv6-only / NAT64 mobile networks when no A record was returned.
+   - *Fix*: Replaced global `DOH_CLIENT` with epoch-fenced `DOH_CLIENT_BY_EPOCH` (rotated on epoch change and `clear_dns_state`/`prune_dns_state`), raced `trace::network_changed(epoch)` during DoH resolution, added `DnsRecoveryState::invalidate_cached_ip` on failed cached/DoH dials (`0s` stale IP retention vs `300s`), and added `type=AAAA` (RR 28) fallback when `type=A` yields `NoPublicIp`.
+3. **`32741d4`** — `fix(routing): accelerate cross-DC DirectWss degradation on LTE and tighten TCP keepalive`
+   - *Files*: `src/routing.rs`, `src/ws.rs`, `src/proxy.rs`.
+   - *Root cause*: On cellular networks where `DirectWss` (`149.154.167.220:443`) is blocked/throttled, every DC/role (`2`, `-2`, `4`, `-4`, `203`) had to fail independently before shifting traffic to proven `CfWss` / `WorkerWss`; default TCP keepalive probes (~11m45s) delayed detection of silently dropped mobile NAT connections.
+   - *Fix*: Enabled cross-DC `direct_is_degraded` promotion on cellular after `failures_before_cooldown` (2+) current-epoch `DirectWss` failures with 0 healthy `DirectWss` routes (promoting proven healthy `CfWss` and `WorkerWss` ahead of degraded `DirectWss`, saving ~10–15s on cold LTE switches); applied `apply_tcp_keepalive` (`20s` idle + `5s` probe interval) to both WSS and raw TCP fallback sockets.
+4. **`da08549`** — `fix(android): normalize LinkProperties and dispatch onLost/onAvailable immediately`
+   - *Files*: `app/src/main/java/com/amurcanov/tgwsproxy/NetworkSnapshotPolicy.kt`, `app/src/main/java/com/amurcanov/tgwsproxy/ProxyService.kt`, `app/src/test/java/com/amurcanov/tgwsproxy/NetworkSnapshotPolicyTest.kt`.
+   - *Root cause*: Raw `LinkProperties` strings included link-local `fe80:`/`169.254.` addresses, interface flags, and unsorted DNS lists, causing benign LTE SLAAC/DNS-order jitter to emit false epoch bumps that wiped Rust route health and DNS caches; `onLost`/`onAvailable` waited behind the `250ms` debounce timer, delaying handover teardown.
+   - *Fix*: Added `normalizeLinks` (strips link-local addresses and flag suffixes, deduplicates and sorts addresses + DNS), dispatched `onLost` and `onAvailable` immediately via `scheduleImmediateNetworkSnapshot()`, and re-synced snapshot state on `startProxy` success.
+5. **`097dd37`** — `test(proxy): add 1-16 parallel load benchmark and Wi-Fi/LTE handover recovery test`
+   - *Files*: `src/proxy.rs`.
+   - *Fix*: Added loopback load benchmark across `1, 2, 4, 8, 16` concurrent clients (DCs `1, 2, -2, 4, -4, 203`, 128 KiB verified payload each) and Wi-Fi → LTE → Wi-Fi handover + abrupt upstream drop fault-injection test.
+6. **`52d1078`** — `fix(ws): remove socket2 all-feature-gated with_retries for Android ABI build`
+   - *Files*: `src/ws.rs`.
+   - *Fix*: Removed `TcpKeepalive::with_retries(3)` (requires `socket2` feature `all` on Android targets) while preserving `with_time(20s)` + `with_interval(5s)` (~65s dead-peer detection vs ~11m45s OS default) without altering `Cargo.toml`/`Cargo.lock`.
+
+### Before / After Measurements
+- **Stale cached CF IP retention after dial failure**: `300 s` -> `0 s` (immediate invalidation).
+- **Android `onLost` / `onAvailable` handover dispatch delay**: `250 ms` debounce -> `0 ms` immediate dispatch; simulated Wi-Fi → LTE teardown `0 ms`, LTE → Wi-Fi recovery `1 ms`, `0` leaked pooled sockets.
+- **Cold LTE cross-DC `DirectWss` stall before CF/Worker promotion**: independent per-DC timeouts (~10–15s extra across DCs `2/-2/4/-4`) -> 2 cross-DC failures trigger immediate promotion of healthy `CfWss` / `WorkerWss`.
+- **TCP silent dead-peer detection (Android/Linux)**: `~11m45s` (30s + 9×75s) -> `~65s` (20s + 9×5s).
+- **Local hung-client slot hold cap**: `60 s` -> `30 s` (`CLIENT_WRITE_TIMEOUT`).
+- **Loopback parallel load (`1, 2, 4, 8, 16` clients, 128 KiB/client, 0 errors, 0 leaks)**:
+  - `1`: TTFB p50/max `56/56 ms`, `1.50 MiB/s`
+  - `2`: TTFB p50/max `92/92 ms`, `1.75 MiB/s`
+  - `4`: TTFB p50/max `141/141 ms`, `2.06 MiB/s`
+  - `8`: TTFB p50/max `258/258 ms`, `2.18 MiB/s`
+  - `16`: TTFB p50/max `667/667 ms`, `2.30 MiB/s`
+- **Live host Cloudflare base-SNI WSS/443 probe** (`cloudflare_dc2_and_dc203_sni_split_probe`): **`PASS`** in `1.32 s` (`ws_established` `251–285 ms`, TLSv1.3 verified, distinct `resPQ` RSA fingerprints for DC 2 vs CDN DC 203).
+
+### Verification Results
+- **Rust unit & integration suite** (`cargo test --locked --offline --lib -- --test-threads=1`): **`PASS`** (`137 passed; 0 failed; 12 ignored`).
+- **Rust clippy** (`cargo clippy --locked --offline --all-targets`): **`PASS`** (0 warnings in added/modified code).
+- **Android JVM unit suite** (`gradlew.bat :app:testArm64DebugUnitTest --no-daemon`): **`PASS`** (`BUILD SUCCESSFUL`, including `NetworkSnapshotPolicyTest` and `TelegramPackageVisibilityTest`).
+- **Dual-ABI native `.so` build** (`build_so.bat`): **`PASS`** (`arm64-v8a` 16 KiB aligned `2,568,656` bytes, SHA-256 `3B9E3E3A163ACFC9B0D623FE0B773B6CCF107A1F03BF5158C102BC23236C53DA`; `armeabi-v7a` API 21 `1,719,292` bytes, SHA-256 `D00BE37E830DAD470A942A468BF2D3B58B7A3C525709D56F3A9C32FF5B4EFEFC`).
+- **Debug APK assembly** (`:app:assembleArm64Debug :app:assembleArm32Debug :app:assembleUniversalDebug`): **`PASS`** (`BUILD SUCCESSFUL`):
+  - `app/build/outputs/apk/arm64/debug/app-arm64-debug.apk` (`19,438,810` bytes)
+  - `app/build/outputs/apk/arm32/debug/app-arm32-debug.apk` (`19,091,919` bytes)
+  - `app/build/outputs/apk/universal/debug/app-universal-debug.apk` (`20,594,476` bytes)
+- **Side-by-side Android 13 ARM64 device smoke** (`com.amurcanov.tgwsproxy.rustdev`, `--user 0`, Wi-Fi active): **`PASS`** (clean streamed install, cold launch `2188 ms`, alive PID, zero `AndroidRuntime:E` crashes; production `dev.wendercurent.tgws` untouched).
+- **Real mobile LTE / cellular network field testing**: **`NOT TESTED / BLOCKED`** (connected handset is currently on Wi-Fi with `Cellular active networks: {}`; device radio settings are not toggled without owner permission).
+- **Standalone Telegram `org.telegram.messenger.web` in-app self-update**: **`NOT TESTED / BLOCKED`** (Google Play `org.telegram.messenger` installed on handset; not altered without owner permission).
+
+### Remaining Limitations & Recommended Next Stage
+- Real-world LTE/5G cellular validation (Direct WSS vs CF base-SNI WSS/443 vs opt-in WS/80, live Wi-Fi↔LTE handover, and multi-minute idle keepalive survival) requires manual LTE switch on the handset by the owner.
+- Recommended next stage: P1 real-device LTE field verification & route telemetry diagnostics (plus optional standalone `org.telegram.messenger.web` self-update field test) before any release merge candidate.
