@@ -43,8 +43,9 @@ pub const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Local loopback write budget while Telegram reorders chunks across parallel
-/// download streams; session cancellation and network handover still abort immediately.
-pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// download streams; bounded to 30s to prevent frozen clients from holding
+/// admission slots while still tolerating multi-second reorder stalls.
+pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WS_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WS_BRIDGE_CHUNK_SIZE: usize = 64 * 1024;
 pub const POOLED_FRAME_CAP: usize = WS_BRIDGE_CHUNK_SIZE + 32;

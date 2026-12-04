@@ -705,6 +705,7 @@ where
     let mut sustained = false;
     let mut has_response = false;
     let mut framed = false;
+    let mut invalid_envelope = false;
     let mut transport_error = false;
     let mut transport_error_code: Option<i32> = None;
     let close_reason = {
@@ -800,7 +801,10 @@ where
                             }
                         }
                         trace::ReplyClass::FramedPayload => framed = true,
-                        trace::ReplyClass::InvalidEnvelope => trace::event("transport_envelope_invalid", format_args!("direction=downstream")),
+                        trace::ReplyClass::InvalidEnvelope => {
+                            invalid_envelope = true;
+                            trace::event("transport_envelope_invalid", format_args!("direction=downstream"));
+                        }
                         _ => {}
                     }
                 });
@@ -819,6 +823,7 @@ where
                 down_bytes += data.len();
                 last_down_at = Some(std::time::Instant::now());
                 let verified = down_bytes >= 32 && framed && !transport_error
+                    && !invalid_envelope
                     && sent_payload.load(Ordering::Relaxed);
                 if verified && !has_response {
                     has_response = true;
@@ -1008,6 +1013,7 @@ async fn bridge_tcp_observed<CR, CW>(
     let mut reply = trace::ReplyObserver::for_session();
     let mut delivered = 0usize;
     let mut framed = false;
+    let mut invalid_envelope = false;
     let mut reported_response = false;
     let mut reported_sustained = false;
     let mut reported_peer_failure = false;
@@ -1082,6 +1088,7 @@ async fn bridge_tcp_observed<CR, CW>(
                 }
                 trace::ReplyClass::FramedPayload => framed = true,
                 trace::ReplyClass::InvalidEnvelope => {
+                    invalid_envelope = true;
                     trace::event("transport_envelope_invalid", format_args!("direction=downstream"));
                 }
                 _ => {}
@@ -1105,12 +1112,12 @@ async fn bridge_tcp_observed<CR, CW>(
                 return Err(TcpClose::TransportError);
             }
             let sent = up_bytes.load(Ordering::Relaxed) > 0;
-            if sent && framed && !transport_error && !reported_response && delivered >= 32 {
+            if sent && framed && !transport_error && !invalid_envelope && !reported_response && delivered >= 32 {
                 reported_response = true;
                 observe(Evidence::ProtocolResponse);
                 trace::mark_relay();
             }
-            if sent && framed && !transport_error && !reported_sustained && delivered >= 32 * 1024 {
+            if sent && framed && !transport_error && !invalid_envelope && !reported_sustained && delivered >= 32 * 1024 {
                 reported_sustained = true;
                 observe(Evidence::Sustained);
                 trace::mark_relay();
@@ -4641,6 +4648,115 @@ mod route_policy_tests {
         }
         assert_eq!(completed, 8, "all 8 parallel CDN DC 203 streams must succeed");
         ws_server.await.unwrap();
+    }
+
+    #[test]
+    fn unknown_and_additional_dcs_never_hijack_to_dc2() {
+        let default_map = apply_default_dc_redirects(HashMap::new());
+        for (dc, is_media, is_test) in [
+            (1, false, false),
+            (3, false, false),
+            (5, false, false),
+            (6, false, false),
+            (201, false, false),
+            (203, false, false),
+            (203, true, false),
+            (204, false, false),
+            (204, true, false),
+            (6, false, true),
+        ] {
+            let key = DcKey::new(dc, is_media, is_test);
+            assert_eq!(
+                select_direct_target(&default_map, key),
+                None,
+                "unconfigured DC key {key:?} must never hijack to DC 2"
+            );
+            if dc != 203 {
+                let domains = ws_domains(dc, is_media);
+                let expected = if is_media {
+                    format!("kws{dc}-1.web.telegram.org")
+                } else {
+                    format!("kws{dc}.web.telegram.org")
+                };
+                assert_eq!(domains, vec![expected]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_error_quick_ack_partial_and_invalid_envelope_never_emit_protocol_response() {
+        let mut framed_then_invalid = Vec::new();
+        framed_then_invalid.extend_from_slice(&28u32.to_le_bytes());
+        framed_then_invalid.extend_from_slice(&[0x55; 28]);
+        // Trailing invalid Intermediate length (not a multiple of 4: 7 bytes).
+        framed_then_invalid.extend_from_slice(&7u32.to_le_bytes());
+        framed_then_invalid.extend_from_slice(&[0xEE; 7]);
+
+        let mut quick_ack_only = Vec::new();
+        quick_ack_only.extend_from_slice(&0x8000_0001u32.to_le_bytes());
+
+        let mut partial_incomplete = Vec::new();
+        partial_incomplete.extend_from_slice(&64u32.to_le_bytes());
+        partial_incomplete.extend_from_slice(&[0x33; 40]); // truncated: 40 < 64
+
+        let mut error_404 = Vec::new();
+        error_404.extend_from_slice(&4u32.to_le_bytes());
+        error_404.extend_from_slice(&(-404i32).to_le_bytes());
+
+        for (case_name, mut payload) in [
+            ("framed_then_invalid", framed_then_invalid),
+            ("quick_ack_only", quick_ack_only),
+            ("partial_incomplete", partial_incomplete),
+            ("error_404", error_404),
+        ] {
+            let (ws, mut peer) = crate::ws::tests::loopback_ws().await;
+            let (mut client, proxy) = tokio::io::duplex(2048);
+            client.write_all(b"client-req-bytes").await.unwrap();
+            let (read, write) = tokio::io::split(proxy);
+            let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+            let mut peer_enc = cipher();
+            peer_enc.xor(&mut payload);
+
+            let peer_task = tokio::spawn(async move {
+                peer.write_all(&build_frame(OP_BINARY, &payload, false))
+                    .await
+                    .unwrap();
+                peer.write_all(&build_frame(OP_CLOSE, &[], false))
+                    .await
+                    .unwrap();
+            });
+
+            let mut events = Vec::new();
+            let session = trace::Session::new(301, 1);
+            trace::SESSION
+                .scope(session, async {
+                    trace::set_protocol(PROTO_INTERMEDIATE_INT);
+                    let _ = bridge_ws_detailed(
+                        read,
+                        write,
+                        ws,
+                        case_name.into(),
+                        203,
+                        false,
+                        None,
+                        cipher(),
+                        cipher(),
+                        cipher(),
+                        cipher(),
+                        CancellationToken::new(),
+                        Some(Duration::from_secs(2)),
+                        |ev| events.push(ev),
+                    )
+                    .await;
+                })
+                .await;
+            peer_task.await.unwrap();
+            assert!(
+                !events.contains(&Evidence::ProtocolResponse)
+                    && !events.contains(&Evidence::Sustained),
+                "case {case_name} must NEVER emit ProtocolResponse/Sustained (would falsely pin BALANCER): {events:?}"
+            );
+        }
     }
 }
 
