@@ -538,14 +538,12 @@ pub fn build_frame(opcode: u8, data: &[u8], mask: bool) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn apply_tcp_keepalive(stream: &TcpStream) {
-    // Detect silently dropped LTE/mobile peers in ~35s (20s idle + 3x5s probes on Android/Linux)
-    // instead of the OS default (~11m45s with 9x75s probes).
+    // Detect silently dropped LTE/mobile peers in ~65s (20s idle + 9x5s probes on Android/Linux)
+    // instead of ~11m45s (30s idle + OS default 9x75s probes).
     let sock = socket2::SockRef::from(stream);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(20))
         .with_interval(Duration::from_secs(5));
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let ka = ka.with_retries(3);
     let _ = sock.set_tcp_keepalive(&ka);
 }
 
