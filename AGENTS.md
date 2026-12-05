@@ -13,11 +13,11 @@
 
 ## 2. Dual-Machine Development & Build Rules
 - **Source editing**: Reading and editing repository files is permitted directly through the shared workspace mount.
-- **Execution on build host**: Run Git, Cargo, Rust, Gradle, Android SDK/NDK, build scripts (`build_so.bat`), unit tests, and ADB commands on the primary build host over SSH.
-  - Confirm that the mounted folder and the remote SSH working directory refer to the exact same Git working copy before modifying files.
-  - Never use the local network-drive letter as a remote path without verification.
-  - Do not reinstall SDK/NDK/Rust/JDK tools locally when they are already installed on the build host.
-  - Do not run parallel Cargo or Gradle builds in the same working directory.
+- **Main PC**: Source editing, Git, review, and local USB ADB when the handset is attached.
+- **Second laptop**: Cargo tests and benchmarks, Android JUnit and APK builds when supported, and external probes on the designated network. Verify the SSH host, toolchain, and commit and map paths before using a shared checkout. An exact-source isolated build copy is also valid.
+- **Physical Android**: Use USB ADB for control. Run transport probes and Telegram through the handset's actual active Wi-Fi or cellular network. Record the executor, SHA and network for each result.
+  - If the test laptop is unavailable, record that test as BLOCKED. Local fixtures or builds can continue with their actual provenance.
+  - Do not reinstall existing toolchains or run parallel Cargo or Gradle builds in the same worktree.
 - **Windows non-ASCII profile path workaround**:
   - On Windows build hosts whose user profile directory contains non-ASCII characters, MinGW `ld.exe` response files and Java forked Gradle test workers fail if caches reside under `%USERPROFILE%`.
   - Always point `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TARGET_DIR`, `GRADLE_USER_HOME`, and `ANDROID_HOME` / `ANDROID_SDK_ROOT` to ASCII-only paths on the build host when running `cargo`, `build_so.bat`, or `gradlew.bat`.
@@ -46,3 +46,8 @@
 - An open TCP port, TLS handshake, HTTP `101`, or even a single `resPQ` frame is **not** full proof of Telegram usability; never claim untested flows succeeded.
 - Large file download or loopback proxy tests do **not** replace live in-app standalone Telegram self-update UI verification if the connected handset cannot run that exact scenario.
 - Track progress concisely in `docs/WORKLOG.md` after each verified stage.
+
+## 5. Agent Skills
+- Read `tgws-workspace-safety` before edits, builds or tests. For known fixes use `systematic-debugging`, `test-driven-development` and `tgws-regression-audit`. Use `tgws-network-testing` for transports and `tgws-device-testing` for field checks.
+- Review each fix with `requesting-code-review` and check fresh evidence with `verification-before-completion`. Use `tgws-release-gate` before any merge or release readiness claim.
+- Project skills live under `.agents/skills`. If absent from the current catalog, read their `SKILL.md` files directly. See [skill provenance](docs/AGENT-SKILLS.md).
