@@ -1481,7 +1481,7 @@ async fn run_background_wifi_tls_probe(
             match res {
                 Ok(inner) => inner,
                 Err(_) => {
-                    route_use.observe_connect_failure(crate::routing::FailureClass::Timeout);
+                    route_use.observe_connect_failure(crate::routing::FailureClass::Timeout, false);
                     return;
                 }
             }
@@ -1491,7 +1491,7 @@ async fn run_background_wifi_tls_probe(
         Ok(Upstream::WebSocket(ws)) if ws.secure && ws.network == scope.epoch => ws,
         Ok(_) => return,
         Err(err) => {
-            route_use.observe_connect_failure(connect_failure_class(&err));
+            route_use.observe_connect_failure(connect_failure_class(&err), is_network_dial_failure(&err));
             return;
         }
     };
@@ -2206,7 +2206,7 @@ async fn serve_core<R, W>(
                     trace::event("candidate_failed", format_args!("kind={:?} host={} error={} class={}",
                         candidate.kind, trace::allowlisted_host(&candidate.host), error.compact(),
                         failure_class.as_str()));
-                    route_use.observe_connect_failure(failure_class);
+                    route_use.observe_connect_failure(failure_class, is_network_dial_failure(&error));
                     continue;
                 }
             };
@@ -2580,6 +2580,11 @@ pub fn apply_default_dc_redirects(mut map: HashMap<i32, String>) -> HashMap<i32,
     map.entry(2).or_insert_with(|| SHARED_DIRECT_WSS_IP.to_owned());
     map.entry(4).or_insert_with(|| SHARED_DIRECT_WSS_IP.to_owned());
     map
+}
+
+fn is_network_dial_failure(error: &WsError) -> bool {
+    matches!(error, WsError::Dns(_) | WsError::Tcp(_))
+        || matches!(error, WsError::Tls(e) if e.kind() == std::io::ErrorKind::TimedOut)
 }
 
 fn connect_failure_class(error: &WsError) -> FailureClass {
@@ -4223,7 +4228,7 @@ mod route_policy_tests {
                         },
                     )
                     .await;
-                    ru.observe_connect_failure(crate::routing::FailureClass::Timeout);
+                    ru.observe_connect_failure(crate::routing::FailureClass::Timeout, true);
                     continue;
                 } else {
                     let ws = crate::ws::tests::connect_plain_loopback(
