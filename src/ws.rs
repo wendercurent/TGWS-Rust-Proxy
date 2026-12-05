@@ -60,6 +60,7 @@ static TLS_CONFIG_12: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
 pub(crate) enum WsDialProfile {
     Standard,
     Preconnect,
+    CfTlsFallback,
     #[cfg(test)]
     SplitClientHello,
     #[cfg(test)]
@@ -784,6 +785,31 @@ pub async fn ws_connect_once_with_sni(
     ws_connect_once_full(dial_addr, domain, path, timeout, sni, secure, WsDialProfile::Standard).await
 }
 
+/// Reuse the initial peer for one full-name attempt after a base-name TLS timeout.
+pub(crate) async fn ws_connect_cf(
+    dial_addr: &str,
+    domain: &str,
+    path: &str,
+    timeout: Duration,
+    sni: Option<&str>,
+    secure: bool,
+    epoch: u64,
+) -> Result<RawWebSocket, WsError> {
+    let dial = async {
+        if !secure || sni.is_none() {
+            return ws_connect_once_with_sni(dial_addr, domain, path, timeout, sni, secure).await;
+        }
+        ws_connect_once_full(
+            dial_addr, domain, path, timeout, sni, true, WsDialProfile::CfTlsFallback,
+        ).await
+    };
+    tokio::select! {
+        biased;
+        _ = crate::trace::network_changed(epoch) => Err(WsError::NetworkChanged),
+        result = dial => result,
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn ws_connect_profile(
     dial_addr: &str,
@@ -934,6 +960,24 @@ async fn ws_connect_once_full(
                     ldebug!(" ws tls fail {} via {}: {}", domain, dial_addr, e);
                 }
                 return Err(WsError::Tls(e));
+            }
+            Err(_) if matches!(profile, WsDialProfile::CfTlsFallback) && sni_name != domain => {
+                let Some(retry_peer) = peer else {
+                    return Err(WsError::Tls(std::io::ErrorKind::TimedOut.into()));
+                };
+                let full_name = ServerName::try_from(domain.to_owned())
+                    .map_err(|_| WsError::Other("invalid TLS server name".into()))?;
+                crate::trace::attempt();
+                crate::trace::event("cf_sni_retry", format_args!("reason=tls_timeout same_peer=true"));
+                let retry = async {
+                    let socket = TcpStream::connect(retry_peer).await.map_err(WsError::Tcp)?;
+                    set_sock_opts(&socket);
+                    connector.connect(full_name, socket).await.map_err(WsError::Tls)
+                };
+                match tokio::time::timeout(handshake_timeout.min(Duration::from_secs(2)), retry).await {
+                    Ok(result) => result?,
+                    Err(_) => return Err(WsError::Tls(std::io::ErrorKind::TimedOut.into())),
+                }
             }
             Err(_) => {
                 crate::trace::event("tls", format_args!("outcome=timeout"));
@@ -1286,7 +1330,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cf_sni_split_sends_base_domain_sni_verifies_cert_and_preserves_kws_http_host() {
         let _loopback_lock = LOOPBACK_TEST_LOCK.lock().await;
-        let cert = rcgen::generate_simple_self_signed(vec!["cf-zone.example".to_string()]).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["cf-zone.example".to_string(), "kws203.cf-zone.example".to_string()]).unwrap();
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
         let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -1393,6 +1437,51 @@ pub(crate) mod tests {
             "HTTP Host header inside TLS must preserve kws203.<base-domain>"
         );
 
+        let fallback_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let fallback_port = fallback_listener.local_addr().unwrap().port();
+        let fallback_cfg = server_cfg.clone();
+        let fallback_server = tokio::spawn(async move {
+            let (initial, _) = fallback_listener.accept().await.unwrap();
+            let initial = tokio_rustls::LazyConfigAcceptor::new(
+                rustls::server::Acceptor::default(), initial,
+            ).await.unwrap();
+            assert_eq!(initial.client_hello().server_name(), Some("cf-zone.example"));
+            // Hold the first handshake open while waiting for the retry.
+            let (retry, _) = fallback_listener.accept().await.unwrap();
+            let retry = tokio_rustls::LazyConfigAcceptor::new(
+                rustls::server::Acceptor::default(), retry,
+            ).await.unwrap();
+            assert_eq!(retry.client_hello().server_name(), Some("kws203.cf-zone.example"));
+            let mut tls = retry.into_stream(fallback_cfg).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(tls.read_u8().await.unwrap());
+                assert!(request.len() < 2048);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with("GET /apiws HTTP/1.1\r\n"));
+            assert!(request.contains("Host: kws203.cf-zone.example\r\n"));
+            let key = request.lines()
+                .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let accept = expected_ws_accept(key);
+            tls.write_all(format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+        });
+        *LOOPBACK_FIXTURE.lock() = Some((fallback_port, trusted_client_cfg.clone()));
+        let fallback = ws_connect_cf(
+            "127.0.0.1",
+            "kws203.cf-zone.example",
+            "/apiws",
+            Duration::from_millis(250),
+            Some("cf-zone.example"),
+            true,
+            crate::trace::network(),
+        ).await;
+        assert!(fallback.is_ok(), "an otherwise reachable CF peer must retry the full TLS name: {:?}", fallback.err());
+        fallback_server.await.unwrap();
+
         // Hostname mismatch / untrusted certificate MUST still be rejected with WsError::Tls.
         let listener2 = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
@@ -1400,15 +1489,17 @@ pub(crate) mod tests {
         let server2 = tokio::spawn(async move {
             let (tcp, _) = listener2.accept().await.unwrap();
             let _ = TlsAcceptor::from(srv_cfg2).accept(tcp).await;
+            assert!(tokio::time::timeout(Duration::from_millis(300), listener2.accept()).await.is_err());
         });
         *LOOPBACK_FIXTURE.lock() = Some((addr2.port(), trusted_client_cfg));
-        let err = ws_connect_once_with_sni(
+        let err = ws_connect_cf(
             "127.0.0.1",
             "kws203.other-zone.example",
             "/apiws",
             Duration::from_secs(3),
             Some("other-zone.example"),
             true,
+            crate::trace::network(),
         )
         .await
         .err()

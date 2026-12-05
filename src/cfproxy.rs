@@ -1,5 +1,5 @@
 use crate::config::*;
-use crate::ws::{ws_connect_once_with_sni, RawWebSocket, WsError};
+use crate::ws::{ws_connect_cf, RawWebSocket, WsError};
 use crate::{ldebug, linfo, lwarn};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -1198,7 +1198,7 @@ pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result
         }
         DnsLookupDecision::CachedIp => {
             if let Some(ip) = cached_ip {
-                let res = ws_connect_once_with_sni(&ip, domain, path, timeout, sni, secure).await;
+                let res = ws_connect_cf(&ip, domain, path, timeout, sni, secure, epoch).await;
                 if matches!(
                     res,
                     Err(WsError::Tcp(_) | WsError::Tls(_) | WsError::Timeout | WsError::Io(_))
@@ -1210,13 +1210,13 @@ pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result
         }
         DnsLookupDecision::Proceed { probe } => {
             let mut guard = DnsProbeGuard::new(epoch, probe);
-            match ws_connect_once_with_sni(domain, domain, path, timeout, sni, secure).await {
+            match ws_connect_cf(domain, domain, path, timeout, sni, secure, epoch).await {
                 Err(error @ WsError::Dns(_)) => {
                     let sys_kind = DnsErrorKind::classify_error_message(&error.compact());
                     match resolve_doh_classified(domain).await {
                         Ok(ip) => {
                             guard.disarm();
-                            let res = ws_connect_once_with_sni(&ip, domain, path, timeout, sni, secure).await;
+                            let res = ws_connect_cf(&ip, domain, path, timeout, sni, secure, epoch).await;
                             if matches!(
                                 res,
                                 Err(WsError::Tcp(_) | WsError::Tls(_) | WsError::Timeout | WsError::Io(_))
@@ -1258,7 +1258,7 @@ pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result
             }
         }
     }
-    ws_connect_once_with_sni(domain, domain, path, timeout, sni, secure).await
+    ws_connect_cf(domain, domain, path, timeout, sni, secure, epoch).await
 }
 
 // активный домен set/save
