@@ -1,4 +1,5 @@
-use super::route_policy_tests::{build_valid_res_pq_frame, client_init, reply_is_res_pq, request_pq};
+use super::reply_is_res_pq_padded;
+use super::route_policy_tests::{build_valid_res_pq_frame, client_init, request_pq};
 use super::*;
 use rand::SeedableRng;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -314,7 +315,7 @@ async fn client_reply_with_budget(stream: &mut TcpStream, dc: i16, budget: Durat
                 }
                 return Ok::<_, std::io::Error>(FixtureReply::TransportError(control));
             }
-            if reply_is_res_pq(&response, &nonce) {
+            if reply_is_res_pq_padded(&response, &nonce) {
                 return Ok(FixtureReply::ResPq);
             }
         }
@@ -325,6 +326,32 @@ async fn client_reply_with_budget(stream: &mut TcpStream, dc: i16, budget: Durat
         .ok()
         .and_then(Result::ok)
         .unwrap_or(FixtureReply::Invalid)
+}
+
+#[tokio::test]
+async fn reference_client_accepts_padded_res_pq() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut init = [0; 64];
+        client.read_exact(&mut init).await.unwrap();
+        let (_, mut rx, _) = decode_client_init(&init, &KEY, false).unwrap();
+        let mut request = [0; 44];
+        client.read_exact(&mut request).await.unwrap();
+        rx.xor(&mut request);
+        let nonce = request[28..44].try_into().unwrap();
+        let mut reply = build_valid_res_pq_frame(&nonce);
+        let size = u32::from_le_bytes(reply[..4].try_into().unwrap());
+        reply[..4].copy_from_slice(&(size + 3).to_le_bytes());
+        reply.extend_from_slice(&[0xAA; 3]);
+        let reversed: Vec<_> = init[8..56].iter().rev().copied().collect();
+        let key = Sha256::digest([&reversed[..32], KEY.as_slice()].concat());
+        new_aes_ctr(&key, &reversed[32..]).xor(&mut reply);
+        client.write_all(&reply).await.unwrap();
+    });
+    assert_eq!(client_reply(address, 2).await, FixtureReply::ResPq);
+    server.await.unwrap();
 }
 
 #[tokio::test]

@@ -112,3 +112,14 @@
 ### Remaining Limitations & Recommended Next Stage
 - Real-world LTE/5G cellular validation (Direct WSS vs CF base-SNI WSS/443 vs opt-in WS/80, live Wi-Fi↔LTE handover, and multi-minute idle keepalive survival) requires manual LTE switch on the handset by the owner.
 - Recommended next stage: P1 real-device LTE field verification & route telemetry diagnostics (plus optional standalone `org.telegram.messenger.web` self-update field test) before any release merge candidate.
+
+## Android verified stability — control setup (2026-12-05)
+
+- Isolated `fix/android-verified-stability` from `7a886ff`. The existing worktrees and release remain independent.
+- Five TGWS skills discovered from the parent workspace, matched to the provided ZIP, and validated with the bundled skill-creator. The fix tree contains the project copies. See [Agent Skills](AGENT-SKILLS.md).
+- The installed Android 13 ARM64 debug APK matched the audited `7a886ff` manifest, resources, DEX and ARM64 library. Read-only ADB confirmed a physical handset and no reverse tunnels. The standalone Telegram package was absent. Its in-app update is BLOCKED.
+- The configured SSH laptop did not answer the initial connection. Laptop probes and tests remain BLOCKED until SSH connectivity and the toolchain are verified. Windows fixture tests are logged as main-PC local results.
+
+### R9 — padded reference response
+
+- Main PC, Windows USB workstation, localhost fixture. A complete padded `resPQ` with a matching nonce reproduced the reference helper failure (`Invalid`) in one deterministic run. The same test passed after switching the helper to the existing padded validator. This change only affects test code.
