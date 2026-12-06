@@ -6,7 +6,7 @@ use byteorder::{BigEndian, ByteOrder};
 use rand::RngCore;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -72,12 +72,12 @@ pub(crate) enum WsDialProfile {
 // certificate against its own SNI.
 static TLS_CONFIG_FRONTING: Lazy<Arc<ClientConfig>> = Lazy::new(|| TLS_CONFIG.clone());
 
-const CF_FULL_SNI_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(15);
+const CF_FULL_SNI_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_CF_FULL_SNI_TIMEOUTS: usize = 64;
 
 struct CfFullSniTimeout {
     network: u64,
-    host: String,
+    zone: String,
     peer: SocketAddr,
     until: Instant,
 }
@@ -85,30 +85,65 @@ struct CfFullSniTimeout {
 static CF_FULL_SNI_TIMEOUTS: parking_lot::Mutex<VecDeque<CfFullSniTimeout>> =
     parking_lot::const_mutex(VecDeque::new());
 
-fn recent_cf_full_sni_timeout(network: u64, host: &str, peer: SocketAddr) -> bool {
-    let now = Instant::now();
-    CF_FULL_SNI_TIMEOUTS.lock().iter().any(|entry| {
-        entry.network == network && entry.peer == peer && entry.until > now
-            && entry.host.eq_ignore_ascii_case(host)
-    })
+static CF_FULL_SNI_IN_FLIGHT: Lazy<parking_lot::Mutex<HashSet<(u64, String, SocketAddr)>>> =
+    Lazy::new(Default::default);
+
+struct CfFullSniFlightGuard {
+    key: (u64, String, SocketAddr),
 }
 
-fn record_cf_full_sni_timeout(network: u64, host: &str, peer: SocketAddr) {
+impl Drop for CfFullSniFlightGuard {
+    fn drop(&mut self) {
+        CF_FULL_SNI_IN_FLIGHT.lock().remove(&self.key);
+    }
+}
+
+/// Atomically checks recent timeout cooldown and in-flight retry deduplication
+/// for `(network, base_zone, peer)`. Returns `Some(guard)` iff this task should
+/// execute the bounded full-SNI retry after a base-SNI timeout.
+fn try_begin_cf_full_sni_timeout_retry(
+    network: u64,
+    zone: &str,
+    peer: SocketAddr,
+) -> Option<CfFullSniFlightGuard> {
+    let now = Instant::now();
+    {
+        let timeouts = CF_FULL_SNI_TIMEOUTS.lock();
+        if timeouts.iter().any(|entry| {
+            entry.network == network
+                && entry.peer == peer
+                && entry.until > now
+                && entry.zone.eq_ignore_ascii_case(zone)
+        }) {
+            return None;
+        }
+    }
+    let key = (network, zone.to_ascii_lowercase(), peer);
+    let mut in_flight = CF_FULL_SNI_IN_FLIGHT.lock();
+    in_flight.retain(|(net, _, _)| *net == network);
+    if !in_flight.insert(key.clone()) {
+        return None;
+    }
+    Some(CfFullSniFlightGuard { key })
+}
+
+fn record_cf_full_sni_timeout(network: u64, zone: &str, peer: SocketAddr) {
     let mut timeouts = CF_FULL_SNI_TIMEOUTS.lock();
     if crate::trace::network() != network {
         return;
     }
     let now = Instant::now();
     timeouts.retain(|entry| {
-        entry.network == network && entry.until > now
-            && !(entry.peer == peer && entry.host.eq_ignore_ascii_case(host))
+        entry.network == network
+            && entry.until > now
+            && !(entry.peer == peer && entry.zone.eq_ignore_ascii_case(zone))
     });
     if timeouts.len() >= MAX_CF_FULL_SNI_TIMEOUTS {
         timeouts.pop_front();
     }
     timeouts.push_back(CfFullSniTimeout {
         network,
-        host: host.to_owned(),
+        zone: zone.to_ascii_lowercase(),
         peer,
         until: now + CF_FULL_SNI_TIMEOUT_COOLDOWN,
     });
@@ -990,13 +1025,22 @@ async fn ws_connect_once_full(
         connector.connect(sni_server, raw_conn).await
     };
     let initial = tokio::time::timeout(handshake_timeout, negotiate).await;
+    let mut _full_sni_flight_guard = None;
     let retry_reason = if matches!(profile, WsDialProfile::CfTlsFallback) && sni_name != domain {
         match &initial {
-            Err(_) if peer.is_some_and(|peer| recent_cf_full_sni_timeout(network, domain, peer)) => {
-                crate::trace::event("cf_sni_retry_skipped", format_args!("reason=recent_full_tls_timeout"));
-                None
+            Err(_) => {
+                if let Some(retry_peer) = peer {
+                    if let Some(guard) = try_begin_cf_full_sni_timeout_retry(network, sni_name, retry_peer) {
+                        _full_sni_flight_guard = Some(guard);
+                        Some("tls_timeout")
+                    } else {
+                        crate::trace::event("cf_sni_retry_skipped", format_args!("reason=recent_full_tls_timeout"));
+                        None
+                    }
+                } else {
+                    None
+                }
             }
-            Err(_) => Some("tls_timeout"),
             Ok(Err(error)) if matches!(
                 error.get_ref().and_then(|error| error.downcast_ref::<rustls::Error>()),
                 Some(rustls::Error::InvalidCertificate(
@@ -1024,7 +1068,7 @@ async fn ws_connect_once_full(
             Ok(result) => result.map_err(WsError::Tls)?,
             Err(_) => {
                 if initial.is_err() {
-                    record_cf_full_sni_timeout(network, domain, retry_peer);
+                    record_cf_full_sni_timeout(network, sni_name, retry_peer);
                 }
                 return Err(WsError::Tls(std::io::ErrorKind::TimedOut.into()));
             }
@@ -1420,6 +1464,58 @@ pub(crate) mod tests {
         }
         assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err(),
             "the same peer returned no TLS handshake in either mode and must skip the second full-name retry");
+    }
+
+    #[tokio::test]
+    async fn cross_dc_same_base_domain_and_concurrent_cf_timeouts_deduplicate_full_sni_retry() {
+        let _loopback_lock = LOOPBACK_TEST_LOCK.lock().await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        struct FixtureGuard;
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                *LOOPBACK_FIXTURE.lock() = None;
+            }
+        }
+        let _guard = FixtureGuard;
+        *LOOPBACK_FIXTURE.lock() = Some((port, TLS_CONFIG.clone()));
+        let epoch = crate::trace::change_network(1, 79001, true);
+
+        // 1. Different kws<dc> subdomains of the SAME base zone on the same peer must share
+        //    the full-SNI timeout cooldown: kws203 does base+full (2), kws1 does base only (1) => 3.
+        for host in ["kws203.shared-zone.example", "kws1.shared-zone.example"] {
+            let result = ws_connect_cf(
+                "127.0.0.1", host, "/apiws",
+                Duration::from_millis(60), Some("shared-zone.example"), true, epoch,
+            ).await;
+            assert!(matches!(result, Err(WsError::Tls(error)) if error.kind() == std::io::ErrorKind::TimedOut));
+        }
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.unwrap().unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err(),
+            "kws1 on the same base zone and peer must reuse the full-SNI timeout suppression from kws203"
+        );
+
+        // 2. Three concurrent base-SNI timeouts on the same base zone + peer must run at most
+        //    ONE in-flight full-SNI retry (3 base + 1 full = 4 accepts, not 6).
+        let (r1, r2, r3) = tokio::join!(
+            ws_connect_cf("127.0.0.1", "kws2.burst-zone.example", "/apiws", Duration::from_millis(80), Some("burst-zone.example"), true, epoch),
+            ws_connect_cf("127.0.0.1", "kws2.burst-zone.example", "/apiws", Duration::from_millis(80), Some("burst-zone.example"), true, epoch),
+            ws_connect_cf("127.0.0.1", "kws2.burst-zone.example", "/apiws", Duration::from_millis(80), Some("burst-zone.example"), true, epoch),
+        );
+        assert!(matches!(r1, Err(WsError::Tls(_))));
+        assert!(matches!(r2, Err(WsError::Tls(_))));
+        assert!(matches!(r3, Err(WsError::Tls(_))));
+        let mut accepted = 0usize;
+        while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(80), listener.accept()).await {
+            accepted += 1;
+        }
+        assert_eq!(
+            accepted, 4,
+            "concurrent base-SNI timeouts must deduplicate the full-SNI retry (expected 4 accepts, got {accepted})"
+        );
     }
 
     #[tokio::test]

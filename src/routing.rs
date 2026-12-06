@@ -249,6 +249,16 @@ fn flush_hint_snapshot(path: PathBuf, pending: &Mutex<Option<Vec<Hint>>>) {
 const FAMILY_THRESHOLD: u8 = 4;
 const FAMILY_HEALTHY_MAX_IN_FLIGHT: u8 = 8;
 const FAMILY_BACKOFF: Duration = Duration::from_secs(4);
+const CF_TLS_EPOCH_COOLDOWN_INITIAL: Duration = Duration::from_secs(30);
+const CF_TLS_EPOCH_COOLDOWN_MAX: Duration = Duration::from_secs(120);
+const MAX_CF_TLS_TIMEOUT_DOMAINS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CfTlsEpochGate {
+    Allow,
+    HalfOpenProbe,
+    Cooling,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum FailureClass {
@@ -362,6 +372,11 @@ pub(crate) struct Manager {
     next_breaker_generation: u64,
     exhausted: HashMap<Scope, ExhaustedEntry>,
     wifi_tls_probe_at: HashMap<Scope, Instant>,
+    cf_tls_timeout_epoch: u64,
+    cf_tls_timeout_domains: HashMap<String, Instant>,
+    cf_tls_cooldown_until: Option<Instant>,
+    cf_tls_probing: bool,
+    cf_tls_cooldown_steps: u8,
 }
 
 impl Default for Manager {
@@ -382,6 +397,11 @@ impl Default for Manager {
             next_breaker_generation: 1,
             exhausted: HashMap::new(),
             wifi_tls_probe_at: HashMap::new(),
+            cf_tls_timeout_epoch: 0,
+            cf_tls_timeout_domains: HashMap::new(),
+            cf_tls_cooldown_until: None,
+            cf_tls_probing: false,
+            cf_tls_cooldown_steps: 0,
             ..Self::with_policy(Policy::default())
         }
     }
@@ -404,6 +424,11 @@ impl Manager {
             next_breaker_generation: 1,
             exhausted: HashMap::new(),
             wifi_tls_probe_at: HashMap::new(),
+            cf_tls_timeout_epoch: 0,
+            cf_tls_timeout_domains: HashMap::new(),
+            cf_tls_cooldown_until: None,
+            cf_tls_probing: false,
+            cf_tls_cooldown_steps: 0,
         }
     }
 
@@ -646,6 +671,148 @@ impl Manager {
                 && state.response
                 && !state.probation
         })
+    }
+
+    fn has_healthy_cf_tls(&self, epoch: u64, now: Instant) -> bool {
+        self.health.iter().any(|((scope, candidate), state)| {
+            scope.epoch == epoch
+                && candidate.kind == Route::CfWss
+                && candidate.secure
+                && state.has_fresh_protocol_response(now, self.policy.preference_ttl)
+        })
+    }
+
+    /// Monotonically advances the CF-TLS timeout gate to `epoch`. Returns `false` if
+    /// `epoch` belongs to an older network generation so a stale task can never wipe
+    /// or mutate the current epoch's state.
+    fn prune_cf_tls_state(&mut self, epoch: u64, now: Instant) -> bool {
+        let cur_gen = crate::trace::NetworkKind::generation(self.cf_tls_timeout_epoch);
+        let new_gen = crate::trace::NetworkKind::generation(epoch);
+        if self.cf_tls_timeout_epoch != epoch {
+            if new_gen < cur_gen {
+                return false;
+            }
+            self.cf_tls_timeout_epoch = epoch;
+            self.cf_tls_timeout_domains.clear();
+            self.cf_tls_cooldown_until = None;
+            self.cf_tls_probing = false;
+            self.cf_tls_cooldown_steps = 0;
+            return true;
+        }
+        let window = self.policy.failure_window;
+        self.cf_tls_timeout_domains
+            .retain(|_, at| now.saturating_duration_since(*at) <= window);
+        true
+    }
+
+    fn clear_cf_tls_cooldown(&mut self, epoch: u64) {
+        let cur_gen = crate::trace::NetworkKind::generation(self.cf_tls_timeout_epoch);
+        let new_gen = crate::trace::NetworkKind::generation(epoch);
+        if self.cf_tls_timeout_epoch != epoch && new_gen < cur_gen {
+            return;
+        }
+        self.cf_tls_timeout_epoch = epoch;
+        self.cf_tls_timeout_domains.clear();
+        self.cf_tls_cooldown_until = None;
+        self.cf_tls_probing = false;
+        self.cf_tls_cooldown_steps = 0;
+    }
+
+    pub(crate) fn record_cf_tls_connect_failure(
+        &mut self,
+        epoch: u64,
+        candidate: &Candidate,
+        class: FailureClass,
+        now: Instant,
+    ) {
+        if candidate.kind != Route::CfWss
+            || !candidate.secure
+            || !matches!(class, FailureClass::Tls | FailureClass::Timeout)
+        {
+            return;
+        }
+        if !self.prune_cf_tls_state(epoch, now) {
+            return;
+        }
+        if self.has_healthy_cf_tls(epoch, now) {
+            self.clear_cf_tls_cooldown(epoch);
+            return;
+        }
+        let domain = Self::cf_domain_key(candidate).to_ascii_lowercase();
+        if self.cf_tls_timeout_domains.len() >= MAX_CF_TLS_TIMEOUT_DOMAINS
+            && !self.cf_tls_timeout_domains.contains_key(&domain)
+        {
+            if let Some(oldest) = self
+                .cf_tls_timeout_domains
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(k, _)| k.clone())
+            {
+                self.cf_tls_timeout_domains.remove(&oldest);
+            }
+        }
+        self.cf_tls_timeout_domains.insert(domain, now);
+        if self.cf_tls_probing {
+            self.cf_tls_probing = false;
+            self.cf_tls_cooldown_steps = self.cf_tls_cooldown_steps.saturating_add(1).min(2);
+            let delay = CF_TLS_EPOCH_COOLDOWN_INITIAL
+                .saturating_mul(1u32 << self.cf_tls_cooldown_steps)
+                .min(CF_TLS_EPOCH_COOLDOWN_MAX);
+            self.cf_tls_cooldown_until = Some(now + delay);
+        } else if self.cf_tls_timeout_domains.len() >= 2
+            && self.cf_tls_cooldown_until.is_none_or(|until| now >= until)
+        {
+            self.cf_tls_cooldown_until = Some(now + CF_TLS_EPOCH_COOLDOWN_INITIAL);
+            crate::trace::event(
+                "cf_tls_epoch_cooldown",
+                format_args!(
+                    "domains={} cooldown_s={}",
+                    self.cf_tls_timeout_domains.len(),
+                    CF_TLS_EPOCH_COOLDOWN_INITIAL.as_secs()
+                ),
+            );
+        }
+    }
+
+    pub(crate) fn check_cf_tls_epoch_gate(&mut self, epoch: u64, now: Instant) -> CfTlsEpochGate {
+        if !self.prune_cf_tls_state(epoch, now) {
+            return CfTlsEpochGate::Allow;
+        }
+        if self.has_healthy_cf_tls(epoch, now) {
+            self.clear_cf_tls_cooldown(epoch);
+            return CfTlsEpochGate::Allow;
+        }
+        let Some(until) = self.cf_tls_cooldown_until else {
+            return CfTlsEpochGate::Allow;
+        };
+        if self.cf_tls_probing || now < until {
+            return CfTlsEpochGate::Cooling;
+        }
+        self.cf_tls_probing = true;
+        CfTlsEpochGate::HalfOpenProbe
+    }
+
+    pub(crate) fn release_cf_tls_epoch_probe(&mut self, epoch: u64) {
+        if self.cf_tls_timeout_epoch == epoch {
+            self.cf_tls_probing = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cf_tls_epoch_cooling(&mut self, epoch: u64, now: Instant) -> bool {
+        if !self.prune_cf_tls_state(epoch, now) {
+            return false;
+        }
+        if self.has_healthy_cf_tls(epoch, now) {
+            self.clear_cf_tls_cooldown(epoch);
+            return false;
+        }
+        self.cf_tls_probing || self.cf_tls_cooldown_until.is_some_and(|until| now < until)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_start_cf_tls_epoch_probe(&mut self, epoch: u64, now: Instant) -> bool {
+        self.check_cf_tls_epoch_gate(epoch, now) == CfTlsEpochGate::HalfOpenProbe
     }
 
     fn direct_dial_cooling(&self, scope: Scope, candidate: &Candidate, now: Instant) -> bool {
@@ -1171,6 +1338,16 @@ impl Manager {
             }
         }
         let new_state = state.state(now);
+        let score = state.sustained;
+        if candidate.kind == Route::CfWss
+            && candidate.secure
+            && matches!(
+                evidence,
+                Evidence::TransportVerified | Evidence::ProtocolResponse | Evidence::Sustained
+            )
+        {
+            self.clear_cf_tls_cooldown(scope.epoch);
+        }
         if new_state != previous_state {
             crate::trace::event(
                 "route_health",
@@ -1189,7 +1366,6 @@ impl Manager {
         if candidate.kind == Route::Tcp {
             return None;
         }
-        let score = state.sustained;
         let current = self.preferred.get_mut(&scope);
         if let Some(preferred) = current {
             if preferred.candidate == *candidate {
@@ -1288,6 +1464,9 @@ impl Manager {
             if key.scope.epoch == epoch && family.open_until.is_some() && family.in_flight == 0 {
                 family.open_until = Some(now);
             }
+        }
+        if self.cf_tls_timeout_epoch == epoch && !self.cf_tls_probing {
+            self.clear_cf_tls_cooldown(epoch);
         }
         true
     }
@@ -3649,5 +3828,59 @@ mod tests {
             Err(SkipReason::RouteCooling),
             "4 consecutive -404 replies without recovery must still cool down"
         );
+    }
+
+    #[test]
+    fn cf_tls_epoch_timeout_breaker_opens_after_two_distinct_domains_and_heals_on_recovery() {
+        let now = Instant::now();
+        let wifi_e1 = (141u64 << 3) | 1;
+        let wifi_e2 = (142u64 << 3) | 1;
+        let dc203 = Scope { epoch: wifi_e1, dc: DcKey::new(203, false, false) };
+        let dc1 = Scope { epoch: wifi_e1, dc: DcKey::new(1, false, false) };
+        let cf1 = Candidate::new(Route::CfWss, "kws203.dom1.co.uk".into(), "dom1.co.uk".into(), true);
+        let cf2 = Candidate::new(Route::CfWss, "kws1.dom2.co.uk".into(), "dom2.co.uk".into(), true);
+        let cf3 = Candidate::new(Route::CfWss, "kws5.dom3.co.uk".into(), "dom3.co.uk".into(), true);
+        let mut routes = manager();
+
+        // Single CF TLS timeout must not open epoch-wide CF-TLS cooldown.
+        routes.record_cf_tls_connect_failure(wifi_e1, &cf1, FailureClass::Tls, now);
+        assert!(!routes.cf_tls_epoch_cooling(wifi_e1, now));
+
+        // A DNS failure on a second domain must not open the TLS-timeout cooldown.
+        routes.record_cf_tls_connect_failure(wifi_e1, &cf2, FailureClass::Dns, now);
+        assert!(!routes.cf_tls_epoch_cooling(wifi_e1, now));
+
+        // Second distinct domain failing with TLS/Timeout opens the bounded 30s cooldown.
+        routes.record_cf_tls_connect_failure(wifi_e1, &cf2, FailureClass::Timeout, now);
+        assert!(routes.cf_tls_epoch_cooling(wifi_e1, now));
+        assert!(routes.cf_tls_epoch_cooling(wifi_e1, now + Duration::from_secs(10)));
+
+        // Stale older epoch must never clear or mutate the active epoch's cooldown.
+        let stale_e0 = (140u64 << 3) | 1;
+        assert!(!routes.cf_tls_epoch_cooling(stale_e0, now));
+        assert!(routes.cf_tls_epoch_cooling(wifi_e1, now + Duration::from_secs(10)));
+
+        // After 30s cooldown expires, exactly ONE half-open probe is admitted; sibling sees cooling.
+        let after_30s = now + Duration::from_secs(31);
+        assert!(routes.try_start_cf_tls_epoch_probe(wifi_e1, after_30s));
+        assert!(routes.cf_tls_epoch_cooling(wifi_e1, after_30s));
+
+        // If a CF-TLS route recovers with ProtocolResponse, cooldown clears immediately.
+        let _ = routes.start(dc203, &cf3, after_30s);
+        routes.record(dc203, &cf3, Evidence::ProtocolResponse, None, after_30s);
+        assert!(!routes.cf_tls_epoch_cooling(wifi_e1, after_30s));
+
+        // While a healthy CF-TLS route exists in the same epoch, failures on other domains never open it.
+        routes.record_cf_tls_connect_failure(wifi_e1, &cf1, FailureClass::Tls, after_30s);
+        routes.record_cf_tls_connect_failure(wifi_e1, &cf2, FailureClass::Tls, after_30s);
+        assert!(!routes.cf_tls_epoch_cooling(wifi_e1, after_30s));
+
+        // New network epoch starts completely clean even after an active cooldown.
+        routes.record_cf_tls_connect_failure(wifi_e2, &cf1, FailureClass::Tls, after_30s);
+        routes.record_cf_tls_connect_failure(wifi_e2, &cf2, FailureClass::Tls, after_30s);
+        assert!(routes.cf_tls_epoch_cooling(wifi_e2, after_30s));
+        let wifi_e3 = (143u64 << 3) | 1;
+        assert!(!routes.cf_tls_epoch_cooling(wifi_e3, after_30s));
+        let _ = dc1;
     }
 }

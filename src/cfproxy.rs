@@ -1225,7 +1225,10 @@ async fn connect_resolved_cf(
     let timeout = CFPROXY_DIAL_PHASE_TIMEOUT;
     let sni = cf_sni_for_host(domain);
     let primary = ws_connect_cf(ip, domain, path, timeout, sni, secure, epoch).await;
-    if matches!(primary, Err(WsError::Tcp(_) | WsError::Tls(_) | WsError::Timeout | WsError::Io(_))) {
+    // Invalidate a cached IP when TCP/IO/overall dial fails. When TCP connected cleanly
+    // and TLS timed out (e.g. DPI blocking port 443), the IP itself is reachable so
+    // preserving it avoids an extra DNS/DoH round-trip on immediate WS/80 fallback.
+    if matches!(primary, Err(WsError::Tcp(_) | WsError::Timeout | WsError::Io(_))) {
         DNS_STATE.lock().invalidate_cached_ip(epoch, domain, ip);
     }
     if !matches!(primary, Err(WsError::Tcp(_))) {

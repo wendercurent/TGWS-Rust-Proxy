@@ -1,5 +1,5 @@
 use crate::trace::{self, Route};
-use crate::routing::{Candidate, Evidence, FailureClass, Manager, RouteUse, Scope, SkipReason};
+use crate::routing::{Candidate, CfTlsEpochGate, Evidence, FailureClass, Manager, RouteUse, Scope, SkipReason};
 use crate::cfproxy::*;
 use crate::config::*;
 use crate::crypto::*;
@@ -2179,6 +2179,7 @@ async fn serve_core<R, W>(
         candidates.first().map(|candidate| candidate.kind), candidates.len()));
 
     let mut cf_tls_attempts = 0;
+    let mut cf_tls_timeout_spent = Duration::ZERO;
     let mut cf_ws80_attempts = 0;
     let mut dial_attempts = 0u32;
     let mut route_cooling = 0u32;
@@ -2201,10 +2202,52 @@ async fn serve_core<R, W>(
         };
         for idx in indices {
             let candidate = &candidates[idx];
+            let has_non_cf_tls_fallback = candidates[idx + 1..]
+                .iter()
+                .any(|c| !(c.kind == Route::CfWss && c.secure));
             if candidate.kind == Route::CfWss {
                 let attempts = if candidate.secure { cf_tls_attempts } else { cf_ws80_attempts };
                 if attempts >= CF_ATTEMPTS_PER_SESSION {
                     continue;
+                }
+                // Once a session already spent >= 2.5s on a CF TLS/443 timeout and another
+                // user-allowed fallback candidate (WorkerWss, opted-in CfWs80, or Tcp) remains,
+                // advance immediately instead of burning a second 3-5s TLS timeout past
+                // Telegram's connect timeout.
+                if candidate.secure
+                    && has_non_cf_tls_fallback
+                    && cf_tls_timeout_spent >= Duration::from_millis(2500)
+                {
+                    continue;
+                }
+            }
+            struct CfTlsEpochProbeGuard<'a> {
+                routes: &'a parking_lot::Mutex<Manager>,
+                epoch: u64,
+                active: bool,
+            }
+            impl Drop for CfTlsEpochProbeGuard<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        self.routes.lock().release_cf_tls_epoch_probe(self.epoch);
+                    }
+                }
+            }
+            let mut cf_tls_probe_guard = None;
+            if automatic && candidate.kind == Route::CfWss && candidate.secure && has_non_cf_tls_fallback {
+                match pools.routes.lock().check_cf_tls_epoch_gate(scope.epoch, Instant::now()) {
+                    CfTlsEpochGate::Allow => {}
+                    CfTlsEpochGate::Cooling => {
+                        family_cooling += 1;
+                        continue;
+                    }
+                    CfTlsEpochGate::HalfOpenProbe => {
+                        cf_tls_probe_guard = Some(CfTlsEpochProbeGuard {
+                            routes: &pools.routes,
+                            epoch: scope.epoch,
+                            active: true,
+                        });
+                    }
                 }
             }
             let mut route_use = match RouteUse::start(&pools.routes, scope, candidate) {
@@ -2231,6 +2274,7 @@ async fn serve_core<R, W>(
                 }
             };
             trace::set_route(candidate.kind);
+            let dial_started = Instant::now();
             let acquired = tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => return,
@@ -2303,6 +2347,18 @@ async fn serve_core<R, W>(
                     if candidate.kind == Route::CfWss {
                         if candidate.secure {
                             cf_tls_attempts += 1;
+                            if matches!(failure_class, FailureClass::Tls | FailureClass::Timeout) {
+                                cf_tls_timeout_spent += dial_started.elapsed();
+                                if let Some(guard) = cf_tls_probe_guard.as_mut() {
+                                    guard.active = false;
+                                }
+                                pools.routes.lock().record_cf_tls_connect_failure(
+                                    scope.epoch,
+                                    candidate,
+                                    failure_class,
+                                    Instant::now(),
+                                );
+                            }
                         } else {
                             cf_ws80_attempts += 1;
                         }
@@ -5521,6 +5577,205 @@ mod route_policy_tests {
         );
         assert_eq!(accepts.load(Ordering::Relaxed), 1, "must not open any follow-up zombie upstream");
         let _ = epoch;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cold_cf_tls_timeout_with_wifi_ws80_opt_in_falls_back_after_single_domain_timeout() {
+        let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
+        let epoch = trace::change_network(1, 79002, true);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tls_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ws80_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tls_counter = Arc::clone(&tls_accepts);
+        let ws80_counter = Arc::clone(&ws80_accepts);
+        let server_task = tokio::spawn(async move {
+            let mut held_tls = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut first = [0u8; 1];
+                if sock.peek(&mut first).await.is_err() {
+                    continue;
+                }
+                if first[0] == 0x16 {
+                    // Simulate DPI-blackholed Cloudflare TLS/443: accept TCP, never reply to ClientHello.
+                    tls_counter.fetch_add(1, Ordering::Relaxed);
+                    held_tls.push(sock);
+                    continue;
+                }
+                ws80_counter.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        if sock.read_exact(&mut byte).await.is_err() {
+                            return;
+                        }
+                        req.push(byte[0]);
+                    }
+                    let text = String::from_utf8_lossy(&req);
+                    let key = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: "))
+                        .unwrap()
+                        .trim();
+                    let accept = crate::ws::expected_ws_accept(key);
+                    let resp = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+
+                    async fn read_masked_ws_frame(sock: &mut TcpStream) -> (u8, Vec<u8>) {
+                        let mut hdr = [0u8; 2];
+                        sock.read_exact(&mut hdr).await.unwrap();
+                        let op = hdr[0] & 0x0F;
+                        let len = (hdr[1] & 0x7F) as usize;
+                        assert!(len < 126);
+                        let mut mask = [0u8; 4];
+                        sock.read_exact(&mut mask).await.unwrap();
+                        let mut payload = vec![0u8; len];
+                        sock.read_exact(&mut payload).await.unwrap();
+                        xor_mask_in_place(&mut payload, &mask);
+                        (op, payload)
+                    }
+
+                    // Read obfuscated relay_init WS frame + one client request WS frame.
+                    let (op1, init_payload) = read_masked_ws_frame(&mut sock).await;
+                    assert_eq!(op1, OP_BINARY);
+                    assert_eq!(init_payload.len(), 64);
+                    let mut rev = [0u8; 48];
+                    for i in 0..48 {
+                        rev[i] = init_payload[8 + 47 - i];
+                    }
+                    let mut tg_enc = new_aes_ctr(&rev[..32], &rev[32..]);
+                    let _ = read_masked_ws_frame(&mut sock).await;
+
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&32u32.to_le_bytes());
+                    reply.extend_from_slice(&[0x5Au8; 32]);
+                    tg_enc.xor(&mut reply);
+                    sock.write_all(&build_frame(OP_BINARY, &reply, false)).await.unwrap();
+                    sock.write_all(&build_frame(OP_CLOSE, &[], false)).await.unwrap();
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let prev_dc_opt = DC_OPT.read().clone();
+        let prev_cf = CFPROXY_ENABLED.load(Ordering::Relaxed);
+        let prev_tcp = TCP_FALLBACK_ENABLED.load(Ordering::Relaxed);
+        let prev_workers = CF_WORKER_DOMAINS.read().clone();
+        let prev_ws80_wifi = CF_WS80_WIFI.load(Ordering::Relaxed);
+        let prev_domains = crate::balancer::BALANCER.read().get_domains_for_dc(203);
+        let prev_fixture = crate::ws::LOOPBACK_FIXTURE.lock().clone();
+
+        DC_OPT.write().clear();
+        CFPROXY_ENABLED.store(true, Ordering::Relaxed);
+        TCP_FALLBACK_ENABLED.store(false, Ordering::Relaxed);
+        CF_WORKER_DOMAINS.write().clear();
+        CF_WS80_WIFI.store(true, Ordering::Relaxed);
+        let test_domains = vec![
+            "cf-a.co.uk".to_string(),
+            "cf-b.co.uk".to_string(),
+            "cf-c.co.uk".to_string(),
+        ];
+        crate::balancer::BALANCER.write().update_domains_list(&test_domains);
+        for d in &test_domains {
+            let host = format!("kws203.{d}");
+            crate::cfproxy::seed_dns_cache_for_test(epoch, &host, "127.0.0.1");
+            let host1 = format!("kws1.{d}");
+            crate::cfproxy::seed_dns_cache_for_test(epoch, &host1, "127.0.0.1");
+        }
+        *crate::ws::LOOPBACK_FIXTURE.lock() = Some((port, Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        )));
+
+        struct Restore {
+            dc_opt: HashMap<i32, String>,
+            cf: bool,
+            tcp: bool,
+            workers: Vec<String>,
+            ws80_wifi: bool,
+            domains: Vec<String>,
+            fixture: Option<(u16, Arc<rustls::ClientConfig>)>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::ws::LOOPBACK_FIXTURE.lock() = self.fixture.take();
+                *DC_OPT.write() = std::mem::take(&mut self.dc_opt);
+                CFPROXY_ENABLED.store(self.cf, Ordering::Relaxed);
+                TCP_FALLBACK_ENABLED.store(self.tcp, Ordering::Relaxed);
+                *CF_WORKER_DOMAINS.write() = std::mem::take(&mut self.workers);
+                CF_WS80_WIFI.store(self.ws80_wifi, Ordering::Relaxed);
+                crate::balancer::BALANCER.write().update_domains_list(&self.domains);
+            }
+        }
+        let _restore = Restore {
+            dc_opt: prev_dc_opt,
+            cf: prev_cf,
+            tcp: prev_tcp,
+            workers: prev_workers,
+            ws80_wifi: prev_ws80_wifi,
+            domains: prev_domains,
+            fixture: prev_fixture,
+        };
+
+        let secret = [0x33u8; 16];
+        let cancel = CancellationToken::new();
+        let pools = Arc::new(ProxyPools::new(cancel.clone()));
+        let started = Instant::now();
+        let (mut client, proxy) = tokio::io::duplex(16 * 1024);
+        let (p_read, p_write) = tokio::io::split(proxy);
+        let serve = tokio::spawn(trace::SESSION.scope(
+            trace::Session::new(79002, 1),
+            async move {
+                serve_core(
+                    &pools,
+                    p_read,
+                    p_write,
+                    "cold-dc203-ws80".into(),
+                    secret.to_vec(),
+                    cancel,
+                )
+                .await;
+            },
+        ));
+
+        let init = client_init(&secret, 203);
+        let (_, mut up_enc, _) = decode_client_init(&init, &secret, false).unwrap();
+        client.write_all(&init).await.unwrap();
+        let mut req = Vec::with_capacity(36);
+        req.extend_from_slice(&32u32.to_le_bytes());
+        req.extend_from_slice(&[0x22u8; 32]);
+        up_enc.xor(&mut req);
+        client.write_all(&req).await.unwrap();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(7), client.read_to_end(&mut received))
+            .await
+            .expect("cold DC 203 with Wi-Fi WS/80 opt-in must fall back well under 7s instead of burning 10s+ across 2 CF TLS domains")
+            .unwrap();
+        serve.await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(received.len(), 36);
+        assert_eq!(ws80_accepts.load(Ordering::Relaxed), 1);
+        // Only ONE CF TLS domain (base + 1 full-SNI retry = 2 TLS accepts) should be tried
+        // before advancing to the opted-in CfWs80 fallback, NOT 2 CF TLS domains (4 TLS accepts).
+        assert!(
+            tls_accepts.load(Ordering::Relaxed) <= 2,
+            "cold session must not burn a second CF TLS domain timeout when fallback remains; got {} TLS accepts in {:?}",
+            tls_accepts.load(Ordering::Relaxed),
+            elapsed
+        );
+        assert!(
+            elapsed < Duration::from_secs(7),
+            "cold DC 203 fallback took too long: {:?}",
+            elapsed
+        );
         server_task.abort();
     }
 }
