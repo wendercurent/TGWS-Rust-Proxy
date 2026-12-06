@@ -1,6 +1,6 @@
 # Agent Skills
 
-The five TGWS skills in `.agents/skills` came from the owner-provided TGWS-Agent-Skills.zip, SHA-256 `aac8176c3a423f4eafde5b3eb6567b0171ed0c870d42451fa729d16c8ff3de22`. They matched the copy already discovered at the parent workspace. This branch carries the project copy with two small clarifications for isolated laptop builds and PARTIAL results. The archive contains Markdown only. Its instructions refer to the existing tools, with no executable hooks or extra packages.
+The project skills in `.agents/skills` include the five core TGWS skills from the owner-provided TGWS-Agent-Skills.zip (SHA-256 `aac8176c3a423f4eafde5b3eb6567b0171ed0c870d42451fa729d16c8ff3de22`) plus the project-authored `tgws-emulator-testing` skill for the permanent local Android Emulator A/B/C stand on drive `D:`. They are Markdown-only skills referring to existing tools, with no executable hooks or extra packages.
 
 | Source | Reviewed version and use |
 | --- | --- |

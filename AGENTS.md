@@ -48,6 +48,6 @@
 - Track progress concisely in `docs/WORKLOG.md` after each verified stage.
 
 ## 5. Agent Skills
-- Read `tgws-workspace-safety` before edits, builds or tests. For known fixes use `systematic-debugging`, `test-driven-development` and `tgws-regression-audit`. Use `tgws-network-testing` for transports and `tgws-device-testing` for field checks.
+- Read `tgws-workspace-safety` before edits, builds or tests. For known fixes use `systematic-debugging`, `test-driven-development` and `tgws-regression-audit`. Use `tgws-network-testing` for transports, `tgws-emulator-testing` for repeatable local AVD A/B/C runs, and `tgws-device-testing` for physical handset checks.
 - Review each fix with `requesting-code-review` and check fresh evidence with `verification-before-completion`. Use `tgws-release-gate` before any merge or release readiness claim.
 - Project skills live under `.agents/skills`. If absent from the current catalog, read their `SKILL.md` files directly. See [skill provenance](docs/AGENT-SKILLS.md).
