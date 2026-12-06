@@ -6,6 +6,7 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -14,6 +15,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
+internal object ProxyTileSync {
+    fun requestSync(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        ProxyTileService.requestSync(context)
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.N)
 class ProxyTileService : TileService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -90,6 +99,7 @@ class ProxyTileService : TileService() {
     }
 
     companion object {
+        @RequiresApi(Build.VERSION_CODES.N)
         fun requestSync(context: Context) {
             runCatching {
                 requestListeningState(context, ComponentName(context, ProxyTileService::class.java))

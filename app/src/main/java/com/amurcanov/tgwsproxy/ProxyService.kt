@@ -248,7 +248,8 @@ class ProxyService : Service() {
                 legacyInfo?.type == ConnectivityManager.TYPE_MOBILE -> 2
             else -> 3
         }
-        val validated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        val validated = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+            capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
         val hasInternet = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             ?: (legacyInfo != null)
         val links = active?.let(connectivity::getLinkProperties)?.let {
@@ -705,7 +706,7 @@ class ProxyService : Service() {
             clearWs80Suggestion(this, acknowledgeCurrentOutage = false)
             ws80AcknowledgedGeneration = 0L
         }
-        ProxyTileService.requestSync(this)
+        ProxyTileSync.requestSync(this)
     }
 
     private fun updateWs80SuggestionNotification(active: Boolean) {

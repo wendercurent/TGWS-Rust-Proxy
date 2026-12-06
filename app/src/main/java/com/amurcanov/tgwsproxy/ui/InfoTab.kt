@@ -7,6 +7,7 @@ import android.os.Build
 import android.widget.Toast
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -154,7 +155,7 @@ fun InfoTab(settingsStore: SettingsStore) {
                 InfoRow(R.drawable.ic_tabler_file_description, R.string.build_report, stringResource(R.string.report_subtitle)) {
                     val logs = if (BuildConfig.DEBUG) LogManager.logs.value else emptyList()
                     val report = buildSupportReport(savedPort, savedPoolSize, savedCfEnabled, logs, context)
-                    context.getSystemService(ClipboardManager::class.java)
+                    ContextCompat.getSystemService(context, ClipboardManager::class.java)
                         ?.setPrimaryClip(ClipData.newPlainText("TGWS support report", report))
                     Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
                 }
