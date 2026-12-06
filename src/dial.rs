@@ -14,7 +14,20 @@ const ADDRESS_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 static TOTAL: Semaphore = Semaphore::const_new(16);
 static PRECONNECT_TOTAL: Semaphore = Semaphore::const_new(2);
 static HOSTS: Lazy<Mutex<HashMap<(bool, String), Weak<Semaphore>>>> = Lazy::new(Mutex::default);
-static CF_DOMAINS: Lazy<Mutex<HashMap<String, Weak<Semaphore>>>> = Lazy::new(Mutex::default);
+const CF_DOMAIN_LIMIT: usize = 8;
+static CF_MEDIA_TOTAL: Semaphore = Semaphore::const_new(crate::config::CFPROXY_GLOBAL_PARALLEL - 1);
+static CF_DOMAINS: Lazy<Mutex<HashMap<String, Weak<CfDomainSlots>>>> = Lazy::new(Mutex::default);
+
+struct CfDomainSlots {
+    total: Arc<Semaphore>,
+    media: Arc<Semaphore>,
+}
+
+pub(crate) struct CfDomainPermit {
+    _slots: Arc<CfDomainSlots>,
+    _total: OwnedSemaphorePermit,
+    _media: Option<OwnedSemaphorePermit>,
+}
 
 type DialPermit = (OwnedSemaphorePermit, SemaphorePermit<'static>);
 
@@ -54,23 +67,33 @@ pub fn try_cf_domain(host: &str) -> Option<OwnedSemaphorePermit> {
     host_slots(host, 1, false).try_acquire_owned().ok()
 }
 
-pub async fn acquire_cf_domain(base_domain: &str, limit: usize) -> io::Result<OwnedSemaphorePermit> {
+pub(crate) async fn acquire_cf_media_slot() -> SemaphorePermit<'static> {
+    CF_MEDIA_TOTAL.acquire().await.expect("CF media slots remain open")
+}
+
+pub(crate) async fn acquire_cf_domain(base_domain: &str, media: bool) -> io::Result<CfDomainPermit> {
     let slots = {
         let mut domains = CF_DOMAINS.lock();
-        domains.retain(|_, sem| sem.strong_count() != 0);
-        if let Some(sem) = domains.get(base_domain).and_then(Weak::upgrade) {
-            sem
+        domains.retain(|_, slots| slots.strong_count() != 0);
+        if let Some(slots) = domains.get(base_domain).and_then(Weak::upgrade) {
+            slots
         } else {
-            let sem = Arc::new(Semaphore::new(limit));
-            domains.insert(base_domain.to_owned(), Arc::downgrade(&sem));
-            sem
+            let slots = Arc::new(CfDomainSlots {
+                total: Arc::new(Semaphore::new(CF_DOMAIN_LIMIT)),
+                media: Arc::new(Semaphore::new(CF_DOMAIN_LIMIT - 1)),
+            });
+            domains.insert(base_domain.to_owned(), Arc::downgrade(&slots));
+            slots
         }
     };
     tokio::time::timeout(SLOT_WAIT, async {
-        slots
-            .acquire_owned()
-            .await
-            .expect("cf domain slots remain open")
+        let media = if media {
+            Some(slots.media.clone().acquire_owned().await.expect("CF media slots remain open"))
+        } else {
+            None
+        };
+        let total = slots.total.clone().acquire_owned().await.expect("CF domain slots remain open");
+        CfDomainPermit { _slots: slots, _total: total, _media: media }
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "cf domain dial budget busy"))
@@ -121,6 +144,22 @@ async fn first_connected<T>(
             Err(_) => preferred.await,
         },
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cf_domain_media_leaves_room_for_the_interactive_dial() {
+    let domain = "media-contended.example";
+    let mut media = Vec::new();
+    for _ in 0..7 {
+        media.push(acquire_cf_domain(domain, true).await.unwrap());
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(40), acquire_cf_domain(domain, true))
+        .await.is_err(), "an eighth media dial must wait");
+    let foreground = tokio::time::timeout(Duration::from_millis(40), acquire_cf_domain(domain, false))
+        .await.expect("interactive dial must not wait behind media").unwrap();
+    drop(foreground);
+    drop(media);
 }
 
 #[cfg(test)]

@@ -1220,10 +1220,16 @@ async fn try_cfproxy_base_domain(
     if !cfproxy_429_cooldown_remaining(scope.epoch, base_domain).is_zero() {
         return Err(WsError::Busy);
     }
-    let _permit = acquire_cfproxy_attempt_slot_bounded().await.ok_or(WsError::Busy)?;
-    let _host_permit = crate::dial::acquire_cf_domain(base_domain, 8)
-        .await
-        .map_err(|_| WsError::Busy)?;
+    let media = scope.dc.is_media != 0;
+    let admission = async {
+        let media_slot = if media { Some(crate::dial::acquire_cf_media_slot().await) } else { None };
+        let domain_slot = crate::dial::acquire_cf_domain(base_domain, media)
+            .await.map_err(|_| WsError::Busy)?;
+        let global_slot = acquire_cfproxy_attempt_slot_bounded().await.ok_or(WsError::Busy)?;
+        Ok::<_, WsError>((media_slot, domain_slot, global_slot))
+    };
+    let _permits = tokio::time::timeout(Duration::from_millis(750), admission)
+        .await.map_err(|_| WsError::Busy)??;
     let result = cf_connect_domain(&candidate.host, ws_path, candidate.secure).await;
     match &result {
         Ok(_) => clear_cfproxy_429_cooldown(scope.epoch, base_domain),
