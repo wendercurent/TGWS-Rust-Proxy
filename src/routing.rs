@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CACHE_TTL: u64 = 12 * 60 * 60;
@@ -76,7 +77,9 @@ pub(crate) enum Evidence {
     Reachable,
     TransportVerified,
     ProtocolResponse,
+    // Delivered-byte threshold. This does not certify session duration.
     Sustained,
+    InvalidEnvelope,
     DialFailure,
     NetworkDialFailure,
     PeerFailure,
@@ -232,12 +235,9 @@ fn read_hints(path: &std::path::Path, now: u64) -> Vec<Hint> {
         .unwrap_or_default()
 }
 
-fn write_hint(path: PathBuf, hint: Hint) {
+fn flush_hint_snapshot(path: PathBuf, pending: &Mutex<Option<Vec<Hint>>>) {
     let _guard = CACHE_IO.lock();
-    let mut hints = read_hints(&path, unix_time());
-    hints.retain(|old| (old.network, old.dc, old.media) != (hint.network, hint.dc, hint.media));
-    hints.insert(0, hint);
-    hints.truncate(MAX_HINTS);
+    let Some(hints) = pending.lock().take() else { return };
     let tmp = path.with_extension("tmp");
     if let Ok(data) = serde_json::to_vec(&StoredHints { version: 1, hints }) {
         if std::fs::write(&tmp, data).is_ok() {
@@ -353,6 +353,7 @@ pub(crate) struct Manager {
     preferred: HashMap<Scope, Preferred>,
     hints: Vec<Hint>,
     path: Option<PathBuf>,
+    pending_hint_write: Arc<Mutex<Option<Vec<Hint>>>>,
     next_retry: Option<(u64, Instant)>,
     last_payload: Option<(u64, Instant)>,
     changes: VecDeque<(u64, serde_json::Value)>,
@@ -394,6 +395,7 @@ impl Manager {
             preferred: HashMap::new(),
             hints: Vec::new(),
             path: None,
+            pending_hint_write: Arc::default(),
             next_retry: None,
             last_payload: None,
             changes: VecDeque::new(),
@@ -1082,7 +1084,7 @@ impl Manager {
         evidence: Evidence,
         peer: Option<SocketAddr>,
         now: Instant,
-    ) -> Option<(PathBuf, Hint)> {
+    ) -> Option<PathBuf> {
         let state = self.health.get_mut(&(scope, candidate.clone()))?;
         state.updated = now;
         if let Some(peer) = peer {
@@ -1092,6 +1094,25 @@ impl Manager {
             state.endpoints.insert(peer, evidence);
         }
         let previous_state = state.state(now);
+        let mut removed_hint = false;
+        if evidence == Evidence::InvalidEnvelope {
+            state.response = false;
+            state.last_protocol_response_at = None;
+            state.sustained = 0;
+            state.probation = true;
+            if self.preferred.get(&scope).is_some_and(|entry| entry.candidate == *candidate) {
+                self.preferred.remove(&scope);
+            }
+            if scope.dc.is_test == 0 && candidate.cacheable() {
+                let identity = network_identity(scope.epoch);
+                let previous_len = self.hints.len();
+                self.hints.retain(|hint| {
+                    hint.network != identity || hint.dc != scope.dc.dc
+                        || hint.media != (scope.dc.is_media != 0) || hint.host != candidate.host
+                });
+                removed_hint = self.hints.len() < previous_len;
+            }
+        }
         if candidate.kind == Route::DirectWss {
             state.direct_dial_failures = if evidence == Evidence::NetworkDialFailure {
                 let (window_start, count) = state.direct_dial_failures
@@ -1117,7 +1138,7 @@ impl Manager {
                     state.sustained = state.sustained.saturating_add(1).min(8);
                 }
             }
-            Evidence::DialFailure | Evidence::NetworkDialFailure | Evidence::PeerFailure | Evidence::ResponseTimeout | Evidence::TransportError(_) => {
+            Evidence::DialFailure | Evidence::NetworkDialFailure | Evidence::PeerFailure | Evidence::ResponseTimeout | Evidence::TransportError(_) | Evidence::InvalidEnvelope => {
                 if state.last_failure.is_none_or(|previous| {
                     now.saturating_duration_since(previous) > self.policy.failure_window
                 }) && !state.probation
@@ -1153,7 +1174,7 @@ impl Manager {
         }
 
         if !matches!(evidence, Evidence::ProtocolResponse | Evidence::Sustained) {
-            return None;
+            return removed_hint.then(|| self.queue_hint_snapshot()).flatten();
         }
         // Keep raw TCP in its configured fallback position even after it responds.
         if candidate.kind == Route::Tcp {
@@ -1229,12 +1250,19 @@ impl Manager {
             host: candidate.host.clone(),
             valid_until: now + CACHE_TTL,
         };
-        let path = self.path.clone()?;
+        self.path.as_ref()?;
         self.hints
             .retain(|old| (old.network, old.dc, old.media) != (hint.network, hint.dc, hint.media));
-        self.hints.insert(0, hint.clone());
+        self.hints.insert(0, hint);
         self.hints.truncate(MAX_HINTS);
-        Some((path, hint))
+        self.queue_hint_snapshot()
+    }
+
+    fn queue_hint_snapshot(&self) -> Option<PathBuf> {
+        let path = self.path.clone()?;
+        // A queued writer always uses the latest snapshot, including any revocations.
+        *self.pending_hint_write.lock() = Some(self.hints.clone());
+        Some(path)
     }
 
     pub(crate) fn retry_cooled_routes(&mut self, epoch: u64, now: Instant) -> bool {
@@ -1585,7 +1613,7 @@ impl<'a> RouteUse<'a> {
         // Per-DC/per-role MTProto TransportError (e.g. -404) proves the underlying
         // transport reached Telegram; it must only degrade this (Scope, Candidate)
         // and must NOT open the cross-DC family circuit breaker.
-        if matches!(evidence, Evidence::TransportError(_)) {
+        if matches!(evidence, Evidence::TransportError(_) | Evidence::InvalidEnvelope) {
             if let Some((_, gen)) = self.family.take() {
                 manager.finish_family_gen(self.scope, self.candidate, Some(gen), None, now);
             }
@@ -1614,10 +1642,9 @@ impl<'a> RouteUse<'a> {
                 health.latency_ms = Some(ms);
             }
         }
-        if let Some((path, hint)) =
-            manager.record(self.scope, self.candidate, evidence, peer, now)
-        {
-            tokio::task::spawn_blocking(move || write_hint(path, hint));
+        if let Some(path) = manager.record(self.scope, self.candidate, evidence, peer, now) {
+            let pending = manager.pending_hint_write.clone();
+            tokio::task::spawn_blocking(move || flush_hint_snapshot(path, &pending));
         }
         if matches!(evidence, Evidence::ProtocolResponse | Evidence::Sustained)
             && std::mem::take(&mut self.route_probe)
@@ -1839,7 +1866,7 @@ mod tests {
             host: "kws2-1.web.telegram.org".into(),
             valid_until: now + CACHE_TTL,
         };
-        write_hint(path.clone(), hint);
+        flush_hint_snapshot(path.clone(), &Mutex::new(Some(vec![hint])));
         assert_eq!(read_hints(&path, now).len(), 1);
         assert!(read_hints(&path, now + CACHE_TTL).is_empty());
         std::fs::write(&path, br#"{"version":99,"hints":[]}"#).unwrap();
@@ -2140,6 +2167,49 @@ mod tests {
         assert_eq!(diag["exhausted"][0]["dc"], 1);
         assert_eq!(diag["exhausted"][0]["reason"], "family_cooling");
         assert_eq!(diag["exhausted"][0]["attempts"], 0);
+    }
+
+    #[test]
+    fn invalid_envelope_revokes_only_the_implicated_candidate() {
+        let now = Instant::now();
+        let main = key((133 << 3) | 2, false, false);
+        let media = key(main.epoch, true, false);
+        let cf = route(Route::CfWss, "kws2.edge.co.uk");
+        let mut routes = manager();
+        for scope in [main, media] {
+            routes.start(scope, &cf, now).unwrap();
+            routes.record(scope, &cf, Evidence::ProtocolResponse, None, now);
+            routes.record(scope, &cf, Evidence::Sustained, None, now);
+        }
+        routes.record(main, &cf, Evidence::InvalidEnvelope, None, now);
+        assert!(!routes.preferred.contains_key(&main));
+        assert!(routes.preferred.contains_key(&media));
+        assert_eq!(routes.diagnostics(main.epoch, now)["workingRoutes"], 1);
+    }
+
+    #[test]
+    fn a_queued_hint_write_cannot_restore_revoked_evidence() {
+        let now = Instant::now();
+        let scope = key((134 << 3) | 2, false, false);
+        let direct = route(Route::DirectWss, "kws2.web.telegram.org");
+        assert!(direct.cacheable());
+        let identity_before = *NETWORK_ID.lock();
+        set_network_identity(scope.epoch, 134);
+        let path = std::env::temp_dir().join(format!("tgws-revoked-hint-{}.json", std::process::id()));
+        let mut routes = manager();
+        routes.path = Some(path.clone());
+        routes.start(scope, &direct, now).unwrap();
+        let initial_write = routes.record(scope, &direct, Evidence::Sustained, None, now);
+        let revocation_write = routes.record(scope, &direct, Evidence::InvalidEnvelope, None, now);
+        *NETWORK_ID.lock() = identity_before;
+        assert_eq!(initial_write.as_ref(), Some(&path));
+        assert_eq!(revocation_write.as_ref(), Some(&path));
+        for job in [revocation_write, initial_write] {
+            flush_hint_snapshot(job.unwrap(), &routes.pending_hint_write);
+        }
+        assert!(path.exists());
+        assert!(read_hints(&path, unix_time()).is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

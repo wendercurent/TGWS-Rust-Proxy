@@ -801,9 +801,10 @@ where
                             }
                         }
                         trace::ReplyClass::FramedPayload => framed = true,
-                        trace::ReplyClass::InvalidEnvelope => {
+                        trace::ReplyClass::InvalidEnvelope if !invalid_envelope => {
                             invalid_envelope = true;
                             trace::event("transport_envelope_invalid", format_args!("direction=downstream"));
+                            observe(Evidence::InvalidEnvelope);
                         }
                         _ => {}
                     }
@@ -875,7 +876,7 @@ where
         trace::event("transport_record_incomplete", format_args!("direction=downstream"));
     }
     trace::event("relay_end", format_args!("reason={close_reason} read_bytes={upstream_read} up_bytes={up_bytes} down_bytes={down_bytes}"));
-    if !has_response && !transport_error && up_bytes > 0 {
+    if !has_response && !transport_error && !invalid_envelope && up_bytes > 0 {
         if matches!(close_reason, "probe_timeout" | "first_response_timeout" | "idle_timeout") {
             observe(Evidence::ResponseTimeout);
         } else if close_reason.starts_with("upstream_") {
@@ -1056,7 +1057,7 @@ async fn bridge_tcp_observed<CR, CW>(
                         Err(_) => return Err(TcpClose::ClientBackpressure),
                     }
                     let sent = up_bytes.load(Ordering::Relaxed) > 0;
-                    if !reported_response && !transport_error && sent {
+                    if !reported_response && !transport_error && !invalid_envelope && sent {
                         if !reported_peer_failure {
                             reported_peer_failure = true;
                             observe(Evidence::PeerFailure);
@@ -1087,9 +1088,10 @@ async fn bridge_tcp_observed<CR, CW>(
                     }
                 }
                 trace::ReplyClass::FramedPayload => framed = true,
-                trace::ReplyClass::InvalidEnvelope => {
+                trace::ReplyClass::InvalidEnvelope if !invalid_envelope => {
                     invalid_envelope = true;
                     trace::event("transport_envelope_invalid", format_args!("direction=downstream"));
+                    observe(Evidence::InvalidEnvelope);
                 }
                 _ => {}
             });
@@ -1134,6 +1136,7 @@ async fn bridge_tcp_observed<CR, CW>(
     };
     if !reported_response
         && !transport_error
+        && !invalid_envelope
         && !reported_peer_failure
         && up_bytes.load(Ordering::Relaxed) > 0
     {
@@ -2249,13 +2252,6 @@ async fn serve_core<R, W>(
                         clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token, probe_timeout,
                         |evidence| {
                             route_use.observe(evidence, peer);
-                            if evidence == Evidence::ProtocolResponse && candidate.kind == Route::CfWss
-                                && scope.epoch == trace::network() && !candidate.target.is_empty()
-                            {
-                                crate::balancer::BALANCER
-                                    .write()
-                                    .update_domain_for_dc(signed_dc, &candidate.target);
-                            }
                             if evidence == Evidence::ProtocolResponse && candidate.kind == Route::DirectWss && candidate.secure
                                 && scope.epoch == trace::network() && !is_test_dc {
                                 if let Some(target) = direct_target.clone() {
@@ -4769,6 +4765,48 @@ mod route_policy_tests {
                 "case {case_name} must NEVER emit ProtocolResponse/Sustained (would falsely pin BALANCER): {events:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn late_invalid_envelope_revokes_early_ws_evidence() {
+        let (ws, mut peer) = crate::ws::tests::loopback_ws().await;
+        let (mut client, proxy) = tokio::io::duplex(2048);
+        client.write_all(b"client-req-bytes").await.unwrap();
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let (early_tx, early_rx) = tokio::sync::oneshot::channel();
+        let peer_task = tokio::spawn(async move {
+            let mut request = [0; 22];
+            peer.read_exact(&mut request).await.unwrap();
+            let mut cipher = cipher();
+            let mut valid = [0x55; 32];
+            valid[..4].copy_from_slice(&28u32.to_le_bytes());
+            cipher.xor(&mut valid);
+            peer.write_all(&build_frame(OP_BINARY, &valid, false)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), early_rx).await.unwrap().unwrap();
+            let mut invalid = 7u32.to_le_bytes();
+            cipher.xor(&mut invalid);
+            peer.write_all(&build_frame(OP_BINARY, &invalid, false)).await.unwrap();
+            peer.write_all(&build_frame(OP_CLOSE, &[], false)).await.unwrap();
+        });
+
+        let mut events = Vec::new();
+        let mut early_tx = Some(early_tx);
+        trace::SESSION.scope(trace::Session::new(301, 2), async {
+            trace::set_protocol(PROTO_INTERMEDIATE_INT);
+            bridge_ws_detailed(
+                read, write, ws, "late-invalid".into(), 203, false, None,
+                cipher(), cipher(), cipher(), cipher(), CancellationToken::new(),
+                Some(Duration::from_secs(2)), |evidence| {
+                    events.push(evidence);
+                    if evidence == Evidence::ProtocolResponse {
+                        early_tx.take().unwrap().send(()).unwrap();
+                    }
+                },
+            ).await
+        }).await;
+        peer_task.await.unwrap();
+        assert_eq!(events, vec![Evidence::ProtocolResponse, Evidence::InvalidEnvelope]);
     }
 
     #[tokio::test]

@@ -46,14 +46,6 @@ impl Balancer {
         }
     }
 
-    pub fn update_domain_for_dc(&mut self, dc_id: i32, domain: &str) -> bool {
-        if self.dc_to_domain.get(&dc_id).map(|s| s.as_str()) == Some(domain) {
-            return false;
-        }
-        self.dc_to_domain.insert(dc_id, domain.to_string());
-        true
-    }
-
     pub fn get_domains_for_dc(&self, dc_id: i32) -> Vec<String> {
         let mut result = Vec::new();
         let current_domain = self.dc_to_domain.get(&dc_id).cloned();
@@ -81,14 +73,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_working_cf_domain_stays_first_for_its_signed_dc() {
+    fn domain_configuration_exposes_each_candidate_once() {
         let mut routes = Balancer::new();
-        routes.update_domains_list(&["a.example".into(), "b.example".into()]);
-        routes.update_domain_for_dc(2, "a.example");
-        routes.update_domain_for_dc(-2, "b.example");
-        for _ in 0..5 {
-            assert_eq!(routes.get_domains_for_dc(2)[0], "a.example");
-            assert_eq!(routes.get_domains_for_dc(-2)[0], "b.example");
+        let expected = vec!["a.example".to_owned(), "b.example".to_owned()];
+        routes.update_domains_list(&expected);
+        for dc in [2, -2, 203, -203] {
+            let mut candidates = routes.get_domains_for_dc(dc);
+            candidates.sort();
+            assert_eq!(candidates, expected);
         }
     }
 }
