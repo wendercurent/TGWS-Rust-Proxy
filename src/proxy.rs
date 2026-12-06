@@ -4810,7 +4810,7 @@ mod route_policy_tests {
     }
 
     #[tokio::test]
-    async fn parallel_load_1_2_4_8_16_clients_measures_ttfb_throughput_and_zero_leaks() {
+    async fn parallel_load_measures_first_byte_complete_record_and_throughput() {
         use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
         let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
@@ -4844,18 +4844,28 @@ mod route_policy_tests {
         let srv_cfg = server_cfg.clone();
         let server_cancel = CancellationToken::new();
         let srv_cancel = server_cancel.clone();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let srv_accepted = accepted.clone();
         let ws_server = tokio::spawn(async move {
+            let mut peers = tokio::task::JoinSet::new();
+            let mut joined = 0;
             loop {
                 let tcp = tokio::select! {
                     _ = srv_cancel.cancelled() => break,
+                    result = peers.join_next(), if !peers.is_empty() => {
+                        result.unwrap().unwrap();
+                        joined += 1;
+                        continue;
+                    }
                     acc = listener.accept() => match acc {
                         Ok((s, _)) => s,
-                        Err(_) => break,
+                        Err(error) => panic!("load fixture listener failed: {error}"),
                     }
                 };
+                srv_accepted.fetch_add(1, Ordering::Relaxed);
                 let cfg = srv_cfg.clone();
                 let body = srv_payload.clone();
-                tokio::spawn(async move {
+                peers.spawn(async move {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                     let Ok(start) = tokio_rustls::LazyConfigAcceptor::new(
                         rustls::server::Acceptor::default(),
@@ -4921,6 +4931,12 @@ mod route_policy_tests {
                     let _ = tls.flush().await;
                 });
             }
+            drop(listener);
+            while let Some(result) = peers.join_next().await {
+                result.unwrap();
+                joined += 1;
+            }
+            joined
         });
 
         let prev_dc_opt = DC_OPT.read().clone();
@@ -4980,6 +4996,7 @@ mod route_policy_tests {
 
         for concurrency in [1usize, 2, 4, 8, 16] {
             let wave_start = Instant::now();
+            let accepted_before = accepted.load(Ordering::Relaxed);
             let mut tasks = tokio::task::JoinSet::new();
             for i in 0..concurrency {
                 let pools = Arc::clone(&pools);
@@ -5015,14 +5032,25 @@ mod route_policy_tests {
                     up_enc.xor(&mut req);
                     client.write_all(&req).await.unwrap();
 
-                    let mut first_buf = [0u8; 16];
-                    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut first_buf))
+                    let mut header = [0u8; 4];
+                    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut header[..1]))
                         .await
                         .expect("first byte timeout")
                         .unwrap();
                     let ttfb_ms = started.elapsed().as_millis() as u64;
-                    let mut raw = Vec::with_capacity(expected.len() + 32);
-                    raw.extend_from_slice(&first_buf);
+                    let first_record = tokio::time::timeout(Duration::from_secs(10), async {
+                        client.read_exact(&mut header[1..]).await.unwrap();
+                        down_dec.xor(&mut header);
+                        let record_len = u32::from_le_bytes(header) as usize;
+                        assert_eq!(record_len, 32 * 1024);
+                        let mut record = vec![0u8; record_len];
+                        client.read_exact(&mut record).await.unwrap();
+                        down_dec.xor(&mut record);
+                        assert_eq!(record, expected[..record_len]);
+                        record
+                    }).await.expect("first complete record timeout");
+                    let first_record_ms = started.elapsed().as_millis() as u64;
+                    let mut raw = Vec::with_capacity(expected.len() - first_record.len() + 12);
                     tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut raw))
                         .await
                         .expect("stream completion timeout")
@@ -5031,37 +5059,50 @@ mod route_policy_tests {
                     serve.await.unwrap();
 
                     let mut assembled = Vec::with_capacity(expected.len());
+                    assembled.extend_from_slice(&first_record);
                     let mut pos = 0usize;
-                    while pos + 4 <= raw.len() {
+                    while pos < raw.len() {
+                        assert!(raw.len() - pos >= 4, "trailing partial record header");
                         let len = LittleEndian::read_u32(&raw[pos..pos + 4]) as usize;
                         pos += 4;
+                        assert_eq!(len, 32 * 1024);
                         assert!(pos + len <= raw.len());
                         assembled.extend_from_slice(&raw[pos..pos + len]);
                         pos += len;
                     }
                     assert_eq!(assembled, expected);
-                    ttfb_ms
+                    (ttfb_ms, first_record_ms)
                 });
             }
             let mut ttfbs = Vec::with_capacity(concurrency);
+            let mut record_times = Vec::with_capacity(concurrency);
             while let Some(res) = tasks.join_next().await {
-                ttfbs.push(res.unwrap());
+                let (ttfb, first_record) = res.unwrap();
+                ttfbs.push(ttfb);
+                record_times.push(first_record);
             }
             ttfbs.sort_unstable();
+            record_times.sort_unstable();
             let elapsed_s = wave_start.elapsed().as_secs_f64().max(0.001);
             let total_mib = (concurrency * payload.len()) as f64 / (1024.0 * 1024.0);
+            let sockets = accepted.load(Ordering::Relaxed) - accepted_before;
             println!(
-                "load_wave concurrency={concurrency} ok={}/{} ttfb_p50_ms={} ttfb_max_ms={} throughput_mibs={:.2}",
+                "load_wave concurrency={concurrency} completed={} upstream_sockets={sockets} ttfb_p50_ms={} ttfb_max_ms={} first_record_p50_ms={} first_record_max_ms={} throughput_mibs={:.2}",
                 ttfbs.len(),
-                concurrency,
                 ttfbs[ttfbs.len() / 2],
-                ttfbs.last().copied().unwrap_or(0),
+                ttfbs[ttfbs.len() - 1],
+                record_times[record_times.len() / 2],
+                record_times[record_times.len() - 1],
                 total_mib / elapsed_s,
             );
             assert_eq!(ttfbs.len(), concurrency);
         }
         drop(_restore);
-        let _ = ws_server.await;
+        let joined = tokio::time::timeout(Duration::from_secs(3), ws_server)
+            .await.expect("load fixture peer tasks did not finish").unwrap();
+        let sockets = accepted.load(Ordering::Relaxed);
+        assert_eq!(joined, sockets);
+        println!("load_fixture upstream_sockets={sockets} upstream_tasks_joined={joined}");
     }
 
     #[tokio::test]

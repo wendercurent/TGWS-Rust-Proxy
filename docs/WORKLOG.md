@@ -158,3 +158,8 @@
 
 - Immediate default-network updates and debounced property changes use separate jobs. A queued callback for a short-lived default advances the epoch using the actual latest default. On API 21–23 the service listens for legacy default switches and network property callbacks. API 23 reports the active handle. API 21–22 associates a unique matching connected network when possible and falls back to a type-only observation if ambiguous. Sockets use the OS default path and no process binding was added.
 - Main-PC Windows Android JVM: 41 PASS with legacy loss/replacement and short-lived-default policy regressions. Exact isolated ARM64 APK SHA-256 `3e633ab80af7388bc7b45bad1ab0590b6df42f303ecece0d1992c83d79910d8b`, native `7fdd4d2b7c7ffe76730eb1df7ec1a96fa08e383e9b68f16c356699055bfa0689`. Debug signer, alignment and embedded payload verified. API 21–23 callbacks, socket path under handover and Android instrumentation are NOT TESTED on hardware.
+
+### R8 — measure complete records and fixture resources
+
+- Main-PC Windows localhost with a simulated cellular epoch, one wave each at 1, 2, 4, 8 and 16 clients. All 31 clients delivered their exact 128 KiB payload. TTFB times the first byte from client init and first-record latency times a complete decrypted 32 KiB record whose content matches the fixture. The 16-client wave measured 803 ms median TTFB, 808 ms median complete record and 1.91 MiB/s aggregate.
+- The fixture accepted 31 upstream sockets and joined 31 upstream peer tasks, with all client relay tasks awaited. This scope covers fixture resources. Whole-process sockets and background tasks, extended sessions and mobile performance require separate measurements.
