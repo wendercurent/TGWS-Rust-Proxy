@@ -67,8 +67,8 @@ Never recreate or wipe `TGWS-Test-Android` between normal builds so permitted te
 
 1. Alternate test order across runs (e.g. `A -> B -> C-default -> C-ws80 -> C-ws80 -> A`) to neutralize cache warming, DNS caching, and server/network drift.
 2. Compare **both**:
-   - **Out-of-the-box defaults**: `A` (upstream default `DISABLE_SECURE=true`, WS/80 + `NoVerify`) vs `C-default` (strict `webpki_roots` TLS/443, WS/80 OFF).
-   - **Matched transport policy**: `A` vs `C-ws80` (opt-in Wi-Fi WS/80 enabled explicitly in Settings) so architectural differences in pooling, fallback, circuit breakers, timeouts, and DNS are isolated from outer TLS vs WS/80 policy.
+   - **Out-of-the-box defaults**: `A` (`amurcanov v1.2.3` release APK defaults to `CloudFlare CDN = ON` with empty Direct DC IPs over TLS/443; note that post-`v1.2.3` `upstream/main` `540e588` sets `DISABLE_SECURE=true` + `NoVerify`) vs `B` (`v1.1.0`) vs `C-default` (DirectWss + CF fallback, strict `webpki_roots` TLS/443, WS/80 OFF).
+   - **Matched transport policy**: `A-direct` (`CloudFlare CDN = OFF` Direct DC mode) vs `C-default`, and `C-ws80` (opt-in Wi-Fi WS/80 enabled explicitly in Settings) so architectural differences in pooling, fallback, circuit breakers, timeouts, and DNS are isolated from outer TLS vs WS/80 policy.
 3. Run repeated trials (prefer `5` repeats for short cold/warm/burst scenarios; fewer for multi-MB transfers, recording limitations explicitly).
 4. Record per scenario: median latency, worst-case latency, success rate, stall/timeout count, `WsPool` hit/miss/stale counts, route/fallback selection, `TOTAL PSS`, `Native Heap`, and CPU usage.
 5. Normalize log events across A/B/C formats into common milestones: client init -> DC/role/CDN -> DNS -> TCP -> TLS -> WS 101 -> first MTProto response -> transfer -> close reason. Mark unavailable metrics as `N/A` (never fabricate missing fields).
