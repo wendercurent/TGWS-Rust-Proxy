@@ -1853,6 +1853,67 @@ fn relay_init(proto_tag: [u8; 4], dc_idx: i16) -> ([u8; 64], TrackedStream, Trac
     (relay_init, tg_encryptor, tg_decryptor)
 }
 
+const MAX_PREPIN_CLIENT_BUFFER: usize = 64 * 1024;
+
+struct PrependReader<R> {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: R,
+}
+
+impl<R> PrependReader<R> {
+    fn new(prefix: Vec<u8>, inner: R) -> Self {
+        Self {
+            prefix,
+            offset: 0,
+            inner,
+        }
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrependReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.offset < this.prefix.len() {
+            let avail = this.prefix.len() - this.offset;
+            let take = avail.min(buf.remaining());
+            buf.put_slice(&this.prefix[this.offset..this.offset + take]);
+            this.offset += take;
+            if this.offset >= this.prefix.len() {
+                this.prefix = Vec::new();
+                this.offset = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+/// Cancel-safely drains bounded pre-pin client bytes while waiting for EOF/reset
+/// so dead Telegram connections immediately cancel hung upstream dials and release
+/// admission slots without sending any bytes to an unpinned upstream.
+async fn watch_client_closed<R: AsyncReadExt + Unpin>(
+    conn_read: &mut R,
+    pending: &mut Vec<u8>,
+) -> &'static str {
+    let mut scratch = [0u8; 4096];
+    loop {
+        if pending.len() >= MAX_PREPIN_CLIENT_BUFFER {
+            std::future::pending::<()>().await;
+        }
+        let room = (MAX_PREPIN_CLIENT_BUFFER - pending.len()).min(scratch.len());
+        match conn_read.read(&mut scratch[..room]).await {
+            Ok(0) => return "client_eof_during_dial",
+            Ok(n) => pending.extend_from_slice(&scratch[..n]),
+            Err(_) => return "client_read_during_dial",
+        }
+    }
+}
+
 /// Ядро обслуживания соединения: 64-байтный handshake → маршрут → bridge.
 /// Generic над транспортом (TcpStream-halves или FakeTLS-duplex-halves).
 async fn serve_core<R, W>(
@@ -2129,6 +2190,7 @@ async fn serve_core<R, W>(
     let mut dns_failures = 0u32;
     let mut tls_ws_failures = 0u32;
     let mut busy_indices: Vec<usize> = Vec::new();
+    let mut pending_client: Vec<u8> = Vec::new();
     let mut pass = 0u8;
 
     loop {
@@ -2170,9 +2232,43 @@ async fn serve_core<R, W>(
             };
             trace::set_route(candidate.kind);
             let acquired = tokio::select! {
+                biased;
                 _ = cancel_token.cancelled() => return,
                 _ = trace::network_changed(scope.epoch) => {
                     trace::event("route_aborted", format_args!("reason=network_changed"));
+                    return;
+                }
+                reason = watch_client_closed(&mut conn_read, &mut pending_client) => {
+                    trace::event("route_aborted", format_args!("reason={reason} buffered={}", pending_client.len()));
+                    if let Some((sid, started_ms, started_inst)) = media_sid {
+                        trace::record_media_session(trace::MediaSessionRecord {
+                            session_id: sid,
+                            started_unix_ms: started_ms,
+                            ended_unix_ms: trace::now_unix_ms(),
+                            epoch: scope.epoch,
+                            dc,
+                            signed_dc,
+                            is_test_dc,
+                            transport: "none",
+                            secure: false,
+                            endpoint: String::new(),
+                            phase: "closed_before_pin",
+                            close_reason: reason,
+                            bytes_up: 0,
+                            bytes_down: 0,
+                            first_response_ms: None,
+                            last_down_age_ms: None,
+                            duration_ms: started_inst.elapsed().as_millis() as u64,
+                            has_mtproto_response: false,
+                            sustained: false,
+                            transport_error_code: None,
+                            attempts: dial_attempts,
+                            dns_failures,
+                            tls_ws_failures,
+                            cooling_skips: route_cooling + family_cooling,
+                            reconnect_count: 0,
+                        });
+                    }
                     return;
                 }
                 result = acquire_candidate(pools, scope, candidate, ws_path) => result,
@@ -2235,9 +2331,10 @@ async fn serve_core<R, W>(
                         return;
                     }
                     trace::mark_verified();
-                    trace::event("relay_init_sent", format_args!("route={:?} dc={dc} media={is_media}", candidate.kind));
-                    trace::event("route_pinned", format_args!("kind={:?} host={} dc={dc} media={is_media} test={is_test_dc}",
-                        candidate.kind, trace::allowlisted_host(&candidate.host)));
+                    let ws_secure = ws.secure;
+                    trace::event("relay_init_sent", format_args!("route={:?} secure={ws_secure} dc={dc} media={is_media}", candidate.kind));
+                    trace::event("route_pinned", format_args!("kind={:?} secure={ws_secure} host={} dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={} busy={} family_budget={}",
+                        candidate.kind, trace::allowlisted_host(&candidate.host), dial_attempts + 1, tls_ws_failures, route_cooling + family_cooling, busy_count, family_budget));
                     let splitter = if candidate.kind == Route::WorkerWss { None } else { MsgSplitter::new(&relay_init, proto_int) };
                     if candidate.kind == Route::DirectWss {
                         STATS.connections_ws.fetch_add(1, Ordering::Relaxed);
@@ -2247,8 +2344,8 @@ async fn serve_core<R, W>(
                     let probe_timeout = Some(FIRST_RESPONSE_TIMEOUT);
                     let bg_cancel = cancel_token.clone();
                     let bg_pools_handle = Arc::clone(pools);
-                    let ws_secure = ws.secure;
-                    let summary = bridge_ws_detailed(conn_read, conn_write, ws, label, dc, is_media, splitter,
+                    let client_reader = PrependReader::new(pending_client, conn_read);
+                    let summary = bridge_ws_detailed(client_reader, conn_write, ws, label, dc, is_media, splitter,
                         clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token, probe_timeout,
                         |evidence| {
                             route_use.observe(evidence, peer);
@@ -2350,9 +2447,11 @@ async fn serve_core<R, W>(
                         return;
                     }
                     STATS.connections_tcp_fallback.fetch_add(1, Ordering::Relaxed);
-                    trace::event("relay_init_sent", format_args!("route=Tcp dc={dc} media={is_media}"));
-                    trace::event("route_pinned", format_args!("kind=Tcp dc={dc} media={is_media} test={is_test_dc}"));
-                    bridge_tcp_observed(conn_read, conn_write, remote, clt_decryptor, clt_encryptor,
+                    trace::event("relay_init_sent", format_args!("route=Tcp secure=false dc={dc} media={is_media}"));
+                    trace::event("route_pinned", format_args!("kind=Tcp secure=false dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={}",
+                        dial_attempts + 1, tls_ws_failures, route_cooling + family_cooling));
+                    let client_reader = PrependReader::new(pending_client, conn_read);
+                    bridge_tcp_observed(client_reader, conn_write, remote, clt_decryptor, clt_encryptor,
                         tg_encryptor, tg_decryptor, cancel_token, Some(FIRST_RESPONSE_TIMEOUT), |evidence| route_use.observe(evidence, peer)).await;
                 }
             }
@@ -2362,8 +2461,13 @@ async fn serve_core<R, W>(
             let backoff_ms = if pass == 0 { 200 } else { 350 };
             pass += 1;
             tokio::select! {
+                biased;
                 _ = cancel_token.cancelled() => return,
                 _ = trace::network_changed(scope.epoch) => return,
+                reason = watch_client_closed(&mut conn_read, &mut pending_client) => {
+                    trace::event("route_aborted", format_args!("reason={reason} buffered={}", pending_client.len()));
+                    return;
+                }
                 _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
             }
             continue;
@@ -5304,6 +5408,120 @@ mod route_policy_tests {
             drop_end.close_reason
         );
         assert_eq!(pools.ws.idle_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn client_eof_during_slow_dial_aborts_immediately_without_zombie_upstream() {
+        let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
+        let epoch = trace::change_network(1, 78001, true);
+        let stall_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = stall_listener.accept().await {
+                accepts_server.fetch_add(1, Ordering::Relaxed);
+                // Hold the socket open without answering TLS ClientHello to simulate a hung dial.
+                held.push(socket);
+            }
+        });
+
+        let prev_dc_opt = DC_OPT.read().clone();
+        let prev_cf = CFPROXY_ENABLED.load(Ordering::Relaxed);
+        let prev_tcp = TCP_FALLBACK_ENABLED.load(Ordering::Relaxed);
+        let prev_workers = CF_WORKER_DOMAINS.read().clone();
+        let prev_ws80_wifi = CF_WS80_WIFI.load(Ordering::Relaxed);
+        let prev_fixture = crate::ws::LOOPBACK_FIXTURE.lock().clone();
+
+        {
+            let mut map = DC_OPT.write();
+            map.clear();
+            map.insert(2, "127.0.0.1".into());
+        }
+        CFPROXY_ENABLED.store(false, Ordering::Relaxed);
+        TCP_FALLBACK_ENABLED.store(false, Ordering::Relaxed);
+        CF_WORKER_DOMAINS.write().clear();
+        CF_WS80_WIFI.store(false, Ordering::Relaxed);
+        *crate::ws::LOOPBACK_FIXTURE.lock() = Some((
+            stall_port,
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth(),
+            ),
+        ));
+
+        struct Restore {
+            dc_opt: HashMap<i32, String>,
+            cf: bool,
+            tcp: bool,
+            workers: Vec<String>,
+            ws80_wifi: bool,
+            fixture: Option<(u16, Arc<rustls::ClientConfig>)>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::ws::LOOPBACK_FIXTURE.lock() = self.fixture.take();
+                *DC_OPT.write() = std::mem::take(&mut self.dc_opt);
+                CFPROXY_ENABLED.store(self.cf, Ordering::Relaxed);
+                TCP_FALLBACK_ENABLED.store(self.tcp, Ordering::Relaxed);
+                *CF_WORKER_DOMAINS.write() = std::mem::take(&mut self.workers);
+                CF_WS80_WIFI.store(self.ws80_wifi, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore {
+            dc_opt: prev_dc_opt,
+            cf: prev_cf,
+            tcp: prev_tcp,
+            workers: prev_workers,
+            ws80_wifi: prev_ws80_wifi,
+            fixture: prev_fixture,
+        };
+
+        let secret = [0x42u8; 16];
+        let cancel = CancellationToken::new();
+        let pools = Arc::new(ProxyPools::new(cancel.clone()));
+        let (mut client, proxy) = tokio::io::duplex(16 * 1024);
+        let (p_read, p_write) = tokio::io::split(proxy);
+        let serve = tokio::spawn(trace::SESSION.scope(
+            trace::Session::new(78001, 1),
+            async move {
+                serve_core(
+                    &pools,
+                    p_read,
+                    p_write,
+                    "dead-client-dial".into(),
+                    secret.to_vec(),
+                    cancel,
+                )
+                .await;
+            },
+        ));
+
+        let init = client_init(&secret, -2);
+        client.write_all(&init).await.unwrap();
+        // Telegram typically buffers initial MTProto request bytes right after init before timing out.
+        client.write_all(&[0xABu8; 2048]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(accepts.load(Ordering::Relaxed), 1, "dial should be in flight on stalled TLS");
+
+        // Simulate Telegram timing out and closing the local TCP socket while dial is still hung.
+        let closed_at = Instant::now();
+        drop(client);
+
+        tokio::time::timeout(Duration::from_millis(500), serve)
+            .await
+            .expect("serve_core must abort hung upstream dial promptly on client EOF")
+            .unwrap();
+        assert!(
+            closed_at.elapsed() < Duration::from_millis(500),
+            "abort took too long: {:?}",
+            closed_at.elapsed()
+        );
+        assert_eq!(accepts.load(Ordering::Relaxed), 1, "must not open any follow-up zombie upstream");
+        let _ = epoch;
+        server_task.abort();
     }
 }
 
