@@ -12,7 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 const SLOT_WAIT: Duration = Duration::from_millis(750);
 const ADDRESS_FALLBACK_DELAY: Duration = Duration::from_millis(250);
 static TOTAL: Semaphore = Semaphore::const_new(16);
-static PRECONNECT_TOTAL: Semaphore = Semaphore::const_new(2);
+static PRECONNECT_TOTAL: Semaphore = Semaphore::const_new(4);
 static HOSTS: Lazy<Mutex<HashMap<(bool, String), Weak<Semaphore>>>> = Lazy::new(Mutex::default);
 const CF_DOMAIN_LIMIT: usize = 8;
 static CF_MEDIA_TOTAL: Semaphore = Semaphore::const_new(crate::config::CFPROXY_GLOBAL_PARALLEL - 1);
@@ -180,6 +180,16 @@ mod tests {
         let _background = try_preconnect("shared.example").unwrap();
         assert!(try_preconnect("shared.example").is_none());
         assert!(acquire("shared.example", 1).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn four_distinct_hosts_can_preconnect_concurrently_without_busy() {
+        let _p1 = try_preconnect("kws2.web.telegram.org").expect("DC2 warmup slot");
+        let _p2 = try_preconnect("kws2-1.web.telegram.org").expect("DC2m warmup slot");
+        let _p3 = try_preconnect("kws4.web.telegram.org").expect("DC4 warmup slot");
+        let _p4 = try_preconnect("kws4-1.web.telegram.org").expect("DC4m warmup slot");
+        // Interactive dials remain completely unaffected by all 4 warmup slots.
+        assert!(acquire("kws2.web.telegram.org", 1).await.is_ok());
     }
 
     #[tokio::test]

@@ -127,6 +127,8 @@ pub struct PoolEntry {
 struct SlotState {
     queue: Mutex<VecDeque<PoolEntry>>,
     refilling: AtomicI32,
+    last_used: Mutex<Option<(u64, f64)>>,
+    last_refill_spec: Mutex<Option<(String, Vec<String>)>>,
 }
 
 pub struct WsPool {
@@ -153,6 +155,8 @@ impl WsPool {
                 Arc::new(SlotState {
                     queue: Mutex::new(VecDeque::with_capacity(16)),
                     refilling: AtomicI32::new(0),
+                    last_used: Mutex::new(None),
+                    last_refill_spec: Mutex::new(None),
                 })
             })
             .clone()
@@ -174,6 +178,7 @@ impl WsPool {
         let state = self.get_slot(slot).await;
         let started = std::time::Instant::now();
         let epoch = trace::network();
+        *state.last_used.lock().await = Some((epoch, now_monotonic()));
         let mut stale_skipped = 0usize;
 
         for _ in 0..MAX_CHECKOUT_PROBES {
@@ -329,13 +334,22 @@ impl WsPool {
         // The background dial budget allows one handshake per host. Filling
         // the same slot concurrently only caused sibling attempts to hit Busy.
         let mut connected = 0;
+        let mut busy_only = false;
         for _ in cur_len..pool_size {
-            let ws = tokio::select! {
+            let ws_res = tokio::select! {
                 _ = self.cancel_token.cancelled() => return,
                 _ = trace::network_changed(epoch) => return,
-                ws = connect_one_ws(&target_ip, &domains) => ws,
+                ws = connect_one_ws_result(&target_ip, &domains, WS_PATH, WS_POOL_CONNECT_TIMEOUT) => ws,
             };
-            let Some(ws) = ws else { break };
+            let ws = match ws_res {
+                Ok(ws) => ws,
+                Err(WsError::Busy) => {
+                    busy_only = true;
+                    break;
+                }
+                Err(WsError::NetworkChanged | WsError::Canceled) => return,
+                Err(_) => break,
+            };
             {
                 let mut queue = state.queue.lock().await;
                 if ws.network != epoch || epoch != trace::network() {
@@ -350,10 +364,17 @@ impl WsPool {
             return;
         }
         if connected > 0 {
+            *state.last_refill_spec.lock().await = Some((target_ip, domains));
             self.clear_refill_failure(epoch, slot).await;
             self.schedule_rotation(slot).await;
+        } else if busy_only {
+            ldebug!(
+                "WS pool refill deferred for DC{}{}: preconnect busy",
+                slot.dc,
+                if slot.is_media != 0 { "m" } else { "" }
+            );
         } else {
-            // Экспоненциальный backoff 1s..3600s как в оригинале.
+            // Экспоненциальный backoff 1s..30s как в оригинале.
             let mut failures = self.refill_failures.lock().await;
             if trace::network() != epoch {
                 return;
@@ -398,11 +419,36 @@ impl WsPool {
         spawn_rotate_task(pool, slot, cancel);
     }
 
+    async fn should_replenish_after_rotation(
+        &self,
+        slot: DcSlot,
+        now: f64,
+        epoch: u64,
+    ) -> Option<(String, Vec<String>)> {
+        if self.cancel_token.is_cancelled()
+            || !secure_transport_enabled()
+            || POOL_SIZE.load(Ordering::Relaxed) <= 0
+        {
+            return None;
+        }
+        let state = {
+            let map = self.slots.lock().await;
+            map.get(&slot)?.clone()
+        };
+        let (used_epoch, used_at) = (*state.last_used.lock().await)?;
+        if used_epoch != epoch || now - used_at > WS_POOL_ACTIVE_REFILL_WINDOW {
+            return None;
+        }
+        let spec = state.last_refill_spec.lock().await.clone();
+        spec
+    }
+
     async fn rotate(
         self: Arc<Self>,
         slot: DcSlot,
         cancel: CancellationToken,
     ) {
+        let mut replenish: Option<(String, Vec<String>)> = None;
         loop {
             // Спим до ближайшего протухания, но не реже CHECK_INTERVAL.
             let sleep_dur = {
@@ -434,6 +480,7 @@ impl WsPool {
             }
 
             let now = now_monotonic();
+            let current_epoch = trace::network();
             let expired_count: usize;
             let ready_count: usize;
             {
@@ -446,7 +493,7 @@ impl WsPool {
                 let mut ready = VecDeque::with_capacity(q.len());
                 let mut expired = Vec::new();
                 while let Some(e) = q.pop_front() {
-                    if now - e.created >= WS_POOL_REUSE_MAX_AGE || e.ws.is_closed() || e.ws.network != trace::network() {
+                    if now - e.created >= WS_POOL_REUSE_MAX_AGE || e.ws.is_closed() || e.ws.network != current_epoch {
                         expired.push(e.ws);
                     } else {
                         ready.push_back(e);
@@ -471,16 +518,25 @@ impl WsPool {
                 );
             }
             if ready_count == 0 {
+                if expired_count > 0 && !cancel.is_cancelled() {
+                    replenish = self
+                        .should_replenish_after_rotation(slot, now, current_epoch)
+                        .await;
+                }
                 break;
             }
-
         }
         self.rotating.lock().await.remove(&slot);
+        if let Some((target_ip, domains)) = replenish {
+            self.schedule_refill(slot, target_ip, domains, 1).await;
+        }
     }
 
     pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
+        let mut keys: Vec<i32> = dc_opt_map.keys().copied().collect();
+        keys.sort_unstable();
         let mut warmed = HashSet::new();
-        for &dc in dc_opt_map.keys() {
+        for dc in keys {
             let logical_dc = dc.abs();
             let roles: &[bool] = if dc > 0 { &[false, true] } else { &[true] };
             for &is_media in roles {
@@ -1274,7 +1330,7 @@ async fn try_cfproxy_base_domain(
 }
 
 enum Upstream {
-    WebSocket(RawWebSocket),
+    WebSocket { ws: RawWebSocket, from_pool: bool },
     Tcp(TcpStream),
 }
 
@@ -1290,19 +1346,33 @@ async fn acquire_candidate(
         Route::DirectWss => {
             if scope.dc.is_test == 0 && candidate.secure {
                 if let Some(ws) = pools.ws.get(dc, media, Some(&candidate.host)).await {
-                    return Ok(Upstream::WebSocket(ws));
+                    if scope.epoch == trace::network() {
+                        let pool = pools.ws.clone();
+                        let target = candidate.target.clone();
+                        let host = candidate.host.clone();
+                        let slot = DcSlot { dc, is_media: is_media_int(media) };
+                        tokio::spawn(async move {
+                            if scope.epoch == trace::network() {
+                                pool.schedule_refill(slot, target, vec![host], MAX_POOL_SIZE as usize).await;
+                            }
+                        });
+                    }
+                    return Ok(Upstream::WebSocket { ws, from_pool: true });
                 }
             }
             ws_connect_full_opts(&candidate.target, &candidate.host, ws_path,
-                WS_DIRECT_TIMEOUT, None, Some(candidate.secure)).await.map(Upstream::WebSocket)
+                WS_DIRECT_TIMEOUT, None, Some(candidate.secure))
+                .await
+                .map(|ws| Upstream::WebSocket { ws, from_pool: false })
         }
         Route::CfWss => try_cfproxy_base_domain(scope, candidate, ws_path)
             .await
-            .map(Upstream::WebSocket),
+            .map(|ws| Upstream::WebSocket { ws, from_pool: false }),
         Route::WorkerWss => {
             let path = format!("/apiws?dst={}&dc={dc}", candidate.target);
             ws_connect_full_opts(&candidate.host, &candidate.host, &path, 10.0, None, Some(candidate.secure))
-                .await.map(Upstream::WebSocket)
+                .await
+                .map(|ws| Upstream::WebSocket { ws, from_pool: false })
         }
         Route::Tcp => connect_tcp_candidate(&candidate.target).await.map(Upstream::Tcp),
     }
@@ -1526,7 +1596,7 @@ async fn run_background_wifi_tls_probe(
         }
     };
     let ws = match acquired {
-        Ok(Upstream::WebSocket(ws)) if ws.secure && ws.network == scope.epoch => ws,
+        Ok(Upstream::WebSocket { ws, .. }) if ws.secure && ws.network == scope.epoch => ws,
         Ok(_) => return,
         Err(err) => {
             route_use.observe_connect_failure(connect_failure_class(&err), is_network_dial_failure(&err));
@@ -2025,7 +2095,7 @@ async fn serve_core<R, W>(
         if is_test_dc { " test" } else { "" }
     );
 
-    let (relay_init, tg_encryptor, tg_decryptor) = relay_init(proto_tag, dc_idx as i16);
+    let (mut relay_init_bytes, mut tg_encryptor, mut tg_decryptor) = relay_init(proto_tag, dc_idx as i16);
 
     // clt_encryptor: prekey/iv = reverse(client_dec_prekey_iv), key=SHA256+secret.
     let mut clt_enc_prekey_and_iv = [0u8; 48];
@@ -2401,26 +2471,103 @@ async fn serve_core<R, W>(
                 }
             };
 
-            // After the first write is attempted the init may already be partially on
-            // the wire. All exits below close this client and never use another route.
+            // After the first write succeeds on an upstream socket the session is pinned.
+            // If a pooled idle socket fails on `relay_init` before any client payload leaves,
+            // transparently redial one fresh DirectWss connection (with a fresh relay_init)
+            // without dropping the Telegram client or falsely penalizing DirectWss.
             match upstream {
-                Upstream::WebSocket(ws) => {
+                Upstream::WebSocket { mut ws, from_pool } => {
                     if ws.network != scope.epoch || scope.epoch != trace::network() {
                         return;
                     }
+                    if ws.send(&relay_init_bytes).await.is_err() {
+                        if from_pool {
+                            trace::event("relay_init_failed", format_args!("reason=pooled_write_retry"));
+                            drop(ws);
+                            let (fresh_init, fresh_enc, fresh_dec) = relay_init(proto_tag, dc_idx as i16);
+                            let redial = tokio::select! {
+                                biased;
+                                _ = cancel_token.cancelled() => return,
+                                _ = trace::network_changed(scope.epoch) => {
+                                    trace::event("route_aborted", format_args!("reason=network_changed"));
+                                    return;
+                                }
+                                reason = watch_client_closed(&mut conn_read, &mut pending_client) => {
+                                    trace::event("route_aborted", format_args!("reason={reason} buffered={}", pending_client.len()));
+                                    return;
+                                }
+                                result = ws_connect_full_opts(&candidate.target, &candidate.host, ws_path,
+                                    WS_DIRECT_TIMEOUT, None, Some(candidate.secure)) => result,
+                            };
+                            if scope.epoch != trace::network() {
+                                trace::event("route_aborted", format_args!("reason=network_changed"));
+                                return;
+                            }
+                            match redial {
+                                Ok(fresh) => {
+                                    if fresh.network != scope.epoch {
+                                        return;
+                                    }
+                                    let fresh_peer = fresh.peer;
+                                    if fresh.send(&fresh_init).await.is_err() {
+                                        route_use.observe(
+                                            if fresh.secure { Evidence::TransportVerified } else { Evidence::Reachable },
+                                            fresh_peer,
+                                        );
+                                        route_use.observe(Evidence::PeerFailure, fresh_peer);
+                                        trace::event("relay_init_failed", format_args!("reason=write"));
+                                        return;
+                                    }
+                                    ws = fresh;
+                                    relay_init_bytes = fresh_init;
+                                    tg_encryptor = fresh_enc;
+                                    tg_decryptor = fresh_dec;
+                                }
+                                Err(WsError::NetworkChanged) => return,
+                                Err(WsError::Busy) => {
+                                    busy_count += 1;
+                                    if pass < 2 {
+                                        busy_indices.push(idx);
+                                    }
+                                    continue;
+                                }
+                                Err(WsError::Canceled) => continue,
+                                Err(error) => {
+                                    dial_attempts += 1;
+                                    dial_failed += 1;
+                                    let failure_class = connect_failure_class(&error);
+                                    if failure_class == FailureClass::Dns {
+                                        dns_failures += 1;
+                                    } else if matches!(
+                                        failure_class,
+                                        FailureClass::Tls | FailureClass::Tcp | FailureClass::Timeout | FailureClass::Other
+                                    ) {
+                                        tls_ws_failures += 1;
+                                    }
+                                    STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
+                                    trace::event("candidate_failed", format_args!("kind={:?} host={} error={} class={}",
+                                        candidate.kind, trace::allowlisted_host(&candidate.host), error.compact(),
+                                        failure_class.as_str()));
+                                    route_use.observe_connect_failure(failure_class, is_network_dial_failure(&error));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let peer = ws.peer;
+                            route_use.observe(if ws.secure { Evidence::TransportVerified } else { Evidence::Reachable }, peer);
+                            route_use.observe(Evidence::PeerFailure, peer);
+                            trace::event("relay_init_failed", format_args!("reason=write"));
+                            return;
+                        }
+                    }
                     let peer = ws.peer;
                     route_use.observe(if ws.secure { Evidence::TransportVerified } else { Evidence::Reachable }, peer);
-                    if ws.send(&relay_init).await.is_err() {
-                        route_use.observe(Evidence::PeerFailure, peer);
-                        trace::event("relay_init_failed", format_args!("reason=write"));
-                        return;
-                    }
                     trace::mark_verified();
                     let ws_secure = ws.secure;
                     trace::event("relay_init_sent", format_args!("route={:?} secure={ws_secure} dc={dc} media={is_media}", candidate.kind));
                     trace::event("route_pinned", format_args!("kind={:?} secure={ws_secure} host={} dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={} busy={} family_budget={}",
                         candidate.kind, trace::allowlisted_host(&candidate.host), dial_attempts + 1, tls_ws_failures, route_cooling + family_cooling, busy_count, family_budget));
-                    let splitter = if candidate.kind == Route::WorkerWss { None } else { MsgSplitter::new(&relay_init, proto_int) };
+                    let splitter = if candidate.kind == Route::WorkerWss { None } else { MsgSplitter::new(&relay_init_bytes, proto_int) };
                     if candidate.kind == Route::DirectWss {
                         STATS.connections_ws.fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -2526,7 +2673,7 @@ async fn serve_core<R, W>(
                     if scope.epoch != trace::network() { return; }
                     let peer = remote.peer_addr().ok();
                     route_use.observe(Evidence::Reachable, peer);
-                    if !matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, remote.write_all(&relay_init)).await, Ok(Ok(()))) {
+                    if !matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, remote.write_all(&relay_init_bytes)).await, Ok(Ok(()))) {
                         route_use.observe(Evidence::PeerFailure, peer);
                         trace::event("relay_init_failed", format_args!("reason=write"));
                         return;
@@ -5963,6 +6110,275 @@ mod route_policy_tests {
             elapsed
         );
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_pool_busy_preconnect_does_not_trigger_refill_backoff() {
+        let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
+        let epoch = trace::change_network(1, 79101, true);
+        let cancel = CancellationToken::new();
+        let pool = Arc::new(WsPool::new(cancel));
+        let slot = DcSlot { dc: 2, is_media: 0 };
+        let state = pool.get_slot(slot).await;
+
+        // Hold the per-host preconnect permit so `refill` hits `WsError::Busy` immediately.
+        let host = "kws2.web.telegram.org";
+        let _busy_permit = crate::dial::try_preconnect(host).expect("hold preconnect slot");
+
+        pool.clone()
+            .refill(slot, state, "127.0.0.1".to_string(), vec![host.to_string()], 1)
+            .await;
+
+        let failures = pool.refill_failures.lock().await;
+        assert!(
+            !failures.contains_key(&(epoch, slot)),
+            "transient WsError::Busy during preconnect must not enter refill_failures backoff"
+        );
+    }
+
+    #[test]
+    fn ws_pool_reuse_max_age_covers_40s_chat_pause_under_telegram_60s_close() {
+        assert!(
+            WS_POOL_REUSE_MAX_AGE >= 45.0 && WS_POOL_REUSE_MAX_AGE <= 55.0,
+            "WS_POOL_REUSE_MAX_AGE ({WS_POOL_REUSE_MAX_AGE}) must stay above 40s chat pauses and safely below Telegram's 60s idle server close"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_pool_stale_pooled_relay_init_write_failure_retries_fresh_direct_wss_without_dropping_client() {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+        let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
+
+        let host = "kws2.web.telegram.org";
+        let cert = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fresh_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fresh_accepts_srv = Arc::clone(&fresh_accepts);
+        let server_task = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            fresh_accepts_srv.fetch_add(1, Ordering::Relaxed);
+            let start = tokio_rustls::LazyConfigAcceptor::new(
+                rustls::server::Acceptor::default(),
+                tcp,
+            )
+            .await
+            .unwrap();
+            let mut tls = start.into_stream(server_cfg).await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = tls.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                .unwrap();
+            let accept = crate::ws::expected_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+
+            // Read fresh 64-byte relay_init frame.
+            let mut hdr = [0u8; 2];
+            tls.read_exact(&mut hdr).await.unwrap();
+            let len = (hdr[1] & 0x7f) as usize;
+            let mut mask = [0u8; 4];
+            tls.read_exact(&mut mask).await.unwrap();
+            let mut init = vec![0u8; len];
+            tls.read_exact(&mut init).await.unwrap();
+            for (i, b) in init.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            assert_eq!(init.len(), 64);
+
+            let mut rev = [0u8; 48];
+            for i in 0..48 {
+                rev[i] = init[8 + 47 - i];
+            }
+            let mut enc = new_aes_ctr(&rev[..32], &rev[32..]);
+            let mut reply = Vec::with_capacity(40);
+            reply.extend_from_slice(&36u32.to_le_bytes());
+            reply.extend_from_slice(&[0x5Au8; 36]);
+            enc.xor(&mut reply);
+            tls.write_all(&build_frame(OP_BINARY, &reply, false))
+                .await
+                .unwrap();
+            tls.write_all(&build_frame(OP_CLOSE, &[], false))
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        let prev_dc_opt = DC_OPT.read().clone();
+        let prev_cf = CFPROXY_ENABLED.swap(false, Ordering::Relaxed);
+        let prev_tcp = TCP_FALLBACK_ENABLED.swap(false, Ordering::Relaxed);
+        let prev_workers = CF_WORKER_DOMAINS.read().clone();
+        let epoch = trace::change_network(1, 79102, true);
+        let mut map = HashMap::new();
+        map.insert(2, "127.0.0.1".to_string());
+        *DC_OPT.write() = map;
+        *CF_WORKER_DOMAINS.write() = Vec::new();
+        *crate::ws::LOOPBACK_FIXTURE.lock() = Some((addr.port(), client_cfg));
+
+        struct Restore {
+            dc_opt: HashMap<i32, String>,
+            cf: bool,
+            tcp: bool,
+            workers: Vec<String>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::ws::LOOPBACK_FIXTURE.lock() = None;
+                *DC_OPT.write() = std::mem::take(&mut self.dc_opt);
+                CFPROXY_ENABLED.store(self.cf, Ordering::Relaxed);
+                TCP_FALLBACK_ENABLED.store(self.tcp, Ordering::Relaxed);
+                *CF_WORKER_DOMAINS.write() = std::mem::take(&mut self.workers);
+            }
+        }
+        let _restore = Restore {
+            dc_opt: prev_dc_opt,
+            cf: prev_cf,
+            tcp: prev_tcp,
+            workers: prev_workers,
+        };
+
+        let cancel = CancellationToken::new();
+        let pools = Arc::new(ProxyPools::new(cancel.clone()));
+        let (mut stale_pooled, _stale_peer) = crate::ws::tests::loopback_ws().await;
+        stale_pooled.peer_domain = host.to_string();
+        stale_pooled.secure = true;
+        stale_pooled.network = epoch;
+        stale_pooled.fail_next_send.store(true, Ordering::SeqCst);
+
+        let slot = DcSlot { dc: 2, is_media: 0 };
+        let state = pools.ws.get_slot(slot).await;
+        state
+            .queue
+            .lock()
+            .await
+            .push_back(PoolEntry { ws: stale_pooled, created: now_monotonic() });
+
+        let secret = [0x66u8; 16];
+        let (mut client, proxy) = tokio::io::duplex(16 * 1024);
+        let (p_read, p_write) = tokio::io::split(proxy);
+        let serve = tokio::spawn(trace::SESSION.scope(
+            trace::Session::new(79102, 1),
+            async move {
+                serve_core(
+                    &pools,
+                    p_read,
+                    p_write,
+                    "pooled-init-retry".into(),
+                    secret.to_vec(),
+                    cancel,
+                )
+                .await;
+            },
+        ));
+
+        let init = client_init(&secret, 2);
+        let (_, mut up_enc, _) = decode_client_init(&init, &secret, false).unwrap();
+        client.write_all(&init).await.unwrap();
+        let mut req = Vec::with_capacity(36);
+        req.extend_from_slice(&32u32.to_le_bytes());
+        req.extend_from_slice(&[0x33u8; 32]);
+        up_enc.xor(&mut req);
+        client.write_all(&req).await.unwrap();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut received))
+            .await
+            .expect("client must receive response after pooled relay_init redial")
+            .unwrap();
+        serve.await.unwrap();
+        server_task.abort();
+
+        assert_eq!(
+            fresh_accepts.load(Ordering::Relaxed),
+            1,
+            "failed relay_init on a pooled socket must transparently redial fresh DirectWss"
+        );
+        assert_eq!(
+            received.len(),
+            40,
+            "Telegram client must receive full response without being dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_pool_active_slot_replenishes_on_rotation_while_unused_slot_stays_quiet() {
+        let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
+        let epoch = trace::change_network(1, 79103, true);
+        let cancel = CancellationToken::new();
+        let pool = Arc::new(WsPool::new(cancel));
+        let slot = DcSlot { dc: 2, is_media: 0 };
+        let state = pool.get_slot(slot).await;
+        *state.last_refill_spec.lock().await = Some((
+            SHARED_DIRECT_WSS_IP.to_string(),
+            vec!["kws2.web.telegram.org".to_string()],
+        ));
+
+        let now = now_monotonic();
+        // 1. Unused slot (warmed at startup, never checked out via `get()`) stays quiet.
+        assert_eq!(
+            pool.should_replenish_after_rotation(slot, now, epoch).await,
+            None,
+            "unused slot must not churn background refills after expiry"
+        );
+
+        // 2. Actively used slot within WS_POOL_ACTIVE_REFILL_WINDOW replenishes.
+        *state.last_used.lock().await = Some((epoch, now - 45.0));
+        let spec = pool.should_replenish_after_rotation(slot, now, epoch).await;
+        assert_eq!(
+            spec,
+            Some((
+                SHARED_DIRECT_WSS_IP.to_string(),
+                vec!["kws2.web.telegram.org".to_string()],
+            )),
+            "recently active slot must replenish after TTL rotation"
+        );
+
+        // 3. Past WS_POOL_ACTIVE_REFILL_WINDOW (e.g. phone idle > 5 min) stops rotating.
+        assert_eq!(
+            pool.should_replenish_after_rotation(
+                slot,
+                now + WS_POOL_ACTIVE_REFILL_WINDOW + 1.0,
+                epoch,
+            )
+            .await,
+            None,
+            "idle slot past active window must stop replenishing to save battery"
+        );
+
+        // 4. Stale network epoch stops replenishing immediately.
+        assert_eq!(
+            pool.should_replenish_after_rotation(slot, now, epoch + 8).await,
+            None,
+            "slot from prior network epoch must not replenish in new epoch"
+        );
     }
 }
 

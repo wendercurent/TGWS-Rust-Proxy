@@ -56,7 +56,12 @@ pub const POOLED_FRAME_CAP: usize = WS_BRIDGE_CHUNK_SIZE + 32;
 
 // proxy/pool.py::_WsPool
 pub const MAX_POOL_SIZE: i32 = 6;
-pub const WS_POOL_REUSE_MAX_AGE: f64 = 35.0;
+/// Keep pooled DirectWss sockets up to 50s (safely under Telegram kws*.web.telegram.org's
+/// 60s idle server close, and passively validated by `check_idle()` without pre-init OP_PING).
+pub const WS_POOL_REUSE_MAX_AGE: f64 = 50.0;
+/// Active-use window for bounded post-expiry rotation replenishment (5 min).
+/// Inactive slots stop rotating completely to avoid background battery/network churn.
+pub const WS_POOL_ACTIVE_REFILL_WINDOW: f64 = 300.0;
 pub const WS_POOL_CHECK_INTERVAL: f64 = 5.0;
 pub const WS_POOL_REFILL_BACKOFF_INITIAL: f64 = 1.0;
 pub const WS_POOL_REFILL_BACKOFF_MAX: f64 = 30.0;

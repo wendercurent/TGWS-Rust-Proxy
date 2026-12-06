@@ -266,6 +266,8 @@ pub struct RawWebSocket {
     pub peer_domain: String,
     pub(crate) network: u64,
     pub(crate) peer: Option<std::net::SocketAddr>,
+    #[cfg(test)]
+    pub(crate) fail_next_send: AtomicBool,
 }
 
 impl RawWebSocket {
@@ -279,6 +281,8 @@ impl RawWebSocket {
             peer_domain: host.to_owned(),
             network: crate::trace::network(),
             peer: None,
+            #[cfg(test)]
+            fail_next_send: AtomicBool::new(false),
         }
     }
 
@@ -292,6 +296,14 @@ impl RawWebSocket {
     }
 
     pub async fn send(&self, data: &[u8]) -> Result<(), WsError> {
+        #[cfg(test)]
+        if self.fail_next_send.swap(false, Ordering::SeqCst) {
+            self.closed.store(true, Ordering::Relaxed);
+            return Err(WsError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected pooled relay_init write failure",
+            )));
+        }
         if self.is_closed() {
             return Err(WsError::Other("WebSocket closed".to_string()));
         }
@@ -1179,18 +1191,39 @@ pub async fn connect_one_ws(ip: &str, domains: &[String]) -> Option<RawWebSocket
     connect_one_ws_full(ip, domains, WS_PATH, WS_POOL_CONNECT_TIMEOUT).await
 }
 
+pub(crate) async fn connect_one_ws_result(
+    ip: &str,
+    domains: &[String],
+    path: &str,
+    timeout: f64,
+) -> Result<RawWebSocket, WsError> {
+    let mut last_err = WsError::Other("no domains".to_string());
+    for domain in domains {
+        match ws_connect_once_full(
+            ip,
+            domain,
+            path,
+            ws_connect_timeout(timeout),
+            None,
+            true,
+            WsDialProfile::Preconnect,
+        )
+        .await
+        {
+            Ok(ws) => return Ok(ws),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
 pub async fn connect_one_ws_full(
     ip: &str,
     domains: &[String],
     path: &str,
     timeout: f64,
 ) -> Option<RawWebSocket> {
-    for domain in domains {
-        if let Ok(ws) = ws_connect_once_full(ip, domain, path, ws_connect_timeout(timeout), None, true, WsDialProfile::Preconnect).await {
-            return Some(ws);
-        }
-    }
-    None
+    connect_one_ws_result(ip, domains, path, timeout).await.ok()
 }
 
 #[cfg(test)]
@@ -1275,6 +1308,7 @@ pub(crate) mod tests {
             peer_domain: host.to_string(),
             network: crate::trace::network(),
             peer: Some(addr),
+            fail_next_send: AtomicBool::new(false),
         })
     }
 
@@ -1291,6 +1325,7 @@ pub(crate) mod tests {
             peer_domain: "loopback".into(),
             network: crate::trace::network(),
             peer: None,
+            fail_next_send: AtomicBool::new(false),
         };
         (ws, server.unwrap().0)
     }
