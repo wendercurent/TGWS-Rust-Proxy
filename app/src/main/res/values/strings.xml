@@ -253,6 +253,8 @@
     <string name="settings_cf_h2_media_desc">Transfer Telegram media over Cloudflare HTTP/2 (TLS/443, ALPN h2, verified certificates). Main DC routes remain unchanged.</string>
     <string name="ws80_suggest_title">Mobile network connection issues</string>
     <string name="ws80_suggest_message">Secure Telegram routes are currently unavailable. You can try Cloudflare WS/80.</string>
+    <string name="ws80_suggest_wifi_title">Wi-Fi connection issues</string>
+    <string name="ws80_suggest_wifi_message">Secure Telegram routes are currently unavailable on this Wi-Fi network. You can enable CF WS/80 on Wi-Fi in settings.</string>
     <string name="ws80_suggest_open_settings">Open settings</string>
     <string name="ws80_suggest_later">Later</string>
     <string name="ws80_suggest_never">Do not suggest</string>

@@ -253,6 +253,8 @@
     <string name="settings_cf_h2_media_desc">Передавать медиа Telegram через Cloudflare HTTP/2 (TLS/443, ALPN h2, проверка сертификатов). Основные DC продолжают использовать обычные маршруты.</string>
     <string name="ws80_suggest_title">Проблемы с подключением через мобильную сеть</string>
     <string name="ws80_suggest_message">Защищённые маршруты Telegram сейчас недоступны. Можно попробовать Cloudflare WS/80.</string>
+    <string name="ws80_suggest_wifi_title">Проблемы с подключением по Wi-Fi</string>
+    <string name="ws80_suggest_wifi_message">Защищённые маршруты Telegram сейчас недоступны в этой сети Wi-Fi. Можно включить CF WS/80 на Wi-Fi в настройках.</string>
     <string name="ws80_suggest_open_settings">Открыть настройки</string>
     <string name="ws80_suggest_later">Позже</string>
     <string name="ws80_suggest_never">Не предлагать</string>

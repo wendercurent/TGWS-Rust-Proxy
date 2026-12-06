@@ -1,12 +1,13 @@
 package com.amurcanov.tgwsproxy
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Ws80SuggestionPolicyTest {
 
-    private fun cellularFailingSnapshot(
+    private fun failingSnapshot(
         networkKind: Int = Ws80SuggestionSnapshot.NETWORK_CELLULAR,
         generation: Long = 3L,
         secureFailures: Int = 3,
@@ -14,6 +15,7 @@ class Ws80SuggestionPolicyTest {
         hasRecentPayload: Boolean = false,
         cfEnabled: Boolean = true,
         cfPlainWs80: Boolean = false,
+        cfWs80Wifi: Boolean = false,
     ) = Ws80SuggestionSnapshot(
         networkKind = networkKind,
         generation = generation,
@@ -22,14 +24,28 @@ class Ws80SuggestionPolicyTest {
         hasRecentPayload = hasRecentPayload,
         cfEnabled = cfEnabled,
         cfPlainWs80 = cfPlainWs80,
+        cfWs80Wifi = cfWs80Wifi,
     )
 
     @Test
-    fun suggestsOnlyWhenAllCellularFailureConditionsHold() {
+    fun suggestsCellularWhenAllCellularFailureConditionsHold() {
+        assertEquals(
+            Ws80SuggestionTarget.CELLULAR,
+            Ws80SuggestionPolicy.suggestTarget(
+                isRunning = true,
+                snapshot = failingSnapshot(cfWs80Wifi = true),
+                savedCfPlainWs80 = false,
+                savedCfWs80Wifi = true,
+                dismissedUntilMs = 0L,
+                neverSuggest = false,
+                acknowledgedGeneration = 0L,
+                nowMs = 1_000_000L,
+            )
+        )
         assertTrue(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = true,
-                snapshot = cellularFailingSnapshot(),
+                snapshot = failingSnapshot(),
                 savedCfPlainWs80 = false,
                 dismissedUntilMs = 0L,
                 neverSuggest = false,
@@ -40,11 +56,62 @@ class Ws80SuggestionPolicyTest {
     }
 
     @Test
-    fun doesNotSuggestOnWifiOrWhenStopped() {
+    fun suggestsWifiWhenAllWifiSecureRoutesFailAndWifiWs80IsOff() {
+        assertEquals(
+            Ws80SuggestionTarget.WIFI,
+            Ws80SuggestionPolicy.suggestTarget(
+                isRunning = true,
+                snapshot = failingSnapshot(
+                    networkKind = Ws80SuggestionSnapshot.NETWORK_WIFI,
+                    cfPlainWs80 = true,
+                    cfWs80Wifi = false,
+                ),
+                savedCfPlainWs80 = true,
+                savedCfWs80Wifi = false,
+                dismissedUntilMs = 0L,
+                neverSuggest = false,
+                acknowledgedGeneration = 0L,
+                nowMs = 1_000_000L,
+            )
+        )
+        // Does not suggest Wi-Fi WS/80 when already enabled in settings or runtime snapshot.
+        assertEquals(
+            Ws80SuggestionTarget.NONE,
+            Ws80SuggestionPolicy.suggestTarget(
+                isRunning = true,
+                snapshot = failingSnapshot(networkKind = Ws80SuggestionSnapshot.NETWORK_WIFI),
+                savedCfPlainWs80 = false,
+                savedCfWs80Wifi = true,
+                dismissedUntilMs = 0L,
+                neverSuggest = false,
+                acknowledgedGeneration = 0L,
+                nowMs = 1_000_000L,
+            )
+        )
+        assertEquals(
+            Ws80SuggestionTarget.NONE,
+            Ws80SuggestionPolicy.suggestTarget(
+                isRunning = true,
+                snapshot = failingSnapshot(
+                    networkKind = Ws80SuggestionSnapshot.NETWORK_WIFI,
+                    cfWs80Wifi = true,
+                ),
+                savedCfPlainWs80 = false,
+                savedCfWs80Wifi = false,
+                dismissedUntilMs = 0L,
+                neverSuggest = false,
+                acknowledgedGeneration = 0L,
+                nowMs = 1_000_000L,
+            )
+        )
+    }
+
+    @Test
+    fun doesNotSuggestOnUnknownNetworkOrWhenStopped() {
         assertFalse(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = true,
-                snapshot = cellularFailingSnapshot(networkKind = Ws80SuggestionSnapshot.NETWORK_WIFI),
+                snapshot = failingSnapshot(networkKind = 0),
                 savedCfPlainWs80 = false,
                 dismissedUntilMs = 0L,
                 neverSuggest = false,
@@ -55,7 +122,18 @@ class Ws80SuggestionPolicyTest {
         assertFalse(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = false,
-                snapshot = cellularFailingSnapshot(),
+                snapshot = failingSnapshot(),
+                savedCfPlainWs80 = false,
+                dismissedUntilMs = 0L,
+                neverSuggest = false,
+                acknowledgedGeneration = 0L,
+                nowMs = 1_000_000L,
+            )
+        )
+        assertFalse(
+            Ws80SuggestionPolicy.shouldSuggest(
+                isRunning = false,
+                snapshot = failingSnapshot(networkKind = Ws80SuggestionSnapshot.NETWORK_WIFI),
                 savedCfPlainWs80 = false,
                 dismissedUntilMs = 0L,
                 neverSuggest = false,
@@ -66,40 +144,42 @@ class Ws80SuggestionPolicyTest {
     }
 
     @Test
-    fun doesNotSuggestWhenIdleOrHealthyRouteExists() {
-        assertFalse(
-            Ws80SuggestionPolicy.shouldSuggest(
-                isRunning = true,
-                snapshot = cellularFailingSnapshot(secureFailures = 0),
-                savedCfPlainWs80 = false,
-                dismissedUntilMs = 0L,
-                neverSuggest = false,
-                acknowledgedGeneration = 0L,
-                nowMs = 1_000_000L,
+    fun doesNotSuggestWhenIdleOrHealthyRouteExistsOnCellularOrWifi() {
+        for (net in listOf(Ws80SuggestionSnapshot.NETWORK_CELLULAR, Ws80SuggestionSnapshot.NETWORK_WIFI)) {
+            assertFalse(
+                Ws80SuggestionPolicy.shouldSuggest(
+                    isRunning = true,
+                    snapshot = failingSnapshot(networkKind = net, secureFailures = 0),
+                    savedCfPlainWs80 = false,
+                    dismissedUntilMs = 0L,
+                    neverSuggest = false,
+                    acknowledgedGeneration = 0L,
+                    nowMs = 1_000_000L,
+                )
             )
-        )
-        assertFalse(
-            Ws80SuggestionPolicy.shouldSuggest(
-                isRunning = true,
-                snapshot = cellularFailingSnapshot(workingRoutes = 1),
-                savedCfPlainWs80 = false,
-                dismissedUntilMs = 0L,
-                neverSuggest = false,
-                acknowledgedGeneration = 0L,
-                nowMs = 1_000_000L,
+            assertFalse(
+                Ws80SuggestionPolicy.shouldSuggest(
+                    isRunning = true,
+                    snapshot = failingSnapshot(networkKind = net, workingRoutes = 1),
+                    savedCfPlainWs80 = false,
+                    dismissedUntilMs = 0L,
+                    neverSuggest = false,
+                    acknowledgedGeneration = 0L,
+                    nowMs = 1_000_000L,
+                )
             )
-        )
-        assertFalse(
-            Ws80SuggestionPolicy.shouldSuggest(
-                isRunning = true,
-                snapshot = cellularFailingSnapshot(hasRecentPayload = true),
-                savedCfPlainWs80 = false,
-                dismissedUntilMs = 0L,
-                neverSuggest = false,
-                acknowledgedGeneration = 0L,
-                nowMs = 1_000_000L,
+            assertFalse(
+                Ws80SuggestionPolicy.shouldSuggest(
+                    isRunning = true,
+                    snapshot = failingSnapshot(networkKind = net, hasRecentPayload = true),
+                    savedCfPlainWs80 = false,
+                    dismissedUntilMs = 0L,
+                    neverSuggest = false,
+                    acknowledgedGeneration = 0L,
+                    nowMs = 1_000_000L,
+                )
             )
-        )
+        }
     }
 
     @Test
@@ -108,7 +188,7 @@ class Ws80SuggestionPolicyTest {
         assertFalse(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = true,
-                snapshot = cellularFailingSnapshot(cfPlainWs80 = true),
+                snapshot = failingSnapshot(cfPlainWs80 = true),
                 savedCfPlainWs80 = false,
                 dismissedUntilMs = 0L,
                 neverSuggest = false,
@@ -119,7 +199,7 @@ class Ws80SuggestionPolicyTest {
         assertFalse(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = true,
-                snapshot = cellularFailingSnapshot(),
+                snapshot = failingSnapshot(),
                 savedCfPlainWs80 = true,
                 dismissedUntilMs = 0L,
                 neverSuggest = false,
@@ -130,7 +210,7 @@ class Ws80SuggestionPolicyTest {
         assertFalse(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = true,
-                snapshot = cellularFailingSnapshot(),
+                snapshot = failingSnapshot(),
                 savedCfPlainWs80 = false,
                 dismissedUntilMs = now + 60_000L,
                 neverSuggest = false,
@@ -141,7 +221,7 @@ class Ws80SuggestionPolicyTest {
         assertFalse(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = true,
-                snapshot = cellularFailingSnapshot(),
+                snapshot = failingSnapshot(),
                 savedCfPlainWs80 = false,
                 dismissedUntilMs = 0L,
                 neverSuggest = true,
@@ -153,7 +233,7 @@ class Ws80SuggestionPolicyTest {
         assertFalse(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = true,
-                snapshot = cellularFailingSnapshot(generation = 3L),
+                snapshot = failingSnapshot(generation = 3L),
                 savedCfPlainWs80 = false,
                 dismissedUntilMs = 0L,
                 neverSuggest = false,
@@ -164,7 +244,7 @@ class Ws80SuggestionPolicyTest {
         assertTrue(
             Ws80SuggestionPolicy.shouldSuggest(
                 isRunning = true,
-                snapshot = cellularFailingSnapshot(generation = 4L),
+                snapshot = failingSnapshot(generation = 4L),
                 savedCfPlainWs80 = false,
                 dismissedUntilMs = 0L,
                 neverSuggest = false,

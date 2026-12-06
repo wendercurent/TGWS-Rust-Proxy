@@ -42,6 +42,7 @@ import com.amurcanov.tgwsproxy.ProxyController
 import com.amurcanov.tgwsproxy.ProxyConnectionState
 import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.SettingsStore
+import com.amurcanov.tgwsproxy.Ws80SuggestionTarget
 import com.amurcanov.tgwsproxy.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -66,10 +67,11 @@ fun ConnectionTab(
     val starting by ProxyService.startupInProgress.collectAsStateWithLifecycle()
     val startupError by ProxyService.startupError.collectAsStateWithLifecycle()
     val connectionState by ProxyService.connectionState.collectAsStateWithLifecycle()
-    val ws80SuggestionActive by ProxyService.ws80SuggestionActive.collectAsStateWithLifecycle()
+    val ws80SuggestionTarget by ProxyService.ws80SuggestionTarget.collectAsStateWithLifecycle()
     val ws80Never by settingsStore.ws80SuggestionNever.collectAsStateWithLifecycle(initialValue = false)
     val ws80DismissedUntil by settingsStore.ws80SuggestionDismissedUntil.collectAsStateWithLifecycle(initialValue = 0L)
     val savedCfPlainWs80 by settingsStore.cfPlainWs80.collectAsStateWithLifecycle(initialValue = false)
+    val savedCfWs80Wifi by settingsStore.cfWs80Wifi.collectAsStateWithLifecycle(initialValue = false)
     val isSettingsReady by settingsStore.isReady.collectAsStateWithLifecycle(initialValue = false)
     val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = "1443")
     val savedBindIp by settingsStore.bindIp.collectAsStateWithLifecycle(initialValue = "127.0.0.1")
@@ -251,19 +253,34 @@ fun ConnectionTab(
                 }
                 ProxyFacts(cfEnabled, pool, savedPort, sessionTraffic?.total)
             }
-            if (ws80SuggestionActive && !savedCfPlainWs80 && !ws80Never && System.currentTimeMillis() >= ws80DismissedUntil) {
+            val ws80RelevantAlreadyEnabled = when (ws80SuggestionTarget) {
+                Ws80SuggestionTarget.CELLULAR -> savedCfPlainWs80
+                Ws80SuggestionTarget.WIFI -> savedCfWs80Wifi
+                Ws80SuggestionTarget.NONE -> true
+            }
+            if (ws80SuggestionTarget != Ws80SuggestionTarget.NONE && !ws80RelevantAlreadyEnabled && !ws80Never && System.currentTimeMillis() >= ws80DismissedUntil) {
+                val suggestTitleRes = if (ws80SuggestionTarget == Ws80SuggestionTarget.WIFI) {
+                    R.string.ws80_suggest_wifi_title
+                } else {
+                    R.string.ws80_suggest_title
+                }
+                val suggestMessageRes = if (ws80SuggestionTarget == Ws80SuggestionTarget.WIFI) {
+                    R.string.ws80_suggest_wifi_message
+                } else {
+                    R.string.ws80_suggest_message
+                }
                 AppSectionCard(
                     contentPadding = PaddingValues(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = stringResource(R.string.ws80_suggest_title),
+                        text = stringResource(suggestTitleRes),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = stringResource(R.string.ws80_suggest_message),
+                        text = stringResource(suggestMessageRes),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

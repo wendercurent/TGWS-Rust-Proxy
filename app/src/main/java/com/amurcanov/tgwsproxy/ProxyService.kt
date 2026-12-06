@@ -165,6 +165,8 @@ class ProxyService : Service() {
         val networkAvailable: StateFlow<Boolean> = _networkAvailable
         private val _ws80SuggestionActive = MutableStateFlow(false)
         val ws80SuggestionActive: StateFlow<Boolean> = _ws80SuggestionActive
+        private val _ws80SuggestionTarget = MutableStateFlow(Ws80SuggestionTarget.NONE)
+        internal val ws80SuggestionTarget: StateFlow<Ws80SuggestionTarget> = _ws80SuggestionTarget
         @Volatile
         private var ws80LastGeneration: Long = 0L
         @Volatile
@@ -174,6 +176,7 @@ class ProxyService : Service() {
             if (acknowledgeCurrentOutage && ws80LastGeneration > 0L) {
                 ws80AcknowledgedGeneration = ws80LastGeneration
             }
+            _ws80SuggestionTarget.value = Ws80SuggestionTarget.NONE
             _ws80SuggestionActive.value = false
             val manager = context.getSystemService(NOTIFICATION_SERVICE) as? NotificationManager
             manager?.cancel(WS80_SUGGESTION_NOTIFICATION_ID)
@@ -472,12 +475,14 @@ class ProxyService : Service() {
                         }
                         val store = SettingsStore(applicationContext)
                         val savedWs80 = store.cfPlainWs80.first()
+                        val savedWs80Wifi = store.cfWs80Wifi.first()
                         val dismissedUntil = store.ws80SuggestionDismissedUntil.first()
                         val neverSuggest = store.ws80SuggestionNever.first()
-                        val suggestWs80 = Ws80SuggestionPolicy.shouldSuggest(
+                        val suggestTarget = Ws80SuggestionPolicy.suggestTarget(
                             isRunning = _isRunning.value && !stopInProgress,
                             snapshot = suggestionSnapshot,
                             savedCfPlainWs80 = savedWs80,
+                            savedCfWs80Wifi = savedWs80Wifi,
                             dismissedUntilMs = dismissedUntil,
                             neverSuggest = neverSuggest,
                             acknowledgedGeneration = ws80AcknowledgedGeneration,
@@ -488,7 +493,7 @@ class ProxyService : Service() {
                                 _connectionState.value = state
                                 traffic?.let { _sessionTraffic.value = it }
                                 updateSessionNotification(state)
-                                updateWs80SuggestionNotification(suggestWs80)
+                                updateWs80SuggestionNotification(suggestTarget)
                             }
                         }
                     } catch (e: Exception) {
@@ -709,20 +714,34 @@ class ProxyService : Service() {
         ProxyTileSync.requestSync(this)
     }
 
-    private fun updateWs80SuggestionNotification(active: Boolean) {
-        val wasActive = _ws80SuggestionActive.value
+    private fun updateWs80SuggestionNotification(target: Ws80SuggestionTarget) {
+        val prevTarget = _ws80SuggestionTarget.value
+        val active = target != Ws80SuggestionTarget.NONE
+        _ws80SuggestionTarget.value = target
         _ws80SuggestionActive.value = active
         val manager = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return
         if (!active) {
-            if (wasActive) manager.cancel(WS80_SUGGESTION_NOTIFICATION_ID)
+            if (prevTarget != Ws80SuggestionTarget.NONE) {
+                manager.cancel(WS80_SUGGESTION_NOTIFICATION_ID)
+            }
             return
         }
-        if (wasActive) return
+        if (target == prevTarget) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
             return
+        }
+        val titleRes = if (target == Ws80SuggestionTarget.WIFI) {
+            R.string.ws80_suggest_wifi_title
+        } else {
+            R.string.ws80_suggest_title
+        }
+        val messageRes = if (target == Ws80SuggestionTarget.WIFI) {
+            R.string.ws80_suggest_wifi_message
+        } else {
+            R.string.ws80_suggest_message
         }
         try {
             val openIntent = Intent(this, MainActivity::class.java).apply {
@@ -735,9 +754,9 @@ class ProxyService : Service() {
             )
             val notification = NotificationCompat.Builder(this, SUGGESTION_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification_relay)
-                .setContentTitle(getString(R.string.ws80_suggest_title))
-                .setContentText(getString(R.string.ws80_suggest_message))
-                .setStyle(NotificationCompat.BigTextStyle().bigText(getString(R.string.ws80_suggest_message)))
+                .setContentTitle(getString(titleRes))
+                .setContentText(getString(messageRes))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(getString(messageRes)))
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(pendingIntent)
