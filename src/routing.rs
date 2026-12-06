@@ -1147,10 +1147,19 @@ impl Manager {
                 }
                 state.last_failure = Some(now);
                 state.failures = state.failures.saturating_add(1).min(8);
-                if state.failures >= self.policy.failures_before_cooldown || state.probation {
+                // MTProto -404 (AUTH_KEY_NOT_FOUND) reaches a live Telegram endpoint and often
+                // occurs in a 2-3 socket parallel burst during media temp-key refresh. Keep the
+                // route open for immediate re-auth, while still cooling down persistently wrong
+                // endpoints after 4 consecutive -404 responses.
+                let cooldown_threshold = if evidence == Evidence::TransportError(-404) {
+                    self.policy.failures_before_cooldown.saturating_mul(2).max(4)
+                } else {
+                    self.policy.failures_before_cooldown
+                };
+                if state.failures >= cooldown_threshold || state.probation {
                     let steps = state
                         .failures
-                        .saturating_sub(self.policy.failures_before_cooldown)
+                        .saturating_sub(cooldown_threshold)
                         .min(6);
                     let delay = self.policy.initial_backoff.saturating_mul(1 << steps);
                     let jitter = Duration::from_millis(
@@ -3609,5 +3618,36 @@ mod tests {
         let mut wifi_cands = vec![direct4m.clone(), worker4m, cf4m];
         routes.order(wifi_dc4_media, &mut wifi_cands, now + Duration::from_secs(1), true);
         assert_eq!(wifi_cands[0], direct4m);
+    }
+
+    #[test]
+    fn auth_key_404_burst_keeps_direct_media_available_while_persistent_404_still_cools() {
+        let now = Instant::now();
+        let wifi_epoch = (140u64 << 3) | 1;
+        let dc2_media = Scope { epoch: wifi_epoch, dc: DcKey::new(2, true, false) };
+        let direct2m = route(Route::DirectWss, "kws2-1.web.telegram.org");
+        let mut routes = manager();
+
+        // A parallel burst of 2-3 AUTH_KEY_NOT_FOUND (-404) replies during media temp-key
+        // refresh must not immediately cool down working DirectWss media.
+        for _ in 0..3 {
+            assert_eq!(routes.start(dc2_media, &direct2m, now), Ok((false, None)));
+            routes.record(dc2_media, &direct2m, Evidence::TransportVerified, None, now);
+            routes.record(dc2_media, &direct2m, Evidence::TransportError(-404), None, now);
+        }
+        assert_eq!(
+            routes.start(dc2_media, &direct2m, now),
+            Ok((false, None)),
+            "3 concurrent -404 replies must allow Telegram's immediate re-auth on DirectWss"
+        );
+
+        // A fourth consecutive -404 with no ProtocolResponse indicates a persistently wrong
+        // endpoint and must cool down so fallback routes can take over.
+        routes.record(dc2_media, &direct2m, Evidence::TransportError(-404), None, now);
+        assert_eq!(
+            routes.start(dc2_media, &direct2m, now),
+            Err(SkipReason::RouteCooling),
+            "4 consecutive -404 replies without recovery must still cool down"
+        );
     }
 }

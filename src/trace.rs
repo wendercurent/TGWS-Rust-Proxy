@@ -344,7 +344,15 @@ impl ReplyObserver {
                 input = &input[consumed..];
                 if body.remaining == 0 {
                     let body = self.body.take().expect("record in progress");
-                    self.report(self.classify_body(body), &mut visit);
+                    let class = self.classify_body(body);
+                    let terminal = matches!(class, ReplyClass::TransportError(_));
+                    if terminal {
+                        self.disabled = true;
+                    }
+                    self.report(class, &mut visit);
+                    if terminal {
+                        return;
+                    }
                 }
                 continue;
             }
@@ -716,12 +724,38 @@ mod tests {
     #[test]
     fn oversized_or_invalid_envelope_cannot_verify_the_route() {
         let mut reply = ReplyObserver::new(PROTO_PADDED_INTERMEDIATE_INT);
-        assert_eq!(
-            observe(&mut reply, &u32::MAX.to_le_bytes()),
-            [ReplyClass::InvalidEnvelope]
-        );
+        assert_eq!(observe(&mut reply, &u32::MAX.to_le_bytes()), [ReplyClass::InvalidEnvelope]);
         assert!(observe(&mut reply, &ERROR).is_empty());
         assert!(!reply.incomplete());
+    }
+
+    #[test]
+    fn terminal_transport_error_disables_observer_and_never_emits_trailing_invalid_envelope() {
+        // Real device traces (media-live-98c342a.jsonl) showed 12B and 16B Padded Intermediate
+        // -404 responses emitting InvalidEnvelope on trailing bytes after the terminal error.
+        let mut frame12 = Vec::with_capacity(12);
+        frame12.extend_from_slice(&4u32.to_le_bytes());
+        frame12.extend_from_slice(&(-404i32).to_le_bytes());
+        frame12.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let mut observer12 = ReplyObserver::new(PROTO_PADDED_INTERMEDIATE_INT);
+        assert_eq!(
+            observe(&mut observer12, &frame12),
+            [ReplyClass::TransportError(-404)]
+        );
+        assert!(!observer12.incomplete());
+
+        let mut frame16 = Vec::with_capacity(16);
+        frame16.extend_from_slice(&4u32.to_le_bytes());
+        frame16.extend_from_slice(&(-404i32).to_le_bytes());
+        frame16.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let mut observer16 = ReplyObserver::new(PROTO_PADDED_INTERMEDIATE_INT);
+        assert_eq!(
+            observe(&mut observer16, &frame16),
+            [ReplyClass::TransportError(-404)]
+        );
+        assert!(!observer16.incomplete());
     }
 
     #[test]

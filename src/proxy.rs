@@ -801,7 +801,7 @@ where
                             }
                         }
                         trace::ReplyClass::FramedPayload => framed = true,
-                        trace::ReplyClass::InvalidEnvelope if !invalid_envelope => {
+                        trace::ReplyClass::InvalidEnvelope if !invalid_envelope && !transport_error => {
                             invalid_envelope = true;
                             trace::event("transport_envelope_invalid", format_args!("direction=downstream"));
                             observe(Evidence::InvalidEnvelope);
@@ -1088,7 +1088,7 @@ async fn bridge_tcp_observed<CR, CW>(
                     }
                 }
                 trace::ReplyClass::FramedPayload => framed = true,
-                trace::ReplyClass::InvalidEnvelope if !invalid_envelope => {
+                trace::ReplyClass::InvalidEnvelope if !invalid_envelope && !transport_error => {
                     invalid_envelope = true;
                     trace::event("transport_envelope_invalid", format_args!("direction=downstream"));
                     observe(Evidence::InvalidEnvelope);
@@ -3686,6 +3686,60 @@ mod route_policy_tests {
         client_dec.xor(&mut received);
         assert_eq!(received.len(), 8);
         assert_eq!(i32::from_le_bytes(received[4..8].try_into().unwrap()), -404);
+        peer_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_transport_error_with_trailing_bytes_never_emits_invalid_envelope() {
+        let (ws, mut peer) = crate::ws::tests::loopback_ws().await;
+        let (mut client, proxy) = tokio::io::duplex(4096);
+        client.write_all(b"media-get-file-req").await.unwrap();
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let mut events = Vec::new();
+        let session = trace::Session::new(22, 1);
+
+        let mut frame = Vec::with_capacity(12);
+        frame.extend_from_slice(&4u32.to_le_bytes());
+        frame.extend_from_slice(&(-404i32).to_le_bytes());
+        frame.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        let mut peer_enc = cipher();
+        peer_enc.xor(&mut frame);
+        let peer_task = tokio::spawn(async move {
+            peer.write_all(&build_frame(OP_BINARY, &frame, false)).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let summary = trace::SESSION
+            .scope(session, async {
+                trace::set_protocol(PROTO_PADDED_INTERMEDIATE_INT);
+                tokio::time::timeout(
+                    Duration::from_millis(250),
+                    bridge_ws_detailed(
+                        read,
+                        write,
+                        ws,
+                        "err-404-trailing".into(),
+                        2,
+                        true,
+                        None,
+                        cipher(),
+                        cipher(),
+                        cipher(),
+                        cipher(),
+                        CancellationToken::new(),
+                        Some(Duration::from_millis(120)),
+                        |evidence| events.push(evidence),
+                    ),
+                )
+                .await
+                .expect("WS relay must close immediately after -404")
+            })
+            .await;
+
+        assert_eq!(summary.close_reason, "transport_error");
+        assert_eq!(summary.transport_error_code, Some(-404));
+        assert_eq!(events, [Evidence::TransportError(-404)]);
         peer_task.abort();
     }
 
