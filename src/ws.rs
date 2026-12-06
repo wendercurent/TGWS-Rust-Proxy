@@ -299,6 +299,14 @@ impl RawWebSocket {
         self.write_frame(&frame, WS_WRITE_TIMEOUT).await
     }
 
+    pub async fn send_data(&self, data: &[u8]) -> Result<(), WsError> {
+        if self.is_closed() {
+            return Err(WsError::Other("WebSocket closed".to_string()));
+        }
+        let frame = build_frame(OP_BINARY, data, true);
+        self.write_frame(&frame, WS_DATA_WRITE_TIMEOUT).await
+    }
+
     pub async fn send_batch(&self, parts: &[Vec<u8>]) -> Result<(), WsError> {
         if self.is_closed() {
             return Err(WsError::Other("WebSocket closed".to_string()));
@@ -306,7 +314,7 @@ impl RawWebSocket {
         if parts.is_empty() {
             return Ok(());
         }
-        self.write_with_timeout(WS_WRITE_TIMEOUT, async |writer| {
+        self.write_with_timeout(WS_DATA_WRITE_TIMEOUT, async |writer| {
             for part in parts {
                 let frame = build_frame(OP_BINARY, part, true);
                 write_all_match(writer, &frame).await?;

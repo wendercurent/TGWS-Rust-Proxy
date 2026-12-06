@@ -42,6 +42,10 @@ pub const BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-write budget for active WS/TCP data frames (e.g. 512 KiB Telegram upload
+/// chunks on a congested LTE or Wi-Fi uplink); `relay_init` keeps the tighter
+/// 5s `WS_WRITE_TIMEOUT`.
+pub const WS_DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Local loopback write budget while Telegram reorders chunks across parallel
 /// download streams; bounded to 30s to prevent frozen clients from holding
 /// admission slots while still tolerating multi-second reorder stalls.

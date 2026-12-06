@@ -695,7 +695,7 @@ where
     let mut conn_write = conn_write;
     let mut up_bytes = 0;
     let sent_payload = AtomicBool::new(false);
-    let (sent_tx, mut sent_rx) = tokio::sync::watch::channel(false);
+    let (sent_tx, mut sent_rx) = tokio::sync::watch::channel(0usize);
     let mut down_bytes = 0;
     let mut upstream_read = 0;
     let mut replies = trace::ReplyObserver::for_session();
@@ -716,8 +716,12 @@ where
                     Ok(0) => {
                         if let Some(splitter) = splitter.as_mut() {
                             let tail = splitter.flush();
-                            if ws.send_batch(&tail).await.is_err() {
-                                return "upstream_write";
+                            if let Err(err) = ws.send_batch(&tail).await {
+                                return if matches!(err, WsError::Timeout) {
+                                    "upstream_write_timeout"
+                                } else {
+                                    "upstream_write"
+                                };
                             }
                         }
                         return "client_eof";
@@ -733,18 +737,22 @@ where
                     let bytes = parts.iter().map(Vec::len).sum::<usize>();
                     ws.send_batch(&parts).await.map(|_| bytes)
                 } else {
-                    ws.send(chunk).await.map(|_| n)
+                    ws.send_data(chunk).await.map(|_| n)
                 };
-                let Ok(sent) = sent else { return "upstream_write" };
+                let sent = match sent {
+                    Ok(sent) => sent,
+                    Err(WsError::Timeout) => return "upstream_write_timeout",
+                    Err(_) => return "upstream_write",
+                };
                 if sent == 0 {
                     continue;
                 }
                 if up_bytes == 0 {
                     sent_payload.store(true, Ordering::Release);
-                    let _ = sent_tx.send(true);
                     ldebug!("[{}] stage=first_upstream_payload elapsed_ms={}", label, started.elapsed().as_millis());
                 }
                 up_bytes += sent;
+                let _ = sent_tx.send(up_bytes);
                 STATS.bytes_up.fetch_add(sent as i64, Ordering::Relaxed);
                 *activity.lock() = std::time::Instant::now();
             }
@@ -755,10 +763,28 @@ where
                     std::future::pending::<()>().await;
                     return;
                 };
-                if !*sent_rx.borrow() {
-                    let _ = sent_rx.wait_for(|sent| *sent).await;
+                if *sent_rx.borrow() == 0 && sent_rx.wait_for(|&bytes| bytes > 0).await.is_err() {
+                    std::future::pending::<()>().await;
+                    return;
                 }
-                tokio::time::sleep(timeout).await;
+                // Large upload RPCs (e.g. 512 KiB saveBigFilePart chunks on a slow
+                // uplink) cannot receive Telegram's reply until the chunk finishes
+                // transmitting. Extend the first-response window while upstream
+                // writes keep completing, bounded to 3x timeout so blackholes still
+                // expire promptly.
+                let hard_deadline = tokio::time::Instant::now() + timeout.saturating_mul(3);
+                loop {
+                    let next_deadline = (tokio::time::Instant::now() + timeout).min(hard_deadline);
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(next_deadline) => return,
+                        changed = sent_rx.changed() => {
+                            if changed.is_err() {
+                                tokio::time::sleep_until(next_deadline).await;
+                                return;
+                            }
+                        }
+                    }
+                }
             };
             tokio::pin!(first_response_wait);
             loop {
@@ -877,7 +903,10 @@ where
     }
     trace::event("relay_end", format_args!("reason={close_reason} read_bytes={upstream_read} up_bytes={up_bytes} down_bytes={down_bytes}"));
     if !has_response && !transport_error && !invalid_envelope && up_bytes > 0 {
-        if matches!(close_reason, "probe_timeout" | "first_response_timeout" | "idle_timeout") {
+        if matches!(
+            close_reason,
+            "probe_timeout" | "first_response_timeout" | "idle_timeout" | "upstream_write_timeout"
+        ) {
             observe(Evidence::ResponseTimeout);
         } else if close_reason.starts_with("upstream_") {
             observe(Evidence::PeerFailure);
@@ -999,7 +1028,7 @@ async fn bridge_tcp_observed<CR, CW>(
             let chunk = &mut buffer[..n];
             clt_dec.xor(chunk);
             tg_enc.xor(chunk);
-            match tokio::time::timeout(WS_WRITE_TIMEOUT, r_write.write_all(chunk)).await {
+            match tokio::time::timeout(WS_DATA_WRITE_TIMEOUT, r_write.write_all(chunk)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return Err(TcpClose::UpstreamWrite),
                 Err(_) => return Err(TcpClose::UpstreamTimeout),
@@ -3786,6 +3815,129 @@ mod route_policy_tests {
         .await;
         assert!(!result);
         assert!(events.is_empty(), "idle socket without client request must not record timeout: {events:?}");
+    }
+
+    #[tokio::test]
+    async fn ws_active_large_upload_extends_first_response_deadline_while_stalled_request_times_out_promptly() {
+        // 1. Active upload streaming chunks over 1.8x probe_timeout must not be
+        //    killed by first_response_timeout before Telegram can reply.
+        let (ws, mut peer) = crate::ws::tests::loopback_ws().await;
+        let (mut client, proxy) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let mut events = Vec::new();
+        let session = trace::Session::new(2, 1);
+
+        let peer_task = tokio::spawn(async move {
+            let mut total = 0usize;
+            while total < 4 * 256 {
+                let mut hdr = [0u8; 2];
+                peer.read_exact(&mut hdr).await.unwrap();
+                let mut len = (hdr[1] & 0x7F) as usize;
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    peer.read_exact(&mut ext).await.unwrap();
+                    len = u16::from_be_bytes(ext) as usize;
+                }
+                let mut mask = [0u8; 4];
+                peer.read_exact(&mut mask).await.unwrap();
+                let mut payload = vec![0u8; len];
+                peer.read_exact(&mut payload).await.unwrap();
+                total += len;
+            }
+            // Reply with a valid intermediate-framed 36-byte MTProto payload.
+            let mut reply = Vec::with_capacity(40);
+            reply.extend_from_slice(&36u32.to_le_bytes());
+            reply.extend_from_slice(&[0x42u8; 36]);
+            let mut peer_enc = cipher();
+            peer_enc.xor(&mut reply);
+            peer.write_all(&build_frame(OP_BINARY, &reply, false)).await.unwrap();
+            peer.flush().await.unwrap();
+        });
+
+        let client_task = tokio::spawn(async move {
+            let chunk = [0x11u8; 256];
+            for i in 0..4 {
+                if i > 0 {
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                }
+                client.write_all(&chunk).await.unwrap();
+                client.flush().await.unwrap();
+            }
+            let mut ack = [0u8; 40];
+            client.read_exact(&mut ack).await.unwrap();
+            drop(client);
+        });
+
+        let summary = trace::SESSION
+            .scope(session, async {
+                trace::set_protocol(PROTO_INTERMEDIATE_INT);
+                bridge_ws_detailed(
+                    read,
+                    write,
+                    ws,
+                    "upload-grace".into(),
+                    2,
+                    false,
+                    None,
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    CancellationToken::new(),
+                    Some(Duration::from_millis(80)),
+                    |evidence| events.push(evidence),
+                )
+                .await
+            })
+            .await;
+        peer_task.await.unwrap();
+        client_task.await.unwrap();
+        assert!(
+            summary.has_response,
+            "active upload spanning >1x probe_timeout must receive response (reason={})",
+            summary.close_reason
+        );
+        assert!(
+            events.contains(&Evidence::ProtocolResponse),
+            "completed upload reply must record ProtocolResponse: {events:?}"
+        );
+
+        // 2. A single small request to a silent peer must still time out at ~1x probe_timeout.
+        let (silent_ws, _silent_peer) = crate::ws::tests::loopback_ws().await;
+        let (mut client2, proxy2) = tokio::io::duplex(256);
+        let (read2, write2) = tokio::io::split(proxy2);
+        client2.write_all(b"small-req").await.unwrap();
+        let mut events2 = Vec::new();
+        let started = Instant::now();
+        let summary2 = bridge_ws_detailed(
+            read2,
+            write2,
+            silent_ws,
+            "stalled-req".into(),
+            2,
+            false,
+            None,
+            cipher(),
+            cipher(),
+            cipher(),
+            cipher(),
+            CancellationToken::new(),
+            Some(Duration::from_millis(80)),
+            |evidence| events2.push(evidence),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(summary2.close_reason, "first_response_timeout");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "single stalled request must not get 3x upload grace: {elapsed:?}"
+        );
+        assert_eq!(events2, vec![Evidence::ResponseTimeout]);
+        assert!(
+            WS_DATA_WRITE_TIMEOUT >= Duration::from_secs(15) && WS_WRITE_TIMEOUT < WS_DATA_WRITE_TIMEOUT,
+            "data upload write budget must exceed tight relay_init write timeout"
+        );
     }
 
     #[tokio::test]
