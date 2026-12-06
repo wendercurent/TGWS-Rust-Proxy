@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -324,22 +324,31 @@ impl RawWebSocket {
     }
 
     pub async fn check_idle(&self) -> bool {
-        let mut nonce = [0; 8];
-        rand::thread_rng().fill_bytes(&mut nonce);
-        let result = tokio::time::timeout(Duration::from_millis(650), async {
-            self.write_frame(&build_frame(OP_PING, &nonce, true), WS_CONTROL_TIMEOUT).await?;
-            loop {
-                match self.read_frame().await? {
-                    (OP_PONG, data, _) if data == nonce => return Ok::<bool, WsError>(true),
-                    (OP_PONG, _, _) => {}
-                    (OP_PING, data, _) => {
-                        self.write_frame(&build_frame(OP_PONG, &data, true), WS_CONTROL_TIMEOUT).await?;
-                    }
-                    _ => return Ok(false),
-                }
+        if self.is_closed() {
+            return false;
+        }
+        // Telegram kws*.web.telegram.org gateways close idle preconnected
+        // sockets if the client sends OP_PING before the 64-byte MTProto
+        // relay_init. Probe liveness passively without writing bytes on the
+        // wire: EOF, RST, TLS alerts, or unsolicited pre-init frames (e.g.
+        // OP_CLOSE) resolve fill_buf() immediately and evict the socket, while
+        // a healthy idle socket (including after TLS 1.3 NewSessionTicket)
+        // stays pending and passes checkout.
+        let mut reader = self.reader.lock().await;
+        let probe = tokio::time::timeout(Duration::from_millis(5), async {
+            match &mut *reader {
+                WsReader::Tls(r) => r.fill_buf().await.map(|_| ()),
+                WsReader::Plain(r) => r.fill_buf().await.map(|_| ()),
             }
-        }).await;
-        matches!(result, Ok(Ok(true)))
+        })
+        .await;
+        match probe {
+            Err(_) => true,
+            Ok(_) => {
+                self.closed.store(true, Ordering::Relaxed);
+                false
+            }
+        }
     }
 
     async fn write_frame(&self, frame: &[u8], timeout: Duration) -> Result<(), WsError> {
@@ -1310,6 +1319,117 @@ pub(crate) mod tests {
         let (ws, server) = loopback_ws().await;
         drop(server);
         assert!(!ws.check_idle().await);
+    }
+
+    #[tokio::test]
+    async fn idle_socket_waiting_for_relay_init_passes_check_idle_without_sending_ping() {
+        let (ws, mut server) = loopback_ws().await;
+        let server_task = tokio::spawn(async move {
+            // Simulate Telegram kws2.web.telegram.org: reject any pre-init OP_PING
+            // by closing immediately, and accept only the initial OP_BINARY relay_init.
+            let mut hdr = [0u8; 2];
+            server.read_exact(&mut hdr).await.unwrap();
+            let opcode = hdr[0] & 0x0F;
+            let len = (hdr[1] & 0x7F) as usize;
+            if opcode != OP_BINARY {
+                drop(server);
+                return Err(opcode);
+            }
+            let mut mask = [0u8; 4];
+            server.read_exact(&mut mask).await.unwrap();
+            let mut payload = vec![0u8; len];
+            server.read_exact(&mut payload).await.unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            Ok(payload)
+        });
+
+        let started = Instant::now();
+        assert!(
+            ws.check_idle().await,
+            "silent idle socket waiting for relay_init must pass check_idle without OP_PING"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "check_idle must return promptly without waiting for a network RTT"
+        );
+        ws.send(b"relay-init-64b").await.unwrap();
+        let first_payload = server_task.await.unwrap().expect("server must receive OP_BINARY first, never OP_PING");
+        assert_eq!(first_payload, b"relay-init-64b");
+    }
+
+    #[tokio::test]
+    async fn idle_socket_that_received_close_frame_is_rejected_by_check_idle() {
+        let (ws, mut server) = loopback_ws().await;
+        server
+            .write_all(&build_frame(OP_CLOSE, &1000u16.to_be_bytes(), false))
+            .await
+            .unwrap();
+        server.flush().await.unwrap();
+        assert!(!ws.check_idle().await, "peer OP_CLOSE frame must invalidate idle socket");
+        assert!(ws.is_closed(), "rejected idle socket must be marked closed");
+    }
+
+    #[tokio::test]
+    async fn idle_tls_socket_passes_check_idle_without_sending_ping() {
+        let cert = rcgen::generate_simple_self_signed(vec!["kws2.example.test".to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            // Flush TLS 1.3 post-handshake tickets, then wait for binary relay_init.
+            tls.flush().await.unwrap();
+            let mut hdr = [0u8; 2];
+            tls.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0] & 0x0F, OP_BINARY, "TLS idle check must not send OP_PING");
+            let len = (hdr[1] & 0x7F) as usize;
+            let mut mask = [0u8; 4];
+            tls.read_exact(&mut mask).await.unwrap();
+            let mut payload = vec![0u8; len];
+            tls.read_exact(&mut payload).await.unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            tls.write_all(&build_frame(OP_BINARY, &payload, false)).await.unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let sni = ServerName::try_from("kws2.example.test").unwrap();
+        let tls = TlsConnector::from(client_cfg).connect(sni, tcp).await.unwrap();
+        let (r, w) = tokio::io::split(tls);
+        let ws = RawWebSocket::new(WsReader::Tls(BufReader::new(r)), WsWriter::Tls(w), "kws2.example.test", true);
+
+        // Give server a moment to deliver TLS 1.3 NewSessionTicket records into TCP recv buffer.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(ws.check_idle().await, "idle TLS 1.3 socket with NewSessionTicket must stay valid");
+        ws.send(b"tls-relay-init").await.unwrap();
+        assert_eq!(ws.recv().await.unwrap(), b"tls-relay-init");
+        server_task.await.unwrap();
     }
 
     #[tokio::test]

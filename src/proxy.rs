@@ -164,7 +164,7 @@ impl WsPool {
         is_media: bool,
         preferred: Option<&str>,
     ) -> Option<RawWebSocket> {
-        const MAX_CHECKOUT_PROBES: usize = 3;
+        const MAX_CHECKOUT_PROBES: usize = MAX_POOL_SIZE as usize;
         const CHECKOUT_BUDGET: Duration = Duration::from_millis(1200);
 
         let slot = DcSlot {
@@ -4017,20 +4017,28 @@ mod route_policy_tests {
         let (stale_ws, stale_peer) = crate::ws::tests::loopback_ws().await;
         drop(stale_peer); // peer closed -> check_idle fails immediately
 
+        let (closing_ws, mut closing_peer) = crate::ws::tests::loopback_ws().await;
+        closing_peer
+            .write_all(&build_frame(OP_CLOSE, &1000u16.to_be_bytes(), false))
+            .await
+            .unwrap();
+        closing_peer.flush().await.unwrap();
+
         let (healthy_ws, mut healthy_peer) = crate::ws::tests::loopback_ws().await;
-        let pong_task = tokio::spawn(async move {
-            // Read client-masked 8-byte PING frame: 2 header bytes + 4 mask bytes + 8 payload bytes = 14 bytes
-            let mut frame = [0u8; 14];
-            healthy_peer.read_exact(&mut frame).await.unwrap();
-            let mask = &frame[2..6];
-            let mut nonce = [0u8; 8];
-            for i in 0..8 {
-                nonce[i] = frame[6 + i] ^ mask[i % 4];
+        let server_task = tokio::spawn(async move {
+            // Simulate Telegram kws2: never expect OP_PING; first frame must be OP_BINARY relay_init.
+            let mut hdr = [0u8; 2];
+            healthy_peer.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0] & 0x0F, OP_BINARY, "pooled socket must not receive pre-init OP_PING");
+            let len = (hdr[1] & 0x7F) as usize;
+            let mut mask = [0u8; 4];
+            healthy_peer.read_exact(&mut mask).await.unwrap();
+            let mut payload = vec![0u8; len];
+            healthy_peer.read_exact(&mut payload).await.unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
             }
-            healthy_peer
-                .write_all(&build_frame(OP_PONG, &nonce, false))
-                .await
-                .unwrap();
+            payload
         });
 
         let slot = DcSlot { dc: 2, is_media: 1 };
@@ -4038,12 +4046,16 @@ mod route_policy_tests {
         {
             let mut q = state.queue.lock().await;
             q.push_back(PoolEntry { ws: stale_ws, created: now_monotonic() });
+            q.push_back(PoolEntry { ws: closing_ws, created: now_monotonic() });
             q.push_back(PoolEntry { ws: healthy_ws, created: now_monotonic() });
         }
 
-        let got = pool.get(2, true, Some("loopback")).await;
-        assert!(got.is_some(), "pool checkout must skip stale socket and return live second entry");
-        pong_task.await.unwrap();
+        let got = pool
+            .get(2, true, Some("loopback"))
+            .await
+            .expect("pool checkout must skip stale sockets and return live entry");
+        got.send(b"mtproto-init").await.unwrap();
+        assert_eq!(server_task.await.unwrap(), b"mtproto-init");
     }
 
     #[tokio::test]
@@ -4143,15 +4155,22 @@ mod route_policy_tests {
     }
 
     #[tokio::test]
-    async fn ws_pool_get_enforces_total_checkout_budget_across_silent_peers() {
+    async fn ws_pool_get_evicts_closed_peers_promptly_and_returns_live_silent_peer() {
         let pool = Arc::new(WsPool::new(CancellationToken::new()));
         let current_epoch = trace::network();
-        let (mut ws1, _peer1) = crate::ws::tests::loopback_ws().await;
-        let (mut ws2, _peer2) = crate::ws::tests::loopback_ws().await;
-        let (mut ws3, _peer3) = crate::ws::tests::loopback_ws().await;
+        let (mut ws1, peer1) = crate::ws::tests::loopback_ws().await;
+        let (mut ws2, peer2) = crate::ws::tests::loopback_ws().await;
+        let (mut ws3, mut peer3) = crate::ws::tests::loopback_ws().await;
         ws1.network = current_epoch;
         ws2.network = current_epoch;
         ws3.network = current_epoch;
+        drop(peer1);
+        drop(peer2);
+        peer3
+            .write_all(&build_frame(OP_CLOSE, &1000u16.to_be_bytes(), false))
+            .await
+            .unwrap();
+        peer3.flush().await.unwrap();
 
         let slot = DcSlot { dc: 2, is_media: 1 };
         let state = pool.get_slot(slot).await;
@@ -4165,10 +4184,25 @@ mod route_policy_tests {
         let started = std::time::Instant::now();
         let got = pool.get(2, true, Some("loopback")).await;
         let elapsed = started.elapsed();
-        assert!(got.is_none(), "silent peers must return miss");
+        assert!(got.is_none(), "closed and OP_CLOSE peers must return miss");
         assert!(
-            elapsed <= Duration::from_millis(1280),
-            "WsPool::get exceeded 1200ms total checkout budget: {elapsed:?}"
+            elapsed <= Duration::from_millis(250),
+            "WsPool::get must evict dead entries promptly without PING RTT stalls: {elapsed:?}"
+        );
+
+        let (mut live_ws, _live_peer) = crate::ws::tests::loopback_ws().await;
+        live_ws.network = current_epoch;
+        {
+            let mut q = state.queue.lock().await;
+            q.push_back(PoolEntry { ws: live_ws, created: now_monotonic() });
+        }
+        let started = std::time::Instant::now();
+        let hit = pool.get(2, true, Some("loopback")).await;
+        assert!(hit.is_some(), "healthy silent peer waiting for relay_init must hit pool");
+        assert!(
+            started.elapsed() <= Duration::from_millis(250),
+            "healthy pool hit must complete promptly: {:?}",
+            started.elapsed()
         );
     }
 
