@@ -2358,6 +2358,9 @@ async fn serve_core<R, W>(
                 }
                 Err(SkipReason::RouteProbing) => {
                     route_probing += 1;
+                    if pass < 2 {
+                        busy_indices.push(idx);
+                    }
                     continue;
                 }
                 Err(SkipReason::FamilyCooling) => {
@@ -6378,6 +6381,185 @@ mod route_policy_tests {
             pool.should_replenish_after_rotation(slot, now, epoch + 8).await,
             None,
             "slot from prior network epoch must not replenish in new epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn sibling_session_waits_for_probing_route_and_succeeds_after_probe_promotes() {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+
+        let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
+
+        let host = "kws2.web.telegram.org";
+        let cert = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else { return };
+            let start = tokio_rustls::LazyConfigAcceptor::new(
+                rustls::server::Acceptor::default(),
+                tcp,
+            )
+            .await
+            .unwrap();
+            let mut tls = start.into_stream(server_cfg).await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = tls.read(&mut req_buf).await.unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                .unwrap();
+            let accept = crate::ws::expected_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+
+            let mut hdr = [0u8; 2];
+            tls.read_exact(&mut hdr).await.unwrap();
+            let len = (hdr[1] & 0x7f) as usize;
+            let mut mask = [0u8; 4];
+            tls.read_exact(&mut mask).await.unwrap();
+            let mut init = vec![0u8; len];
+            tls.read_exact(&mut init).await.unwrap();
+            for (i, b) in init.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+
+            let mut rev = [0u8; 48];
+            for i in 0..48 {
+                rev[i] = init[8 + 47 - i];
+            }
+            let mut enc = new_aes_ctr(&rev[..32], &rev[32..]);
+            let mut reply = Vec::with_capacity(40);
+            reply.extend_from_slice(&36u32.to_le_bytes());
+            reply.extend_from_slice(&[0x77u8; 36]);
+            enc.xor(&mut reply);
+            tls.write_all(&build_frame(OP_BINARY, &reply, false))
+                .await
+                .unwrap();
+            tls.write_all(&build_frame(OP_CLOSE, &[], false))
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        let prev_dc_opt = DC_OPT.read().clone();
+        let prev_cf = CFPROXY_ENABLED.swap(false, Ordering::Relaxed);
+        let prev_tcp = TCP_FALLBACK_ENABLED.swap(false, Ordering::Relaxed);
+        let prev_workers = CF_WORKER_DOMAINS.read().clone();
+        let epoch = trace::change_network(1, 79201, true);
+        let mut map = HashMap::new();
+        map.insert(2, "127.0.0.1".to_string());
+        *DC_OPT.write() = map;
+        *CF_WORKER_DOMAINS.write() = Vec::new();
+        *crate::ws::LOOPBACK_FIXTURE.lock() = Some((addr.port(), client_cfg));
+
+        struct Restore {
+            dc_opt: HashMap<i32, String>,
+            cf: bool,
+            tcp: bool,
+            workers: Vec<String>,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::ws::LOOPBACK_FIXTURE.lock() = None;
+                *DC_OPT.write() = std::mem::take(&mut self.dc_opt);
+                CFPROXY_ENABLED.store(self.cf, Ordering::Relaxed);
+                TCP_FALLBACK_ENABLED.store(self.tcp, Ordering::Relaxed);
+                *CF_WORKER_DOMAINS.write() = std::mem::take(&mut self.workers);
+            }
+        }
+        let _restore = Restore {
+            dc_opt: prev_dc_opt,
+            cf: prev_cf,
+            tcp: prev_tcp,
+            workers: prev_workers,
+        };
+
+        let cancel = CancellationToken::new();
+        let pools = Arc::new(ProxyPools::new(cancel.clone()));
+        let scope = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let direct_cand = Candidate::new(Route::DirectWss, host.to_string(), "127.0.0.1".to_string(), true);
+
+        // Put DirectWss into active Probing via a genuine RouteUse probe slot.
+        pools.routes.lock().mark_probation_for_test(scope, &direct_cand);
+        let pools_for_probe = Arc::clone(&pools);
+        let probe_cand = direct_cand.clone();
+        let (probe_started_tx, probe_started_rx) = tokio::sync::oneshot::channel();
+        let probe_task = tokio::spawn(async move {
+            let mut probe_use = RouteUse::start(&pools_for_probe.routes, scope, &probe_cand)
+                .expect("probe must acquire half-open probe slot");
+            let _ = probe_started_tx.send(());
+            // Promote after 80ms — before the sibling's 200ms busy retry wakes up.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            probe_use.observe(Evidence::ProtocolResponse, None);
+        });
+        probe_started_rx.await.unwrap();
+
+        let secret = [0x88u8; 16];
+        let (mut client, proxy) = tokio::io::duplex(16 * 1024);
+        let (p_read, p_write) = tokio::io::split(proxy);
+        let serve = tokio::spawn(trace::SESSION.scope(
+            trace::Session::new(79201, 2),
+            async move {
+                serve_core(
+                    &pools,
+                    p_read,
+                    p_write,
+                    "probing-sibling".into(),
+                    secret.to_vec(),
+                    cancel,
+                )
+                .await;
+            },
+        ));
+
+        let init = client_init(&secret, 2);
+        let (_, mut up_enc, _) = decode_client_init(&init, &secret, false).unwrap();
+        client.write_all(&init).await.unwrap();
+        let mut req = Vec::with_capacity(36);
+        req.extend_from_slice(&32u32.to_le_bytes());
+        req.extend_from_slice(&[0x44u8; 32]);
+        up_enc.xor(&mut req);
+        client.write_all(&req).await.unwrap();
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut received))
+            .await
+            .expect("sibling session must finish promptly")
+            .unwrap();
+        serve.await.unwrap();
+        probe_task.await.unwrap();
+        server_task.abort();
+
+        assert_eq!(
+            received.len(),
+            40,
+            "sibling session hitting SkipReason::RouteProbing must wait in busy_indices and succeed after probe promotes"
         );
     }
 }

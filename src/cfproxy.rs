@@ -1260,6 +1260,91 @@ pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result
     }
 }
 
+async fn cf_connect_proceed_with<T, DialFn, DialFut, DohFn, DohFut>(
+    domain: &str,
+    secure: bool,
+    epoch: u64,
+    probe: DnsProbeKind,
+    timeout: Duration,
+    mut dial: DialFn,
+    mut doh: DohFn,
+) -> Result<T, WsError>
+where
+    DialFn: FnMut(String, bool) -> DialFut,
+    DialFut: std::future::Future<Output = Result<T, WsError>>,
+    DohFn: FnMut() -> DohFut,
+    DohFut: std::future::Future<Output = Result<String, DnsErrorKind>>,
+{
+    let mut guard = DnsProbeGuard::new(epoch, probe);
+    match dial(domain.to_owned(), false).await {
+        Err(error @ WsError::Dns(_)) => {
+            let sys_kind = DnsErrorKind::classify_error_message(&error.compact());
+            match doh().await {
+                Ok(ip) => {
+                    guard.disarm();
+                    dial(ip, true).await
+                }
+                Err(doh_kind) => {
+                    guard.disarm();
+                    DNS_STATE
+                        .lock()
+                        .record_failure(epoch, domain, doh_kind, Instant::now());
+                    crate::trace::event(
+                        "dns_failed",
+                        format_args!(
+                            "sys={} doh={} secure={secure}",
+                            sys_kind.as_str(),
+                            doh_kind.as_str()
+                        ),
+                    );
+                    Err(WsError::Dns(std::io::Error::other(format!(
+                        "sys={} doh={}",
+                        sys_kind.as_str(),
+                        doh_kind.as_str()
+                    ))))
+                }
+            }
+        }
+        Err(primary @ WsError::Tcp(_)) => {
+            guard.disarm();
+            // System DNS resolved an address, but TCP failed (e.g. ISP DNS sinkhole
+            // or unreachable edge IP). Release the DNS probe state and attempt one
+            // bounded DoH alternate IP dial within a single dial-phase budget.
+            DNS_STATE
+                .lock()
+                .record_success(epoch, domain, None, Instant::now());
+            let alternate = async {
+                let ip = doh().await.ok()?;
+                let result = dial(ip.clone(), false).await;
+                if result.is_ok() && crate::trace::network() == epoch {
+                    DNS_STATE
+                        .lock()
+                        .record_success(epoch, domain, Some(&ip), Instant::now());
+                }
+                Some(result)
+            };
+            tokio::time::timeout(timeout, alternate)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(Err(primary))
+        }
+        Err(err @ (WsError::Busy | WsError::Canceled | WsError::NetworkChanged)) => {
+            // Dial quota / cancellation occurred before DNS ran: release probe slot
+            // via guard drop without falsely recording DNS success.
+            Err(err)
+        }
+        result => {
+            guard.disarm();
+            // System DNS resolved (whether TLS/WS succeeded or failed later).
+            DNS_STATE
+                .lock()
+                .record_success(epoch, domain, None, Instant::now());
+            result
+        }
+    }
+}
+
 async fn cf_connect_in_epoch(domain: &str, path: &str, secure: bool, epoch: u64) -> Result<RawWebSocket, WsError> {
     let timeout = CFPROXY_DIAL_PHASE_TIMEOUT;
     let sni = cf_sni_for_host(domain);
@@ -1280,46 +1365,22 @@ async fn cf_connect_in_epoch(domain: &str, path: &str, secure: bool, epoch: u64)
             }
         }
         DnsLookupDecision::Proceed { probe } => {
-            let mut guard = DnsProbeGuard::new(epoch, probe);
-            match ws_connect_cf(domain, domain, path, timeout, sni, secure, epoch).await {
-                Err(error @ WsError::Dns(_)) => {
-                    let sys_kind = DnsErrorKind::classify_error_message(&error.compact());
-                    match resolve_doh_classified(domain, epoch, None).await {
-                        Ok(ip) => {
-                            guard.disarm();
-                            return connect_resolved_cf(&ip, domain, path, secure, epoch).await;
-                        }
-                        Err(doh_kind) => {
-                            guard.disarm();
-                            DNS_STATE.lock().record_failure(epoch, domain, doh_kind, Instant::now());
-                            crate::trace::event(
-                                "dns_failed",
-                                format_args!(
-                                    "sys={} doh={} secure={secure}",
-                                    sys_kind.as_str(),
-                                    doh_kind.as_str()
-                                ),
-                            );
-                            return Err(WsError::Dns(std::io::Error::other(format!(
-                                "sys={} doh={}",
-                                sys_kind.as_str(),
-                                doh_kind.as_str()
-                            ))));
-                        }
+            return cf_connect_proceed_with(
+                domain,
+                secure,
+                epoch,
+                probe,
+                timeout,
+                |dial_addr, from_dns_fallback| async move {
+                    if from_dns_fallback {
+                        connect_resolved_cf(&dial_addr, domain, path, secure, epoch).await
+                    } else {
+                        ws_connect_cf(&dial_addr, domain, path, timeout, sni, secure, epoch).await
                     }
-                }
-                Err(err @ (WsError::Busy | WsError::Canceled | WsError::NetworkChanged)) => {
-                    // Dial quota / cancellation occurred before DNS ran: release probe slot
-                    // via guard drop without falsely recording DNS success.
-                    return Err(err);
-                }
-                result => {
-                    guard.disarm();
-                    // System DNS resolved (whether TCP/TLS succeeded or failed later).
-                    DNS_STATE.lock().record_success(epoch, domain, None, Instant::now());
-                    return result;
-                }
-            }
+                },
+                || resolve_doh_classified(domain, epoch, None),
+            )
+            .await;
         }
     }
     ws_connect_cf(domain, domain, path, timeout, sni, secure, epoch).await
@@ -1910,5 +1971,83 @@ mod rate_limit_tests {
         let excluded = Some("104.16.1.1".parse().unwrap());
         assert_eq!(query_doh_endpoint(&client, &endpoint, host, excluded).await, Ok("2606:4700::1111".into()));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cf_connect_proceed_tcp_failure_falls_back_to_doh_and_caches_working_ip() {
+        let epoch = crate::trace::change_network(1, 79301, true);
+        let domain = "kws2.sinkhole-fallback.example";
+        let doh_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let doh_calls_inner = std::sync::Arc::clone(&doh_calls);
+
+        let result = cf_connect_proceed_with(
+            domain,
+            true,
+            epoch,
+            DnsProbeKind::None,
+            Duration::from_secs(2),
+            |addr, _| async move {
+                if addr == domain {
+                    Err(WsError::Tcp(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "isp sinkhole refused",
+                    )))
+                } else {
+                    assert_eq!(addr, "104.16.1.99");
+                    Ok("connected-via-doh")
+                }
+            },
+            move || {
+                let counter = std::sync::Arc::clone(&doh_calls_inner);
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok("104.16.1.99".to_string())
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result.unwrap(), "connected-via-doh");
+        assert_eq!(
+            doh_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "WsError::Tcp on system DNS proceed path must invoke bounded DoH fallback"
+        );
+        assert_eq!(
+            DNS_STATE.lock().cached_ip(epoch, domain, Instant::now()).as_deref(),
+            Some("104.16.1.99"),
+            "working DoH alternate IP must be cached in DNS_STATE"
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_connect_proceed_tcp_failure_preserves_tcp_error_when_doh_fails() {
+        let epoch = crate::trace::change_network(1, 79302, true);
+        let domain = "kws2.tcp-and-doh-fail.example";
+        let result: Result<(), WsError> = cf_connect_proceed_with(
+            domain,
+            true,
+            epoch,
+            DnsProbeKind::None,
+            Duration::from_secs(2),
+            |_, _| async {
+                Err(WsError::Tcp(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused",
+                )))
+            },
+            || async { Err(DnsErrorKind::Timeout) },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(WsError::Tcp(_))),
+            "original WsError::Tcp must be preserved when DoH fallback also fails"
+        );
+        assert_eq!(
+            DNS_STATE.lock().begin_lookup(epoch, domain, Instant::now()).0,
+            DnsLookupDecision::Proceed { probe: DnsProbeKind::None },
+            "TCP failure with unsuccessful DoH alternate must not trip DNS outage cooldown"
+        );
     }
 }

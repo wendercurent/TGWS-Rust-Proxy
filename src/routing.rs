@@ -1244,6 +1244,19 @@ impl Manager {
         Ok(state.probing)
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_probation_for_test(&mut self, scope: Scope, candidate: &Candidate) {
+        let now = Instant::now();
+        let state = self
+            .health
+            .entry((scope, candidate.clone()))
+            .or_insert_with(|| Health::new(now));
+        state.probation = true;
+        state.probing = false;
+        state.cooldown = None;
+        state.updated = now;
+    }
+
     fn record(
         &mut self,
         scope: Scope,
