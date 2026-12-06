@@ -5,12 +5,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -35,13 +39,23 @@ class ProxyService : Service() {
     private val connectivity by lazy { getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager }
     private var lastNetworkSnapshot: NetworkSnapshot? = null
     private var observesDefaultNetwork = false
+    private var observesLegacyNetwork = false
+    private var observesLegacyNetworkProperties = false
     private val networkHandler = Handler(Looper.getMainLooper())
     private val networkSnapshot = Runnable { reportDefaultNetwork() }
+    private val legacyNetworkReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            scheduleImmediateNetworkSnapshot()
+        }
+    }
     private val bootCount by lazy {
         runCatching { Settings.Global.getInt(contentResolver, "boot_count", -1) }.getOrDefault(-1)
     }
     private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = scheduleImmediateNetworkSnapshot()
+        override fun onAvailable(network: Network) {
+            val observedDefault = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) network.networkHandle else null
+            scheduleImmediateNetworkSnapshot(observedDefault)
+        }
         override fun onLost(network: Network) = scheduleImmediateNetworkSnapshot()
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) =
             scheduleNetworkSnapshot()
@@ -176,51 +190,91 @@ class ProxyService : Service() {
             } catch (e: RuntimeException) {
                 Log.w(TAG, "Default-network observer unavailable", e)
             }
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(legacyNetworkReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
+            observesLegacyNetwork = true
+            try {
+                // This callback includes non-default networks; each event only triggers a fresh
+                // sample of the platform default. The broadcast also reports default switches
+                // between networks that are already available to this callback.
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                connectivity.registerNetworkCallback(request, defaultNetworkCallback)
+                observesLegacyNetworkProperties = true
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Network property observer unavailable", e)
+            }
         }
         reportDefaultNetwork()
     }
 
     private fun scheduleNetworkSnapshot() {
+        if (destroyed) return
         networkHandler.removeCallbacks(networkSnapshot)
         networkHandler.postDelayed(networkSnapshot, NETWORK_SNAPSHOT_DELAY_MS)
     }
 
-    private fun scheduleImmediateNetworkSnapshot() {
+    private fun scheduleImmediateNetworkSnapshot(observedDefault: Long? = null) {
+        if (destroyed) return
         networkHandler.removeCallbacks(networkSnapshot)
-        networkHandler.post(networkSnapshot)
+        networkHandler.post { reportDefaultNetwork(observedDefault) }
     }
 
-    private fun reportDefaultNetwork() {
-        if (destroyed || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-        val active = connectivity.activeNetwork
-        val capabilities = connectivity.getNetworkCapabilities(active)
+    @Suppress("DEPRECATION")
+    private fun reportDefaultNetwork(observedDefault: Long? = null) {
+        if (destroyed) return
+        val modernNetworkHandle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+        val legacyInfo = if (modernNetworkHandle) null else connectivity.activeNetworkInfo?.takeIf { it.isConnected }
+        val active = if (modernNetworkHandle) {
+            connectivity.activeNetwork
+        } else {
+            legacyInfo?.let { info ->
+                connectivity.allNetworks.singleOrNull { network ->
+                    connectivity.getNetworkInfo(network)?.let { it.type == info.type && it.isConnected } == true
+                }
+            }
+        }
+        val capabilities = active?.let(connectivity::getNetworkCapabilities)
         val transport = when {
-            active == null -> 0
-            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true -> 4
-            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> 1
-            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> 2
+            active == null && legacyInfo == null -> 0
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true ||
+                legacyInfo?.type == ConnectivityManager.TYPE_VPN -> 4
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                legacyInfo?.type == ConnectivityManager.TYPE_WIFI -> 1
+            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true ||
+                legacyInfo?.type == ConnectivityManager.TYPE_MOBILE -> 2
             else -> 3
         }
         val validated = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        val hasInternet = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        val links = connectivity.getLinkProperties(active)?.let {
+        val hasInternet = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ?: (legacyInfo != null)
+        val links = active?.let(connectivity::getLinkProperties)?.let {
             NetworkSnapshotPolicy.normalizeLinks(
                 linkAddresses = it.linkAddresses.map { address -> address.toString() },
                 dnsServers = it.dnsServers.map { address -> address.hostAddress.orEmpty() },
             )
         }
         val snapshot = NetworkSnapshot(
-            networkHandle = active?.networkHandle,
+            networkHandle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                active?.networkHandle
+            } else {
+                NetworkSnapshotPolicy.legacyNetworkHandle(active?.hashCode(), legacyInfo?.type)
+            },
             transport = transport,
             validated = validated,
             hasInternet = hasInternet,
             links = links,
         )
         _networkAvailable.value = NetworkSnapshotPolicy.isNetworkAvailable(snapshot)
-        val transition = NetworkSnapshotPolicy.evaluate(lastNetworkSnapshot, snapshot)
+        val transition = NetworkSnapshotPolicy.evaluate(lastNetworkSnapshot, snapshot, observedDefault)
         lastNetworkSnapshot = snapshot
         if (transition is NetworkTransition.Notify) {
-            val identity = if (active != null && bootCount >= 0 && transition.transport in 1..2) {
+            val identity = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                active != null && bootCount >= 0 && transition.transport in 1..2
+            ) {
                 active.networkHandle xor (bootCount.toLong() shl 17)
             } else 0L
             NativeProxy.notifyDefaultNetwork(transition.transport, identity, transition.replaced)
@@ -766,11 +820,16 @@ class ProxyService : Service() {
     override fun onDestroy() {
         destroyed = true
         ++lifecycleGeneration
-        if (observesDefaultNetwork) {
+        if (observesDefaultNetwork || observesLegacyNetworkProperties) {
             connectivity.unregisterNetworkCallback(defaultNetworkCallback)
             observesDefaultNetwork = false
+            observesLegacyNetworkProperties = false
         }
-        networkHandler.removeCallbacks(networkSnapshot)
+        if (observesLegacyNetwork) {
+            unregisterReceiver(legacyNetworkReceiver)
+            observesLegacyNetwork = false
+        }
+        networkHandler.removeCallbacksAndMessages(null)
         restartJob?.cancel()
         restartJob = null
         statsJob?.cancel()

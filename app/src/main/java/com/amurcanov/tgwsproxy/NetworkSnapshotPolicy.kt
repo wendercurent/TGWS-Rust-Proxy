@@ -45,18 +45,31 @@ internal object NetworkSnapshotPolicy {
         return normalizedAddrs to normalizedDns
     }
 
+    fun legacyNetworkHandle(uniqueNetworkId: Int?, connectedType: Int?): Long? {
+        // Keep a type-only observation out of the range of actual Network hash codes.
+        return uniqueNetworkId?.toLong() ?: connectedType?.let { Long.MIN_VALUE + it }
+    }
+
     fun isNetworkAvailable(snapshot: NetworkSnapshot): Boolean {
         return snapshot.networkHandle != null && (snapshot.hasInternet || snapshot.validated)
     }
 
-    fun evaluate(previous: NetworkSnapshot?, current: NetworkSnapshot): NetworkTransition {
+    fun evaluate(
+        previous: NetworkSnapshot?,
+        current: NetworkSnapshot,
+        observedDefault: Long? = null,
+    ): NetworkTransition {
         if (previous == null) {
             return NetworkTransition.Notify(
                 transport = current.transport,
                 replaced = current.networkHandle != null,
             )
         }
-        if (previous.networkHandle != current.networkHandle) {
+        // A short-lived default may have been replaced again before the main thread ran.
+        // Advance the epoch using the actual current route in that case as well.
+        val interveningDefault = observedDefault != null && current.networkHandle != null &&
+            observedDefault != current.networkHandle
+        if (previous.networkHandle != current.networkHandle || interveningDefault) {
             return NetworkTransition.Notify(
                 transport = current.transport,
                 replaced = true,

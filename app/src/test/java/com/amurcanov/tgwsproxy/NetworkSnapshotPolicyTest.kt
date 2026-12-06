@@ -132,4 +132,23 @@ class NetworkSnapshotPolicyTest {
             NetworkSnapshotPolicy.evaluate(lte, wifi2),
         )
     }
+
+    @Test
+    fun legacyObservationsDistinguishTypeOnlyConnectivityFromLoss() {
+        val wifi = NetworkSnapshot(NetworkSnapshotPolicy.legacyNetworkHandle(null, 1), 1, false, true, null)
+        val cellular = NetworkSnapshot(NetworkSnapshotPolicy.legacyNetworkHandle(null, 0), 2, false, true, null)
+        val disconnected = NetworkSnapshot(NetworkSnapshotPolicy.legacyNetworkHandle(null, null), 0, false, false, null)
+        assertEquals(true, NetworkSnapshotPolicy.isNetworkAvailable(wifi))
+        assertEquals(NetworkTransition.Notify(2, replaced = true), NetworkSnapshotPolicy.evaluate(wifi, cellular))
+        assertEquals(NetworkTransition.Notify(0, replaced = true), NetworkSnapshotPolicy.evaluate(cellular, disconnected))
+        assertEquals(false, NetworkSnapshotPolicy.isNetworkAvailable(disconnected))
+        assertEquals(42L, NetworkSnapshotPolicy.legacyNetworkHandle(42, 1))
+    }
+
+    @Test
+    fun shortLivedDefaultInvalidatesSocketsEvenIfThePreviousNetworkIsCurrentAgain() {
+        val wifi = NetworkSnapshot(1L, 1, true, true, null)
+        assertEquals(NetworkTransition.Notify(1, replaced = true), NetworkSnapshotPolicy.evaluate(wifi, wifi, 2L))
+        assertEquals(NetworkTransition.Unchanged, NetworkSnapshotPolicy.evaluate(wifi, wifi, 1L))
+    }
 }
