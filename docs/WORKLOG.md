@@ -233,3 +233,42 @@
 - **Physical Android 13 LTE/4G + Wi-Fi↔LTE handover**: **`NOT TESTED`** (handset currently on Wi-Fi; awaiting owner consent to switch radio during testing).
 - **Standalone Telegram `org.telegram.messenger.web` update**: **`BLOCKED`** (standalone package not installed on handset).
 - **Release Gate Verdict (`tgws-release-gate`)**: **`BLOCKED`** (code/lint/automated gates PASS; physical Android Wi-Fi & LTE acceptance evidence required before merge/release candidate approval).
+
+### Round 1 Physical Android 13 Field Verification (`f4a1590`) & Live Defects Exposed
+- **Install & provenance**: Installed `app-arm64-debug.apk` (`f4a1590`) onto `com.amurcanov.tgwsproxy.rustdev` (`--user 0 -r`) with owner consent; on-device `sha256sum` matched `46CCB8B0...562C` byte-for-byte; cold launch `2,809 ms`, `0` crashes, `0` ADB reverse tunnels, production `dev.wendercurent.tgws` untouched.
+- **Owner field scenarios**: Tested (1) Wi-Fi + Wi-Fi WS/80 ON, (2) Mobile LTE + Cellular WS/80 ON, (3) Wi-Fi + WS/80 OFF. Messages, file sends, and file downloads succeeded across all three modes; owner reported one temporary video-note upload stall before eventual completion, and noted missing Wi-Fi WS/80 opt-in suggestion when TLS fails on Wi-Fi.
+- **Live logcat telemetry (`1,359` lines) & memory**:
+  - `DirectWss` media (`kws2-1.web.telegram.org`) pinned in `398–412 ms`, first response `177–476 ms`, delivered `2,046,388 B` and `1,842,580 B` cleanly (`0` `-404`, `0` `InvalidEnvelope`, `0` `cf_sni_retry` storms, `0` 10–23s zombie `client_eof down=0` stalls).
+  - Post-test `TOTAL PSS`: `139,157 KiB` (down from `152,627 KiB` on `98c342a`).
+  - **Three live-device bugs exposed by Round 1 telemetry and fixed atomically**:
+    1. **`WsPool::check_idle()` pre-init `OP_PING` (`e7792a7`)**: `0/11` pool hits (`pool_checkout result=stale wait_ms=216 skipped_stale=3` just `40–258 ms` after refilling) because Telegram `kws2.web.telegram.org` closes sockets receiving `OP_PING` before the 64-byte MTProto `relay_init`. Replaced with passive bounded `fill_buf()` liveness probe (`5 ms`, zero wire writes, absorbs TLS 1.3 `NewSessionTicket`, immediately evicts `FIN`/`RST`/`OP_CLOSE`) and raised `MAX_CHECKOUT_PROBES` to `MAX_POOL_SIZE`.
+    2. **Large upload `WS_WRITE_TIMEOUT = 5s` abort & false `DirectWss` cooldown (`49c9228`)**: matched owner's exact video-note stall (`ordinal=404 dc=2 up_bytes=530193 down_bytes=0 reason=upstream_write duration_ms=7767` -> `Evidence::PeerFailure` -> ~13s `DirectWss` cooldown). Added `WS_DATA_WRITE_TIMEOUT = 15s` for `send_data`/`send_batch` and TCP data writes (preserving `5s` for `relay_init`), bounded (`<= 3x`) `first_response_wait` extension while `up_bytes` actively advances, and distinguished `upstream_write_timeout` (`Evidence::ResponseTimeout`).
+    3. **Opt-in Wi-Fi WS/80 suggestion (`0dbae50`)**: extended `Ws80SuggestionSnapshot` (`cfWs80Wifi`), `Ws80SuggestionPolicy` (`Ws80SuggestionTarget.WIFI` vs `CELLULAR`), `ProxyService`, `ConnectionTab`, and EN/RU strings so all-TLS-failed Wi-Fi networks suggest enabling Wi-Fi WS/80 in Settings (strict opt-in default OFF; never triggers when `workingRoutes > 0` or `hasRecentPayload`; never auto-enables).
+
+### Round 2 Automated Verification, Provenance & Physical Android 13 Acceptance (`0dbae50`)
+- **Automated gates on `0dbae50`**:
+  - Rust `cargo test --locked --offline --lib -- --test-threads=1`: **`PASS`** (`156 passed; 0 failed; 12 ignored`).
+  - Rust `cargo clippy --locked --offline --all-targets`: **`PASS`** (`0` new warnings; 25 pre-existing).
+  - Android JVM `:app:testArm64DebugUnitTest`: **`PASS`** (including new Wi-Fi/Cellular `Ws80SuggestionPolicyTest` coverage).
+  - Android Lint `:app:lintArm64Debug`: **`PASS`** (`0 errors`, `minSdk = 21`).
+- **Dual-ABI `.so` & Debug APK provenance (`0dbae50`, `minSdk=21`, `targetSdk=35`, `versionCode=1251`, `zipalign -c -P 16 4` OK, `arm64-v8a` ELF `p_align=0x4000` OK, embedded `.so` SHA-256 verified)**:
+  - `arm64-v8a/libtgwsproxy.so` (`2,593,152` B): `DDC02857796315525E8F359E2AE80DFDD322B446B129A056BD13F76272F249BC`
+  - `armeabi-v7a/libtgwsproxy.so` (`1,740,492` B): `079168D75C77A9FDF0B65F124E82775406FC8920B16A27B6233A37B65D445D1F`
+  - `app-arm64-debug.apk` (`20,915,496` B): `C4AE7E9123B53065D4F768C84C850DD8CF236BEAC950D84D2182260D69E60C58`
+  - `app-arm32-debug.apk` (`20,223,608` B): `30DB4E27D068AD0A8E13360F7E203D18513E05BEB92423E017E758E5FA5C9860`
+  - `app-universal-debug.apk` (`22,084,555` B): `DFF72049DE13C569B18389CD1ABFD80AFD4BE8D701A56EBDA564FA977ABB3452`
+- **Physical Android 13 Round 2 field test (`0dbae50`, 20-minute live run `21:35–21:54`)**:
+  - Install & cold launch: **`PASS`** (on-device `base.apk` SHA-256 `c4ae7e91...60c58` exact match, cold launch `1,767 ms`, persistent `PID 19518`, `0` crashes, `0` restarts, `0` ADB reverse tunnels, production `dev.wendercurent.tgws` untouched).
+  - Wi-Fi (WS/80 OFF and ON, cleared media cache): **`PASS`** (`↑15.7 MB ↓28.7 MB` / `46.5 MB` session total across `101/101` validated sessions, `bad=0`, `ws=30`, `cf=63`).
+  - `WsPool` reuse: **`PASS`** (`pool=16/48` total; `8/8` `DirectWss` checkouts in captured window hit pool in `5–8 ms` with `skipped_stale=0`, pinning main `dc=2` and media `dc=-2` in `8–40 ms` and delivering first byte in `68–83 ms` vs `589–693 ms` in Round 1).
+  - Multi-MB parallel upload (`DirectWss` `dc=2`): **`PASS`** (`4` parallel sockets uploaded `3.02 MB + 2.58 MB + 2.20 MB + 1.45 MB = 9.24 MB` over `26 s` with `0` `upstream_write` / `upstream_write_timeout` errors and `0` false cooldowns).
+  - Cold `DC 203` fallback: **`PASS`** (`5.2 s` cold pin via 2-domain `cf_tls_epoch_cooldown` -> opted-in `CfWs80`, `first_downstream_payload 56–104 ms`, immediately promoted to `route_preferred`, eliminating prior `13–20 s` `down=0` stalls).
+  - Mobile LTE + Wi-Fi↔LTE handover: **`PASS`** (operator blocked TLS/443 on cellular as expected; opted-in Cellular `CfWs80` worked reliably; returned cleanly to Wi-Fi `epoch=5` without restarting proxy).
+  - Background / screen-off pause & wake recovery: **`PASS`** (idle sockets aged cleanly at `60 s`; post-wake Telegram reconnects hit `WsPool` in `6 ms`, pinned in `8–9 ms`, first byte `68–76 ms`).
+  - Memory (`dumpsys meminfo` after 20 min Wi-Fi + LTE + media + screen-off): **`PASS`** (`TOTAL PSS 146,960 KiB`, Native Heap `8,516 KiB`, Dalvik Heap `11,548 KiB`; below `98c342a` baseline `152,627 KiB`).
+- **Remaining unverified / out-of-scope matrix items**:
+  - Standalone `org.telegram.messenger.web` in-app APK update flow: **`BLOCKED`** (package not installed on handset).
+  - Physical Android API 21–23 device & physical ARM32-only device runtime: **`NOT TESTED`** (build, `minSdk=21`, 0-error Lint, and dual-ABI packaging verified; hardware unavailable).
+  - Experimental `cf_h2_media` (HTTP/2 media) live device test: **`NOT TESTED`** (remains opt-in OFF by default; Rust unit/integration suite PASS).
+  - Multi-hour background Doze/battery drain soak: **`NOT TESTED`** (short screen-off background pause PASS).
+- **Release Gate Verdict (`tgws-release-gate`)**: **`READY WITH LIMITATIONS`** (candidate on `fix/media-cold-start` passes all Rust, Clippy, JVM, 0-error Android Lint, dual-ABI 16 KiB provenance, and physical Android 13 Wi-Fi/LTE/upload/cold-media/handover/short-background checks; remaining gaps are explicitly listed above as `NOT TESTED` / `BLOCKED`. No merge, push, release tag, signing, or production `versionCode`/`versionName` change performed pending explicit owner approval).
