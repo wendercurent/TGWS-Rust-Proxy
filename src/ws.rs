@@ -6,10 +6,11 @@ use byteorder::{BigEndian, ByteOrder};
 use rand::RngCore;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -70,6 +71,48 @@ pub(crate) enum WsDialProfile {
 // Same verifier and session cache as direct WSS. Fronting still checks the
 // certificate against its own SNI.
 static TLS_CONFIG_FRONTING: Lazy<Arc<ClientConfig>> = Lazy::new(|| TLS_CONFIG.clone());
+
+const CF_FULL_SNI_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(15);
+const MAX_CF_FULL_SNI_TIMEOUTS: usize = 64;
+
+struct CfFullSniTimeout {
+    network: u64,
+    host: String,
+    peer: SocketAddr,
+    until: Instant,
+}
+
+static CF_FULL_SNI_TIMEOUTS: parking_lot::Mutex<VecDeque<CfFullSniTimeout>> =
+    parking_lot::const_mutex(VecDeque::new());
+
+fn recent_cf_full_sni_timeout(network: u64, host: &str, peer: SocketAddr) -> bool {
+    let now = Instant::now();
+    CF_FULL_SNI_TIMEOUTS.lock().iter().any(|entry| {
+        entry.network == network && entry.peer == peer && entry.until > now
+            && entry.host.eq_ignore_ascii_case(host)
+    })
+}
+
+fn record_cf_full_sni_timeout(network: u64, host: &str, peer: SocketAddr) {
+    let mut timeouts = CF_FULL_SNI_TIMEOUTS.lock();
+    if crate::trace::network() != network {
+        return;
+    }
+    let now = Instant::now();
+    timeouts.retain(|entry| {
+        entry.network == network && entry.until > now
+            && !(entry.peer == peer && entry.host.eq_ignore_ascii_case(host))
+    });
+    if timeouts.len() >= MAX_CF_FULL_SNI_TIMEOUTS {
+        timeouts.pop_front();
+    }
+    timeouts.push_back(CfFullSniTimeout {
+        network,
+        host: host.to_owned(),
+        peer,
+        until: now + CF_FULL_SNI_TIMEOUT_COOLDOWN,
+    });
+}
 
 #[cfg(test)]
 pub(crate) static LOOPBACK_FIXTURE: parking_lot::Mutex<Option<(u16, Arc<ClientConfig>)>> =
@@ -785,7 +828,7 @@ pub async fn ws_connect_once_with_sni(
     ws_connect_once_full(dial_addr, domain, path, timeout, sni, secure, WsDialProfile::Standard).await
 }
 
-/// Reuse the initial peer for one full-name attempt after a base-name TLS timeout.
+/// Reuse the initial peer for one verified full-name attempt on a base-name TLS timeout or name mismatch.
 pub(crate) async fn ws_connect_cf(
     dial_addr: &str,
     domain: &str,
@@ -949,6 +992,10 @@ async fn ws_connect_once_full(
     let initial = tokio::time::timeout(handshake_timeout, negotiate).await;
     let retry_reason = if matches!(profile, WsDialProfile::CfTlsFallback) && sni_name != domain {
         match &initial {
+            Err(_) if peer.is_some_and(|peer| recent_cf_full_sni_timeout(network, domain, peer)) => {
+                crate::trace::event("cf_sni_retry_skipped", format_args!("reason=recent_full_tls_timeout"));
+                None
+            }
             Err(_) => Some("tls_timeout"),
             Ok(Err(error)) if matches!(
                 error.get_ref().and_then(|error| error.downcast_ref::<rustls::Error>()),
@@ -967,14 +1014,20 @@ async fn ws_connect_once_full(
             .map_err(|_| WsError::Other("invalid TLS server name".into()))?;
         crate::trace::attempt();
         crate::trace::event("cf_sni_retry", format_args!("reason={reason} same_peer=true"));
-        let retry = async {
-            let socket = TcpStream::connect(retry_peer).await.map_err(WsError::Tcp)?;
-            set_sock_opts(&socket);
-            connector.connect(full_name, socket).await.map_err(WsError::Tls)
-        };
-        match tokio::time::timeout(handshake_timeout.min(Duration::from_secs(2)), retry).await {
-            Ok(result) => result?,
-            Err(_) => return Err(WsError::Tls(std::io::ErrorKind::TimedOut.into())),
+        let deadline = tokio::time::Instant::now() + handshake_timeout.min(Duration::from_secs(2));
+        let socket = tokio::time::timeout_at(deadline, TcpStream::connect(retry_peer))
+            .await
+            .map_err(|_| WsError::Tcp(std::io::ErrorKind::TimedOut.into()))?
+            .map_err(WsError::Tcp)?;
+        set_sock_opts(&socket);
+        match tokio::time::timeout_at(deadline, connector.connect(full_name, socket)).await {
+            Ok(result) => result.map_err(WsError::Tls)?,
+            Err(_) => {
+                if initial.is_err() {
+                    record_cf_full_sni_timeout(network, domain, retry_peer);
+                }
+                return Err(WsError::Tls(std::io::ErrorKind::TimedOut.into()));
+            }
         }
     } else {
         match initial {
@@ -1338,6 +1391,35 @@ pub(crate) mod tests {
             )
         }).await;
         assert!(result.is_err(), "non-empty Sec-WebSocket-Extensions must be rejected");
+    }
+
+    #[tokio::test]
+    async fn repeated_cf_timeouts_do_not_retry_the_same_full_sni_immediately() {
+        let _loopback_lock = LOOPBACK_TEST_LOCK.lock().await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        struct FixtureGuard;
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                *LOOPBACK_FIXTURE.lock() = None;
+            }
+        }
+        let _guard = FixtureGuard;
+        *LOOPBACK_FIXTURE.lock() = Some((port, TLS_CONFIG.clone()));
+        let epoch = crate::trace::network();
+        for base in ["timeout-zone.example", "timeout-zone.example", "other-timeout-zone.example"] {
+            let host = format!("kws203.{base}");
+            let result = ws_connect_cf(
+                "127.0.0.1", &host, "/apiws",
+                Duration::from_millis(60), Some(base), true, epoch,
+            ).await;
+            assert!(matches!(result, Err(WsError::Tls(error)) if error.kind() == std::io::ErrorKind::TimedOut));
+        }
+        for _ in 0..5 {
+            tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.unwrap().unwrap();
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err(),
+            "the same peer returned no TLS handshake in either mode and must skip the second full-name retry");
     }
 
     #[tokio::test]
