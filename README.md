@@ -75,3 +75,7 @@ TGWS Rust Proxy — независимо сопровождаемый форк.
 - Android-приложение и реализация на Rust, от которых начат этот форк: [amurcanov/tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android).
 
 Код этого репозитория распространяется под [GPL-3.0](LICENSE). Краткие сведения о данных приложения — в [политике приватности](PRIVACY.md).
+
+## Участие в проекте
+
+[Руководство для участников](CONTRIBUTING.md) · [Кодекс поведения](CODE_OF_CONDUCT.md) · [Политика безопасности](SECURITY.md)

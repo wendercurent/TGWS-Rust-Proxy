@@ -1,0 +1,40 @@
+name: Ошибка / Bug report
+description: Сообщить о воспроизводимой ошибке / Report a reproducible problem
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Уберите из отчёта секреты, ссылки прокси и личные данные. Remove secrets, proxy links, and personal data.
+        [Приватная форма для уязвимостей / Private vulnerability form](https://github.com/wendercurent/TGWS-Rust-Proxy/security/advisories/new)
+  - type: input
+    id: version
+    attributes:
+      label: Версия TGWS Rust Proxy / App version
+      placeholder: "1.2.0 (1252)"
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Версия Android / Android version
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Как воспроизвести / Steps to reproduce
+      description: Для сетевой ошибки укажите тип сети и важные настройки маршрута. For connection issues, include the network type and relevant routing settings.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Как получилось и что ожидалось / Actual and expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Обезличенные журналы / Sanitized logs
+      description: Прикладывайте только относящиеся к ошибке строки. Include only lines relevant to the problem.
+      render: text

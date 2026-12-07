@@ -1,0 +1,5 @@
+# Политика безопасности / Security Policy
+
+Для сообщений об уязвимостях используйте приватную форму GitHub. Укажите затронутую версию, возможные последствия и шаги для воспроизведения. Если возможно, уточните, воспроизводится ли проблема в последнем стабильном релизе. Уберите из материалов ключи, прокси-секреты и личные данные. Обычные ошибки можно сообщать через Issues. [Сообщить об уязвимости приватно](https://github.com/wendercurent/TGWS-Rust-Proxy/security/advisories/new) · [Открыть Issues](https://github.com/wendercurent/TGWS-Rust-Proxy/issues).
+
+Report vulnerabilities through GitHub's private form. Include the affected version, potential impact, and reproduction steps. If possible, check the latest stable release. Remove credentials, proxy secrets, and personal data from your materials. For non-security bugs, open a regular issue. [Report a vulnerability privately](https://github.com/wendercurent/TGWS-Rust-Proxy/security/advisories/new) · [Latest release](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest).

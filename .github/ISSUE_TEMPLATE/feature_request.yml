@@ -1,0 +1,19 @@
+name: Предложение / Feature request
+description: Предложить улучшение TGWS Rust Proxy / Suggest an improvement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какая задача сейчас не решается / What problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Какое изменение помогло бы / What change would help?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Какие варианты уже пробовали / What alternatives have you tried?
