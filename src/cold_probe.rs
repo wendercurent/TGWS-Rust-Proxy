@@ -494,7 +494,10 @@ async fn sticky_listener_pins_one_init_and_rejects_cross_epoch_upgrade() {
     ));
 
     let primary = "kws2-1.web.telegram.org";
-    for expected_count in 1..=2 {
+    // Active -404 cooldown threshold is 4 consecutive -404 responses (4ebd816),
+    // keeping media temp-key refresh bursts open while cooling persistently
+    // wrong endpoints without falling back to the main hostname.
+    for expected_count in 1..=4 {
         assert_eq!(
             client_reply(address, -2).await,
             FixtureReply::TransportError(-404)
@@ -508,18 +511,18 @@ async fn sticky_listener_pins_one_init_and_rejects_cross_epoch_upgrade() {
     let failed_at = Instant::now();
     assert_eq!(client_reply(address, -2).await, FixtureReply::Invalid);
     assert!(failed_at.elapsed() >= MIN_FAILED_SESSION_TIME);
-    assert_eq!(scenario.sessions.lock().as_slice(), [primary, primary]);
+    assert_eq!(scenario.sessions.lock().as_slice(), [primary; 4]);
 
     scenario.handover.store(true, Ordering::Relaxed);
     assert!(matches!(
         ws_connect_full_opts("127.0.0.1", primary, WS_PATH, 2.0, None, Some(true)).await,
         Err(WsError::NetworkChanged)
     ));
-    assert_eq!(scenario.sessions.lock().as_slice(), [primary, primary]);
+    assert_eq!(scenario.sessions.lock().as_slice(), [primary; 4]);
     scenario.reject_media.store(false, Ordering::Relaxed);
     let mut media = TcpStream::connect(address).await.unwrap();
     assert_eq!(client_reply_on(&mut media, -2).await, FixtureReply::ResPq);
-    assert_eq!(scenario.sessions.lock().as_slice(), [primary, primary, primary]);
+    assert_eq!(scenario.sessions.lock().as_slice(), [primary; 5]);
 
     // A link/DNS update invalidates new dials but preserves the established relay.
     crate::NotifyDefaultNetworkState(2, 1, 0);

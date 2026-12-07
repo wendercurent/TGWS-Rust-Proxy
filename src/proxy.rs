@@ -6141,9 +6141,14 @@ mod route_policy_tests {
 
     #[test]
     fn ws_pool_reuse_max_age_covers_40s_chat_pause_under_telegram_60s_close() {
+        const _: () = assert!(
+            WS_POOL_REUSE_MAX_AGE >= 45.0 && WS_POOL_REUSE_MAX_AGE <= 55.0
+        );
+        let pause_40s = std::hint::black_box(40.0_f64);
+        let telegram_idle_close_60s = std::hint::black_box(60.0_f64);
         assert!(
-            WS_POOL_REUSE_MAX_AGE >= 45.0 && WS_POOL_REUSE_MAX_AGE <= 55.0,
-            "WS_POOL_REUSE_MAX_AGE ({WS_POOL_REUSE_MAX_AGE}) must stay above 40s chat pauses and safely below Telegram's 60s idle server close"
+            pause_40s < WS_POOL_REUSE_MAX_AGE && WS_POOL_REUSE_MAX_AGE < telegram_idle_close_60s,
+            "WS_POOL_REUSE_MAX_AGE ({WS_POOL_REUSE_MAX_AGE}) must cover 40s chat pauses and stay safely below Telegram's 60s idle server close"
         );
     }
 
