@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+
+- Improve Telegram media loading, multi-stream downloads, and cold-start recovery: stop misrouting unconfigured CDN DC 203 to DC 2, support up to 8 concurrent download streams with bounded local backpressure (`30 s` write cap), and cancel dead-client dials immediately on local EOF.
+- Keep `DirectWss` and `WsPool` healthier: replace pre-init active WebSocket `PING` probes with passive liveness checks, replenish active pool slots without blocking interactive traffic, redial transparently if a pooled `relay_init` write fails, handle Telegram `-404` media temp-key refreshes without revoking working routes, and raise data write timeout to `15 s` for large uploads.
+- Improve Cloudflare TLS/DNS and mobile network handover recovery: send base-domain TLS SNI with full `kws` HTTP `Host` and strict certificate verification, bound full-SNI retries and CF TLS/443 timeout spirals, isolate DoH fallback from system DNS with canonical failed-IP exclusion and single-phase timeout budgets, fence DoH clients per network epoch, and dispatch Android default-network transitions immediately.
+- Add opt-in Wi-Fi WS/80 availability suggestion when all TLS routes fail on Wi-Fi (WS/80 remains strictly opt-in and off by default), add Android package visibility for official standalone `org.telegram.messenger.web` and `org.telegram.messenger.beta`, and fix all 36 pre-existing Android Lint errors while preserving `minSdk = 21`.
+- Limitations: tested on physical Android 13 ARM64 (Wi-Fi/LTE) and Android 11 Emulator (including standalone `org.telegram.messenger.web` DC 203 update download + PackageInstaller handoff); physical API 21–23, physical ARM32 hardware, 16 KiB kernel runtime, standalone update on physical handset, experimental `HTTP/2 Media`, multi-hour Doze/battery soak, and Telegram calls remain untested/unsupported.
+
 ## 1.1.0
 
 - Keep Telegram sessions stable across temporary DNS and route failures, including several accounts on one device.
