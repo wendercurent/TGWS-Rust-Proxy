@@ -9,7 +9,7 @@ Use this skill whenever you need repeatable, agent-driven Android installation, 
 
 ## 1. Storage Layout & Scoped Environment (Drive D: Only)
 
-Never install SDK packages, system images, AVDs, snapshots, or temporary downloads onto drive `C:`. All emulator files live under `<emulator-root>`:
+Never install SDK packages, system images, AVDs, snapshots, or temporary downloads onto drive `C:`. Set `TGWS_EMULATOR_ROOT` to the existing stand directory on drive D. The stand has these subdirectories:
 
 - `<emulator-root>\sdk` (`ANDROID_HOME` / `ANDROID_SDK_ROOT`)
 - `<emulator-root>\avd` (`ANDROID_AVD_HOME`)
@@ -34,19 +34,19 @@ Always source `<emulator-root>\scripts\env.ps1` (or run scripts via `powershell 
 - **Headless (for automated tests)**:
   ```powershell
   # From agent run_command with IsDaemon=true, or locally via start-avd.ps1:
-  powershell -ExecutionPolicy Bypass -File <emulator-root>\scripts\start-avd.ps1 -Headless
+  & (Join-Path $env:TGWS_EMULATOR_ROOT 'scripts/start-avd.ps1') -Headless
   ```
 - **Visible GUI (for manual owner Telegram login or visual inspection)**:
   ```powershell
-  powershell -ExecutionPolicy Bypass -File <emulator-root>\scripts\start-avd.ps1
+  & (Join-Path $env:TGWS_EMULATOR_ROOT 'scripts/start-avd.ps1')
   ```
 - **Verify boot, ABI bridge, and packages**:
   ```powershell
-  powershell -ExecutionPolicy Bypass -File <emulator-root>\scripts\check-avd.ps1
+  & (Join-Path $env:TGWS_EMULATOR_ROOT 'scripts/check-avd.ps1')
   ```
 - **Graceful stop (preserves userdata & snapshot)**:
   ```powershell
-  powershell -ExecutionPolicy Bypass -File <emulator-root>\scripts\stop-avd.ps1
+  & (Join-Path $env:TGWS_EMULATOR_ROOT 'scripts/stop-avd.ps1')
   ```
 
 Never recreate or wipe `TGWS-Test-Android` between normal builds so permitted test state is preserved.
@@ -77,7 +77,7 @@ Never recreate or wipe `TGWS-Test-Android` between normal builds so permitted te
 
 Use `collect-diag.ps1` (automatically redacts `secret=...`, `dd...`, `ee...` tokens):
 ```powershell
-powershell -ExecutionPolicy Bypass -File <emulator-root>\scripts\collect-diag.ps1 -Label "C-cand-run1" -Package "com.amurcanov.tgwsproxy.rustdev" -ScreenCap -UiDump
+& (Join-Path $env:TGWS_EMULATOR_ROOT 'scripts/collect-diag.ps1') -Label "C-cand-run1" -Package "com.amurcanov.tgwsproxy.rustdev" -ScreenCap -UiDump
 ```
 
 ## 6. Telegram Privacy & Account Safety
