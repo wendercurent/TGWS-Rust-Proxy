@@ -870,6 +870,25 @@ async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<String, Ws
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
+struct DialRequest<'a> {
+    dial_addr: &'a str,
+    domain: &'a str,
+    path: &'a str,
+    timeout: Duration,
+    sni: Option<&'a str>,
+    secure: bool,
+    profile: WsDialProfile,
+}
+
+fn record_failed_ip(out: &mut Option<&mut Vec<std::net::IpAddr>>, ip: std::net::IpAddr) {
+    if let Some(list) = out.as_deref_mut() {
+        let canonical = ip.to_canonical();
+        if !list.contains(&canonical) {
+            list.push(canonical);
+        }
+    }
+}
+
 // wsConnectOnce — заголовки 1-в-1 как в Python raw_websocket.py (без User-Agent).
 pub async fn ws_connect_once(
     dial_addr: &str,
@@ -878,7 +897,19 @@ pub async fn ws_connect_once(
     timeout: Duration,
     secure: bool,
 ) -> Result<RawWebSocket, WsError> {
-    ws_connect_once_full(dial_addr, domain, path, timeout, None, secure, WsDialProfile::Standard).await
+    ws_connect_once_full(
+        DialRequest {
+            dial_addr,
+            domain,
+            path,
+            timeout,
+            sni: None,
+            secure,
+            profile: WsDialProfile::Standard,
+        },
+        None,
+    )
+    .await
 }
 
 pub async fn ws_connect_once_with_sni(
@@ -889,7 +920,56 @@ pub async fn ws_connect_once_with_sni(
     sni: Option<&str>,
     secure: bool,
 ) -> Result<RawWebSocket, WsError> {
-    ws_connect_once_full(dial_addr, domain, path, timeout, sni, secure, WsDialProfile::Standard).await
+    ws_connect_once_full(
+        DialRequest {
+            dial_addr,
+            domain,
+            path,
+            timeout,
+            sni,
+            secure,
+            profile: WsDialProfile::Standard,
+        },
+        None,
+    )
+    .await
+}
+
+/// Reuse the initial peer for one verified full-name attempt on a base-name TLS timeout or name mismatch,
+/// returning any canonicalized peer IPs whose TCP connect failed so DoH fallback excludes them.
+pub(crate) async fn ws_connect_cf_with_failed_ips(
+    dial_addr: &str,
+    domain: &str,
+    path: &str,
+    timeout: Duration,
+    sni: Option<&str>,
+    secure: bool,
+    epoch: u64,
+) -> (Result<RawWebSocket, WsError>, Vec<std::net::IpAddr>) {
+    let mut failed_ips = Vec::new();
+    let profile = if secure && sni.is_some() {
+        WsDialProfile::CfTlsFallback
+    } else {
+        WsDialProfile::Standard
+    };
+    let dial = ws_connect_once_full(
+        DialRequest {
+            dial_addr,
+            domain,
+            path,
+            timeout,
+            sni,
+            secure,
+            profile,
+        },
+        Some(&mut failed_ips),
+    );
+    let result = tokio::select! {
+        biased;
+        _ = crate::trace::network_changed(epoch) => Err(WsError::NetworkChanged),
+        result = dial => result,
+    };
+    (result, failed_ips)
 }
 
 /// Reuse the initial peer for one verified full-name attempt on a base-name TLS timeout or name mismatch.
@@ -902,19 +982,9 @@ pub(crate) async fn ws_connect_cf(
     secure: bool,
     epoch: u64,
 ) -> Result<RawWebSocket, WsError> {
-    let dial = async {
-        if !secure || sni.is_none() {
-            return ws_connect_once_with_sni(dial_addr, domain, path, timeout, sni, secure).await;
-        }
-        ws_connect_once_full(
-            dial_addr, domain, path, timeout, sni, true, WsDialProfile::CfTlsFallback,
-        ).await
-    };
-    tokio::select! {
-        biased;
-        _ = crate::trace::network_changed(epoch) => Err(WsError::NetworkChanged),
-        result = dial => result,
-    }
+    ws_connect_cf_with_failed_ips(dial_addr, domain, path, timeout, sni, secure, epoch)
+        .await
+        .0
 }
 
 #[cfg(test)]
@@ -925,18 +995,34 @@ pub(crate) async fn ws_connect_profile(
     timeout: Duration,
     profile: WsDialProfile,
 ) -> Result<RawWebSocket, WsError> {
-    ws_connect_once_full(dial_addr, domain, path, timeout, None, true, profile).await
+    ws_connect_once_full(
+        DialRequest {
+            dial_addr,
+            domain,
+            path,
+            timeout,
+            sni: None,
+            secure: true,
+            profile,
+        },
+        None,
+    )
+    .await
 }
 
 async fn ws_connect_once_full(
-    dial_addr: &str,
-    domain: &str,
-    path: &str,
-    timeout: Duration,
-    sni: Option<&str>,
-    secure: bool,
-    profile: WsDialProfile,
+    req: DialRequest<'_>,
+    mut failed_ips: Option<&mut Vec<std::net::IpAddr>>,
 ) -> Result<RawWebSocket, WsError> {
+    let DialRequest {
+        dial_addr,
+        domain,
+        path,
+        timeout,
+        sni,
+        secure,
+        profile,
+    } = req;
     if dial_addr.is_empty() {
         return Err(WsError::Other("empty dial address".to_string()));
     }
@@ -983,10 +1069,16 @@ async fn ws_connect_once_full(
     let raw_conn = match tokio::time::timeout(timeout, crate::dial::connect_addresses(&addresses)).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
+            for address in &addresses {
+                record_failed_ip(&mut failed_ips, address.ip());
+            }
             crate::trace::event("tcp_connect", format_args!("outcome=error kind={} errno={:?}", e.kind(), e.raw_os_error()));
             return Err(WsError::Tcp(e));
         }
         Err(_) => {
+            for address in &addresses {
+                record_failed_ip(&mut failed_ips, address.ip());
+            }
             crate::trace::event("tcp_connect", format_args!("outcome=timeout"));
             return Err(WsError::Tcp(std::io::ErrorKind::TimedOut.into()));
         }
@@ -1088,10 +1180,17 @@ async fn ws_connect_once_full(
         crate::trace::attempt();
         crate::trace::event("cf_sni_retry", format_args!("reason={reason} same_peer=true"));
         let deadline = tokio::time::Instant::now() + handshake_timeout.min(Duration::from_secs(2));
-        let socket = tokio::time::timeout_at(deadline, TcpStream::connect(retry_peer))
-            .await
-            .map_err(|_| WsError::Tcp(std::io::ErrorKind::TimedOut.into()))?
-            .map_err(WsError::Tcp)?;
+        let socket = match tokio::time::timeout_at(deadline, TcpStream::connect(retry_peer)).await {
+            Ok(Ok(socket)) => socket,
+            Ok(Err(err)) => {
+                record_failed_ip(&mut failed_ips, retry_peer.ip());
+                return Err(WsError::Tcp(err));
+            }
+            Err(_) => {
+                record_failed_ip(&mut failed_ips, retry_peer.ip());
+                return Err(WsError::Tcp(std::io::ErrorKind::TimedOut.into()));
+            }
+        };
         set_sock_opts(&socket);
         match tokio::time::timeout_at(deadline, connector.connect(full_name, socket)).await {
             Ok(result) => result.map_err(WsError::Tls)?,
@@ -1177,10 +1276,34 @@ pub async fn ws_connect_full_opts(
         ip.trim().to_string()
     };
 
-    let result = ws_connect_once_full(&primary_addr, domain, path, attempt_timeout, sni, secure, WsDialProfile::Standard).await;
+    let result = ws_connect_once_full(
+        DialRequest {
+            dial_addr: &primary_addr,
+            domain,
+            path,
+            timeout: attempt_timeout,
+            sni,
+            secure,
+            profile: WsDialProfile::Standard,
+        },
+        None,
+    )
+    .await;
     if matches!(result, Err(WsError::Dns(_))) && primary_addr == domain {
         if let Some(resolved) = crate::cfproxy::resolve_doh(domain).await {
-            return ws_connect_once_full(&resolved, domain, path, attempt_timeout, sni, secure, WsDialProfile::Standard).await;
+            return ws_connect_once_full(
+                DialRequest {
+                    dial_addr: &resolved,
+                    domain,
+                    path,
+                    timeout: attempt_timeout,
+                    sni,
+                    secure,
+                    profile: WsDialProfile::Standard,
+                },
+                None,
+            )
+            .await;
         }
     }
     result
@@ -1200,13 +1323,16 @@ pub(crate) async fn connect_one_ws_result(
     let mut last_err = WsError::Other("no domains".to_string());
     for domain in domains {
         match ws_connect_once_full(
-            ip,
-            domain,
-            path,
-            ws_connect_timeout(timeout),
+            DialRequest {
+                dial_addr: ip,
+                domain,
+                path,
+                timeout: ws_connect_timeout(timeout),
+                sni: None,
+                secure: true,
+                profile: WsDialProfile::Preconnect,
+            },
             None,
-            true,
-            WsDialProfile::Preconnect,
         )
         .await
         {

@@ -1,5 +1,5 @@
 use crate::config::*;
-use crate::ws::{ws_connect_cf, RawWebSocket, WsError};
+use crate::ws::{ws_connect_cf, ws_connect_cf_with_failed_ips, RawWebSocket, WsError};
 use crate::{ldebug, linfo, lwarn};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -973,29 +973,15 @@ pub(crate) fn public_fallback_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn pick_preferred_ip(candidates: &[String], excluded: Option<std::net::IpAddr>) -> String {
-    let mut fallback_v6 = String::new();
-    for c in candidates {
-        let c = c.trim();
-        if let Ok(ip) = c.parse::<std::net::IpAddr>() {
-            if Some(ip.to_canonical()) == excluded || !public_fallback_ip(ip) {
-                continue;
-            }
-            match ip {
-                std::net::IpAddr::V4(v4) => return v4.to_string(),
-                std::net::IpAddr::V6(v6) => {
-                    if fallback_v6.is_empty() {
-                        fallback_v6 = v6.to_string();
-                    }
-                }
-            }
-        }
-    }
-    fallback_v6
+fn ip_is_excluded(ip: std::net::IpAddr, excluded: &[std::net::IpAddr]) -> bool {
+    let canonical = ip.to_canonical();
+    excluded.iter().any(|ex| ex.to_canonical() == canonical)
 }
 
 pub async fn resolve_doh(domain: &str) -> Option<String> {
-    resolve_doh_classified(domain, crate::trace::network(), None).await.ok()
+    resolve_doh_only_classified(domain, crate::trace::network(), &[], Duration::from_millis(1500))
+        .await
+        .ok()
 }
 
 /// Official DoH JSON API endpoints:
@@ -1018,7 +1004,7 @@ async fn query_doh_record(
     domain: &str,
     rr_type: &str,
     expected_code: i32,
-    excluded: Option<std::net::IpAddr>,
+    excluded: &[std::net::IpAddr],
 ) -> Result<String, DnsErrorKind> {
     let full = format!("{endpoint}?name={domain}&type={rr_type}");
     match client
@@ -1042,13 +1028,12 @@ async fn query_doh_record(
                 return Err(DnsErrorKind::DohFallback);
             }
             for ans in r.answer {
-                if ans.type_ == expected_code
-                    && ans
-                        .data
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| Some(ip.to_canonical()) != excluded && public_fallback_ip(ip))
-                {
-                    return Ok(ans.data);
+                if ans.type_ == expected_code {
+                    if let Ok(ip) = ans.data.trim().parse::<std::net::IpAddr>() {
+                        if !ip_is_excluded(ip, excluded) && public_fallback_ip(ip) {
+                            return Ok(ip.to_canonical().to_string());
+                        }
+                    }
                 }
             }
             Err(DnsErrorKind::NoPublicIp)
@@ -1063,7 +1048,7 @@ pub(crate) async fn query_doh_endpoint(
     client: &reqwest::Client,
     endpoint: &str,
     domain: &str,
-    excluded: Option<std::net::IpAddr>,
+    excluded: &[std::net::IpAddr],
 ) -> Result<String, DnsErrorKind> {
     match query_doh_record(client, endpoint, domain, "A", 1, excluded).await {
         Ok(ip) => Ok(ip),
@@ -1074,18 +1059,31 @@ pub(crate) async fn query_doh_endpoint(
     }
 }
 
-async fn resolve_doh_classified(
+async fn resolve_doh_only_classified(
     domain: &str,
     epoch: u64,
-    excluded: Option<std::net::IpAddr>,
+    excluded: &[std::net::IpAddr],
+    budget: Duration,
 ) -> Result<String, DnsErrorKind> {
-    if epoch != crate::trace::network() {
+    resolve_doh_with_endpoints(&DOH_ENDPOINTS, domain, epoch, excluded, budget).await
+}
+
+async fn resolve_doh_with_endpoints(
+    endpoints: &[&str],
+    domain: &str,
+    epoch: u64,
+    excluded: &[std::net::IpAddr],
+    budget: Duration,
+) -> Result<String, DnsErrorKind> {
+    if epoch != crate::trace::network() || budget.is_zero() {
         return Err(DnsErrorKind::Timeout);
     }
     let now = Instant::now();
     if let Some(ip) = DNS_STATE.lock().cached_ip(epoch, domain, now) {
-        if ip.parse::<std::net::IpAddr>().is_ok_and(|ip| Some(ip.to_canonical()) != excluded) {
-            return Ok(ip);
+        if let Ok(parsed) = ip.parse::<std::net::IpAddr>() {
+            if !ip_is_excluded(parsed, excluded) && public_fallback_ip(parsed) {
+                return Ok(parsed.to_canonical().to_string());
+            }
         }
     }
 
@@ -1093,60 +1091,33 @@ async fn resolve_doh_classified(
         return Err(DnsErrorKind::DohFallback);
     };
 
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<Result<String, DnsErrorKind>>(DOH_ENDPOINTS.len() + 1);
+    if endpoints.is_empty() {
+        return Err(DnsErrorKind::DohFallback);
+    }
+    let race_budget = Duration::from_millis(1500).min(budget);
+    let excluded_owned: Vec<std::net::IpAddr> = excluded.iter().map(|ip| ip.to_canonical()).collect();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<String, DnsErrorKind>>(endpoints.len());
     let mut tasks = tokio::task::JoinSet::new();
 
-    for u in DOH_ENDPOINTS {
+    for &u in endpoints {
         let client = client.clone();
+        let endpoint = u.to_string();
         let domain = domain.to_string();
+        let excluded_clone = excluded_owned.clone();
         let tx = tx.clone();
         tasks.spawn(async move {
-            let res = query_doh_endpoint(&client, u, &domain, excluded).await;
+            let res = query_doh_endpoint(&client, &endpoint, &domain, &excluded_clone).await;
             let _ = tx.send(res).await;
-        });
-    }
-
-    // UDP-резолв через системный resolver как дополнительный кандидат
-    {
-        let domain2 = domain.to_string();
-        let tx = tx.clone();
-        tasks.spawn(async move {
-            let host = format!("{}:443", domain2);
-            match tokio::time::timeout(
-                Duration::from_millis(1500),
-                tokio::net::lookup_host(host),
-            )
-            .await
-            {
-                Ok(Ok(addrs)) => {
-                    let ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
-                    let p = pick_preferred_ip(&ips, excluded);
-                    if !p.is_empty() {
-                        let _ = tx.send(Ok(p)).await;
-                        return;
-                    }
-                    let _ = tx.send(Err(DnsErrorKind::NoPublicIp)).await;
-                }
-                Ok(Err(e)) => {
-                    let _ = tx
-                        .send(Err(DnsErrorKind::classify_error_message(&e.to_string())))
-                        .await;
-                }
-                Err(_) => {
-                    let _ = tx.send(Err(DnsErrorKind::Timeout)).await;
-                }
-            }
         });
     }
 
     drop(tx);
 
-    let deadline = tokio::time::sleep(Duration::from_millis(1500));
+    let deadline = tokio::time::sleep(race_budget);
     tokio::pin!(deadline);
 
     let mut final_ip = None;
-    let mut errors = Vec::with_capacity(DOH_ENDPOINTS.len() + 1);
+    let mut errors = Vec::with_capacity(endpoints.len());
     let mut timed_out = false;
     loop {
         tokio::select! {
@@ -1161,8 +1132,13 @@ async fn resolve_doh_classified(
             msg = rx.recv() => {
                 match msg {
                     Some(Ok(ip)) => {
-                        final_ip = Some(ip);
-                        break;
+                        if let Ok(parsed) = ip.parse::<std::net::IpAddr>() {
+                            if !ip_is_excluded(parsed, &excluded_owned) && public_fallback_ip(parsed) {
+                                final_ip = Some(parsed.to_canonical().to_string());
+                                break;
+                            }
+                        }
+                        errors.push(DnsErrorKind::NoPublicIp);
                     }
                     Some(Err(kind)) => errors.push(kind),
                     None => break,
@@ -1172,7 +1148,7 @@ async fn resolve_doh_classified(
     }
 
     // The first usable address ends the race. Abort the remaining resolvers
-    // so their sockets and tasks do not stay occupied after success.
+    // so their sockets and tasks do not stay occupied after success or handover.
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 
@@ -1180,7 +1156,7 @@ async fn resolve_doh_classified(
         return Err(DnsErrorKind::Timeout);
     }
     if let Some(ip) = final_ip {
-        if excluded.is_none() {
+        if excluded_owned.is_empty() {
             DNS_STATE.lock().record_success(epoch, domain, Some(&ip), Instant::now());
         }
         Ok(ip)
@@ -1224,31 +1200,60 @@ async fn connect_resolved_cf(
 ) -> Result<RawWebSocket, WsError> {
     let timeout = CFPROXY_DIAL_PHASE_TIMEOUT;
     let sni = cf_sni_for_host(domain);
-    let primary = ws_connect_cf(ip, domain, path, timeout, sni, secure, epoch).await;
+    let started = Instant::now();
+    let (primary, mut failed_ips) =
+        ws_connect_cf_with_failed_ips(ip, domain, path, timeout, sni, secure, epoch).await;
     // Invalidate a cached IP when TCP/IO/overall dial fails. When TCP connected cleanly
-    // and TLS timed out (e.g. DPI blocking port 443), the IP itself is reachable so
-    // preserving it avoids an extra DNS/DoH round-trip on immediate WS/80 fallback.
+    // and TLS timed out, the IP itself is reachable so preserving it avoids an extra
+    // DNS/DoH round-trip on immediate WS/80 fallback.
     if matches!(primary, Err(WsError::Tcp(_) | WsError::Timeout | WsError::Io(_))) {
         DNS_STATE.lock().invalidate_cached_ip(epoch, domain, ip);
     }
     if !matches!(primary, Err(WsError::Tcp(_))) {
         return primary;
     }
-    let Ok(failed_ip) = ip.parse::<std::net::IpAddr>() else {
+    if let Ok(failed_ip) = ip.parse::<std::net::IpAddr>() {
+        let canonical = failed_ip.to_canonical();
+        if !failed_ips.contains(&canonical) {
+            failed_ips.push(canonical);
+        }
+    }
+    if failed_ips.is_empty() || crate::trace::network() != epoch {
         return primary;
-    };
+    }
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining < Duration::from_millis(100) {
+        return primary;
+    }
 
-    // The total additional DNS and dial work fits within one dial-phase budget.
-    // Extra address selection is only useful for a failed TCP path, not a bad certificate.
+    // The total primary + alternate DoH + dial work fits within one dial-phase budget.
+    // Extra address selection is only useful for a failed TCP path, never a bad certificate.
     let alternate = async {
-        let ip = resolve_doh_classified(domain, epoch, Some(failed_ip.to_canonical())).await.ok()?;
-        let result = ws_connect_cf(&ip, domain, path, timeout, sni, secure, epoch).await;
+        let alt_ip = resolve_doh_only_classified(domain, epoch, &failed_ips, remaining)
+            .await
+            .ok()?;
+        let parsed = alt_ip.parse::<std::net::IpAddr>().ok()?;
+        if !public_fallback_ip(parsed) || ip_is_excluded(parsed, &failed_ips) {
+            return None;
+        }
+        let dial_rem = timeout.saturating_sub(started.elapsed());
+        if dial_rem.is_zero() || crate::trace::network() != epoch {
+            return None;
+        }
+        let canonical = parsed.to_canonical().to_string();
+        let result = ws_connect_cf(&canonical, domain, path, dial_rem, sni, secure, epoch).await;
         if result.is_ok() && crate::trace::network() == epoch {
-            DNS_STATE.lock().record_success(epoch, domain, Some(&ip), Instant::now());
+            DNS_STATE
+                .lock()
+                .record_success(epoch, domain, Some(&canonical), Instant::now());
         }
         Some(result)
     };
-    tokio::time::timeout(timeout, alternate).await.ok().flatten().unwrap_or(primary)
+    tokio::select! {
+        biased;
+        _ = crate::trace::network_changed(epoch) => Err(WsError::NetworkChanged),
+        res = tokio::time::timeout(remaining, alternate) => res.ok().flatten().unwrap_or(primary),
+    }
 }
 
 pub async fn cf_connect_domain(domain: &str, path: &str, secure: bool) -> Result<RawWebSocket, WsError> {
@@ -1270,19 +1275,24 @@ async fn cf_connect_proceed_with<T, DialFn, DialFut, DohFn, DohFut>(
     mut doh: DohFn,
 ) -> Result<T, WsError>
 where
-    DialFn: FnMut(String, bool) -> DialFut,
-    DialFut: std::future::Future<Output = Result<T, WsError>>,
-    DohFn: FnMut() -> DohFut,
+    DialFn: FnMut(String, bool, Duration) -> DialFut,
+    DialFut: std::future::Future<Output = (Result<T, WsError>, Vec<std::net::IpAddr>)>,
+    DohFn: FnMut(Vec<std::net::IpAddr>, Duration) -> DohFut,
     DohFut: std::future::Future<Output = Result<String, DnsErrorKind>>,
 {
     let mut guard = DnsProbeGuard::new(epoch, probe);
-    match dial(domain.to_owned(), false).await {
+    let started = Instant::now();
+    let (primary_res, failed_ips) = dial(domain.to_owned(), false, timeout).await;
+    match primary_res {
         Err(error @ WsError::Dns(_)) => {
             let sys_kind = DnsErrorKind::classify_error_message(&error.compact());
-            match doh().await {
+            if crate::trace::network() != epoch {
+                return Err(WsError::NetworkChanged);
+            }
+            match doh(Vec::new(), timeout).await {
                 Ok(ip) => {
                     guard.disarm();
-                    dial(ip, true).await
+                    dial(ip, true, timeout).await.0
                 }
                 Err(doh_kind) => {
                     guard.disarm();
@@ -1308,26 +1318,47 @@ where
         Err(primary @ WsError::Tcp(_)) => {
             guard.disarm();
             // System DNS resolved an address, but TCP failed (e.g. ISP DNS sinkhole
-            // or unreachable edge IP). Release the DNS probe state and attempt one
-            // bounded DoH alternate IP dial within a single dial-phase budget.
+            // or unreachable edge IP). Release DNS probe state and attempt at most one
+            // independent DoH-only alternate IP dial (excluding all failed canonical IPs)
+            // strictly within the remaining single dial-phase budget.
             DNS_STATE
                 .lock()
                 .record_success(epoch, domain, None, Instant::now());
+            if crate::trace::network() != epoch {
+                return Err(WsError::NetworkChanged);
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining < Duration::from_millis(100) {
+                return Err(primary);
+            }
+            let excluded: Vec<std::net::IpAddr> =
+                failed_ips.into_iter().map(|ip| ip.to_canonical()).collect();
             let alternate = async {
-                let ip = doh().await.ok()?;
-                let result = dial(ip.clone(), false).await;
+                let ip = doh(excluded.clone(), remaining).await.ok()?;
+                let parsed = ip.parse::<std::net::IpAddr>().ok()?;
+                if !public_fallback_ip(parsed) || ip_is_excluded(parsed, &excluded) {
+                    return None;
+                }
+                let dial_rem = timeout.saturating_sub(started.elapsed());
+                if dial_rem.is_zero() || crate::trace::network() != epoch {
+                    return None;
+                }
+                let canonical = parsed.to_canonical().to_string();
+                let (result, _) = dial(canonical.clone(), false, dial_rem).await;
                 if result.is_ok() && crate::trace::network() == epoch {
                     DNS_STATE
                         .lock()
-                        .record_success(epoch, domain, Some(&ip), Instant::now());
+                        .record_success(epoch, domain, Some(&canonical), Instant::now());
                 }
                 Some(result)
             };
-            tokio::time::timeout(timeout, alternate)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(Err(primary))
+            tokio::select! {
+                biased;
+                _ = crate::trace::network_changed(epoch) => Err(WsError::NetworkChanged),
+                res = tokio::time::timeout(remaining, alternate) => {
+                    res.ok().flatten().unwrap_or(Err(primary))
+                }
+            }
         }
         Err(err @ (WsError::Busy | WsError::Canceled | WsError::NetworkChanged)) => {
             // Dial quota / cancellation occurred before DNS ran: release probe slot
@@ -1371,14 +1402,22 @@ async fn cf_connect_in_epoch(domain: &str, path: &str, secure: bool, epoch: u64)
                 epoch,
                 probe,
                 timeout,
-                |dial_addr, from_dns_fallback| async move {
+                |dial_addr, from_dns_fallback, budget| async move {
                     if from_dns_fallback {
-                        connect_resolved_cf(&dial_addr, domain, path, secure, epoch).await
+                        (
+                            connect_resolved_cf(&dial_addr, domain, path, secure, epoch).await,
+                            Vec::new(),
+                        )
                     } else {
-                        ws_connect_cf(&dial_addr, domain, path, timeout, sni, secure, epoch).await
+                        ws_connect_cf_with_failed_ips(
+                            &dial_addr, domain, path, budget, sni, secure, epoch,
+                        )
+                        .await
                     }
                 },
-                || resolve_doh_classified(domain, epoch, None),
+                |excluded, budget| async move {
+                    resolve_doh_only_classified(domain, epoch, &excluded, budget).await
+                },
             )
             .await;
         }
@@ -1670,12 +1709,12 @@ mod rate_limit_tests {
         let cf_ep = format!("http://{addr}/dns-query");
         let bad_ep = format!("http://{addr}/wrong");
 
-        assert_eq!(query_doh_endpoint(&client, &google_ep, "ok.example", None).await, Ok("149.154.167.220".into()));
-        assert_eq!(query_doh_endpoint(&client, &cf_ep, "ok.example", None).await, Ok("149.154.167.220".into()));
-        assert_eq!(query_doh_endpoint(&client, &google_ep, "nx.example", None).await, Err(DnsErrorKind::NxDomain));
-        assert_eq!(query_doh_endpoint(&client, &cf_ep, "sf.example", None).await, Err(DnsErrorKind::ServFail));
-        assert_eq!(query_doh_endpoint(&client, &google_ep, "local.example", None).await, Err(DnsErrorKind::NoPublicIp));
-        assert_eq!(query_doh_endpoint(&client, &bad_ep, "ok.example", None).await, Err(DnsErrorKind::ServFail));
+        assert_eq!(query_doh_endpoint(&client, &google_ep, "ok.example", &[]).await, Ok("149.154.167.220".into()));
+        assert_eq!(query_doh_endpoint(&client, &cf_ep, "ok.example", &[]).await, Ok("149.154.167.220".into()));
+        assert_eq!(query_doh_endpoint(&client, &google_ep, "nx.example", &[]).await, Err(DnsErrorKind::NxDomain));
+        assert_eq!(query_doh_endpoint(&client, &cf_ep, "sf.example", &[]).await, Err(DnsErrorKind::ServFail));
+        assert_eq!(query_doh_endpoint(&client, &google_ep, "local.example", &[]).await, Err(DnsErrorKind::NoPublicIp));
+        assert_eq!(query_doh_endpoint(&client, &bad_ep, "ok.example", &[]).await, Err(DnsErrorKind::ServFail));
 
         srv.abort();
     }
@@ -1939,13 +1978,13 @@ mod rate_limit_tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..9 {
                 let Ok((mut sock, _)) = listener.accept().await else { break };
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let body = if req.contains("type=AAAA") {
-                    r#"{"Status":0,"Answer":[{"type":28,"data":"2606:4700::1111"}]}"#
+                    r#"{"Status":0,"Answer":[{"type":28,"data":"::ffff:104.16.1.1"},{"type":28,"data":"2606:4700::1111"}]}"#
                 } else if req.contains("name=kws2.reachable-a.example") {
                     r#"{"Status":0,"Answer":[{"type":1,"data":"104.16.1.1"}]}"#
                 } else {
@@ -1962,15 +2001,108 @@ mod rate_limit_tests {
 
         let client = build_doh_client().unwrap();
         let endpoint = format!("http://{addr}/dns-query");
-        let resolved = query_doh_endpoint(&client, &endpoint, "kws2.ipv6-only.example", None)
+        let resolved = query_doh_endpoint(&client, &endpoint, "kws2.ipv6-only.example", &[])
             .await
-            .expect("AAAA fallback must resolve public IPv6");
-        assert_eq!(resolved, "2606:4700::1111");
+            .expect("AAAA fallback must resolve public IPv4-mapped or IPv6");
+        assert_eq!(resolved, "104.16.1.1");
         let host = "kws2.reachable-a.example";
-        assert_eq!(query_doh_endpoint(&client, &endpoint, host, None).await, Ok("104.16.1.1".into()));
-        let excluded = Some("104.16.1.1".parse().unwrap());
-        assert_eq!(query_doh_endpoint(&client, &endpoint, host, excluded).await, Ok("2606:4700::1111".into()));
+        assert_eq!(
+            query_doh_endpoint(&client, &endpoint, host, &[]).await,
+            Ok("104.16.1.1".into())
+        );
+        // Excluding IPv4 excludes both IPv4 A and IPv4-mapped IPv6 ::ffff:104.16.1.1, picking IPv6.
+        let excluded_v4: std::net::IpAddr = "104.16.1.1".parse().unwrap();
+        assert_eq!(
+            query_doh_endpoint(&client, &endpoint, host, &[excluded_v4]).await,
+            Ok("2606:4700::1111".into())
+        );
+        // Excluding IPv4-mapped IPv6 ::ffff:104.16.1.1 also excludes IPv4 104.16.1.1 canonically.
+        let excluded_mapped: std::net::IpAddr = "::ffff:104.16.1.1".parse().unwrap();
+        assert_eq!(
+            query_doh_endpoint(&client, &endpoint, host, &[excluded_mapped]).await,
+            Ok("2606:4700::1111".into())
+        );
+        // Excluding both IPv4 and IPv6 leaves no distinct public address.
+        let excluded_v6: std::net::IpAddr = "2606:4700::1111".parse().unwrap();
+        assert_eq!(
+            query_doh_endpoint(&client, &endpoint, host, &[excluded_v4, excluded_v6]).await,
+            Err(DnsErrorKind::NoPublicIp)
+        );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn doh_only_resolution_never_falls_back_to_system_dns_and_cancels_on_epoch_change() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let epoch = crate::trace::change_network(1, 79300, true);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1 & 2 (A + AAAA): return only the excluded IP so DoH has no alternate.
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("type=AAAA") {
+                    r#"{"Status":0,"Answer":[{"type":28,"data":"::ffff:104.16.1.10"}]}"#
+                } else {
+                    r#"{"Status":0,"Answer":[{"type":1,"data":"104.16.1.10"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            // Request 3: stall until network change aborts the DoH task.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let endpoint = format!("http://{addr}/dns-query");
+        let failed: std::net::IpAddr = "104.16.1.10".parse().unwrap();
+        // Even for a domain resolvable by system DNS ("localhost"), include_system_dns=false
+        // must never return an OS-resolved address or the excluded IP.
+        let res = resolve_doh_with_endpoints(
+            &[endpoint.as_str()],
+            "localhost",
+            epoch,
+            &[failed],
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(res, Err(DnsErrorKind::NoPublicIp));
+
+        // Network change must cancel an in-flight DoH lookup promptly.
+        let started = Instant::now();
+        let epoch_switch = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            crate::trace::change_network(2, 793001, true);
+        });
+        let cancelled = resolve_doh_with_endpoints(
+            &[endpoint.as_str()],
+            "kws2.stalled-doh.example",
+            epoch,
+            &[failed],
+            Duration::from_secs(2),
+        )
+        .await;
+        epoch_switch.await.unwrap();
+        assert_eq!(cancelled, Err(DnsErrorKind::Timeout));
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "network change must cancel in-flight DoH promptly, got {:?}",
+            started.elapsed()
+        );
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
@@ -1979,6 +2111,8 @@ mod rate_limit_tests {
         let domain = "kws2.sinkhole-fallback.example";
         let doh_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let doh_calls_inner = std::sync::Arc::clone(&doh_calls);
+        let failed_v4: std::net::IpAddr = "104.16.1.10".parse().unwrap();
+        let failed_v6: std::net::IpAddr = "2606:4700::dead".parse().unwrap();
 
         let result = cf_connect_proceed_with(
             domain,
@@ -1986,21 +2120,26 @@ mod rate_limit_tests {
             epoch,
             DnsProbeKind::None,
             Duration::from_secs(2),
-            |addr, _| async move {
+            move |addr, _, _| async move {
                 if addr == domain {
-                    Err(WsError::Tcp(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionRefused,
-                        "isp sinkhole refused",
-                    )))
+                    (
+                        Err(WsError::Tcp(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            "isp sinkhole refused",
+                        ))),
+                        vec![failed_v4, failed_v6],
+                    )
                 } else {
                     assert_eq!(addr, "104.16.1.99");
-                    Ok("connected-via-doh")
+                    (Ok("connected-via-doh"), Vec::new())
                 }
             },
-            move || {
+            move |excluded, budget| {
                 let counter = std::sync::Arc::clone(&doh_calls_inner);
                 async move {
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(excluded, vec![failed_v4, failed_v6]);
+                    assert!(budget <= Duration::from_secs(2) && !budget.is_zero());
                     Ok("104.16.1.99".to_string())
                 }
             },
@@ -2021,6 +2160,64 @@ mod rate_limit_tests {
     }
 
     #[tokio::test]
+    async fn cf_connect_proceed_tcp_failure_refuses_duplicate_failed_or_nonpublic_ips() {
+        let epoch = crate::trace::change_network(1, 79304, true);
+        let domain = "kws2.no-dup-redial.example";
+        let failed_v4: std::net::IpAddr = "104.16.1.55".parse().unwrap();
+        let failed_v6: std::net::IpAddr = "2606:4700::55".parse().unwrap();
+
+        for bad_candidate in [
+            "104.16.1.55",
+            "::ffff:104.16.1.55",
+            "2606:4700::55",
+            "127.0.0.1",
+            "10.0.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+        ] {
+            let dial_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dial_calls_inner = std::sync::Arc::clone(&dial_calls);
+            let bad_owned = bad_candidate.to_string();
+
+            let result: Result<&str, WsError> = cf_connect_proceed_with(
+                domain,
+                true,
+                epoch,
+                DnsProbeKind::None,
+                Duration::from_secs(2),
+                move |_, _, _| {
+                    let counter = std::sync::Arc::clone(&dial_calls_inner);
+                    async move {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            Err(WsError::Tcp(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionRefused,
+                                "sinkhole",
+                            ))),
+                            vec![failed_v4, failed_v6],
+                        )
+                    }
+                },
+                move |_, _| {
+                    let ret = bad_owned.clone();
+                    async move { Ok(ret) }
+                },
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(WsError::Tcp(_))),
+                "candidate {bad_candidate} must preserve primary Tcp error"
+            );
+            assert_eq!(
+                dial_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "candidate {bad_candidate} must never trigger a redundant second dial"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn cf_connect_proceed_tcp_failure_preserves_tcp_error_when_doh_fails() {
         let epoch = crate::trace::change_network(1, 79302, true);
         let domain = "kws2.tcp-and-doh-fail.example";
@@ -2030,13 +2227,16 @@ mod rate_limit_tests {
             epoch,
             DnsProbeKind::None,
             Duration::from_secs(2),
-            |_, _| async {
-                Err(WsError::Tcp(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "refused",
-                )))
+            |_, _, _| async {
+                (
+                    Err(WsError::Tcp(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "refused",
+                    ))),
+                    vec!["104.16.1.20".parse().unwrap()],
+                )
             },
-            || async { Err(DnsErrorKind::Timeout) },
+            |_, _| async { Err(DnsErrorKind::Timeout) },
         )
         .await;
 
@@ -2048,6 +2248,103 @@ mod rate_limit_tests {
             DNS_STATE.lock().begin_lookup(epoch, domain, Instant::now()).0,
             DnsLookupDecision::Proceed { probe: DnsProbeKind::None },
             "TCP failure with unsuccessful DoH alternate must not trip DNS outage cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_connect_proceed_tcp_failure_enforces_single_phase_budget_and_blocks_duplicate_ip() {
+        let epoch = crate::trace::change_network(1, 79303, true);
+        let domain = "kws2.budget-and-dup-check.example";
+        let dial_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dial_attempts_inner = std::sync::Arc::clone(&dial_attempts);
+        let started = Instant::now();
+        let phase_budget = Duration::from_millis(600);
+
+        let result: Result<&str, WsError> = cf_connect_proceed_with(
+            domain,
+            true,
+            epoch,
+            DnsProbeKind::None,
+            phase_budget,
+            move |addr, _, _| {
+                let counter = std::sync::Arc::clone(&dial_attempts_inner);
+                async move {
+                    let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 0 {
+                        assert_eq!(addr, domain);
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        (
+                            Err(WsError::Tcp(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionRefused,
+                                "slow sinkhole refused",
+                            ))),
+                            vec!["104.16.1.33".parse().unwrap()],
+                        )
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        (Ok("should-not-exceed-budget"), Vec::new())
+                    }
+                }
+            },
+            |_, _| async { Ok("104.16.1.77".to_string()) },
+        )
+        .await;
+
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(WsError::Tcp(_))),
+            "alternate dial exceeding remaining phase budget must time out and preserve primary Tcp error"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "total primary + DoH + alternate work must fit inside one phase budget ({phase_budget:?}), got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cf_connect_proceed_tcp_failure_cancels_promptly_on_network_change() {
+        let epoch = crate::trace::change_network(1, 79305, true);
+        let domain = "kws2.handover-cancel.example";
+        let started = Instant::now();
+
+        let switch = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            crate::trace::change_network(2, 793051, true);
+        });
+
+        let result: Result<&str, WsError> = cf_connect_proceed_with(
+            domain,
+            true,
+            epoch,
+            DnsProbeKind::None,
+            Duration::from_secs(2),
+            |addr, _, _| async move {
+                if addr == domain {
+                    (
+                        Err(WsError::Tcp(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            "refused",
+                        ))),
+                        vec!["104.16.1.44".parse().unwrap()],
+                    )
+                } else {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    (Ok("stale-epoch-connect"), Vec::new())
+                }
+            },
+            |_, _| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok("104.16.1.88".to_string())
+            },
+        )
+        .await;
+        switch.await.unwrap();
+
+        assert!(matches!(result, Err(WsError::NetworkChanged)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "handover during DoH fallback must cancel promptly, got {:?}",
+            started.elapsed()
         );
     }
 }
