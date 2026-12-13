@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="308" height="68" viewBox="0 0 308 68" role="img" aria-labelledby="label">
+  <title id="label">Скачать TGWS для Android — универсальный APK</title>
+  <rect x="1" y="1" width="306" height="66" rx="19" fill="#0666a6" stroke="#349bd2"/>
+  <circle cx="36" cy="34" r="21" fill="#fff" fill-opacity=".15"/>
+  <path d="M36 22v17m-7-7 7 7 7-7m-17 8v3a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="69" y="30" fill="#fff" font-size="19" font-weight="700">Скачать для Android</text>
+    <text x="70" y="50" fill="#e1f4ff" font-size="12">Универсальный APK · ARM64 и ARM32</text>
+  </g>
+</svg>

@@ -12,4 +12,19 @@ Search existing issues first. Include the app version, Android version, steps to
 
 Для крупного изменения сначала откройте обсуждение в Issues. Создайте ветку от актуального публичного main. В PR опишите проблему, изменение, затронутые сценарии и фактические результаты проверок.
 
-For substantial changes, open an issue before implementing them. Branch from the current public main. In your pull request, explain the problem, the scope of the change, and what you verified. See the README for the Android build setup. Run `cargo test --locked` for Rust changes and `gradlew.bat :app:testArm64DebugUnitTest` for applicable Android changes. Keep signing keys, device logs with personal data, and locally built APKs out of commits. [Сборка / Build setup](README.md#сборка-из-исходников) · [Кодекс поведения / Code of conduct](CODE_OF_CONDUCT.md).
+For substantial changes, open an issue before implementing them. Branch from the current public main. In your pull request, explain the problem, the scope of the change, and what you verified. Keep signing keys, device logs with personal data, and locally built APKs out of commits. [Кодекс поведения / Code of conduct](CODE_OF_CONDUCT.md).
+
+## Сборка из исходников / Android build
+
+Для сборки на Windows нужны JDK 17, Android SDK 35, NDK `27.2.12479018`, Rust и цели `aarch64-linux-android` и `armv7-linux-androideabi`. Укажите путь к SDK через `ANDROID_HOME` или `local.properties`.
+
+```bat
+build_so.bat
+gradlew.bat :app:assembleArm64Debug
+gradlew.bat :app:testArm64DebugUnitTest :app:lintArm64Debug
+cargo test --locked -- --test-threads=1
+```
+
+Для локальной отладки экрана звонков добавьте к обеим командам Gradle флаг `-PtgwsCoreTest=true`. Эта конфигурация устанавливается отдельно и использует собственное хранилище. Для обычной установки скачайте [подписанный APK](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest).
+
+The commands above build the native libraries, assemble an ARM64 debug APK and run Android and Rust checks. Add the calls flag to both Gradle commands when working on the calls UI. Keep local credentials and signing files outside version control.

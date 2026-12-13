@@ -8,7 +8,7 @@ Developer mode enables a bounded, in-memory event journal for route types, stage
 
 The MTProto proxy link contains a secret. The app keeps settings in private storage and excludes private data from Android backup and device transfer. First-party route hints use a short-lived network token in the private no-backup directory. They expire after 12 hours.
 
-Optional Telegram calls use a separate VPN service and a TURN provider chosen by the user. The app stores personal profiles encrypted with keys protected by Android Keystore. Connection tests and credential requests contact the selected provider. The provider can observe connection metadata. The main proxy never enables this service on boot. Core Test and production have separate application IDs and keys.
+Optional Telegram calls use a separate VPN service and a TURN provider chosen by the user. The app stores personal profiles encrypted with keys protected by Android Keystore. Connection tests and credential requests contact the selected provider. The provider can observe connection metadata. The main proxy never enables this service on boot. Installing an update over the existing app preserves the profiles. Uninstalling the app or clearing its storage removes the local profiles.
 
 With automatic update checks enabled, TGWS requests public release information from the project's GitHub API repository, normally every 12 hours. GitHub receives the network address of the connection and the app version sent in the user agent. No profile, token or Telegram account identifier is sent to GitHub. A manual check is available in Information. Opening a release takes the user to GitHub. The app does not download and install updates silently.
 
