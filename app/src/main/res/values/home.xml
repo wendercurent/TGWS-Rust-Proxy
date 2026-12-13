@@ -1,0 +1,10 @@
+<resources>
+    <string name="route_reason_slow">repeated slow responses</string>
+    <string name="route_reason_tls_failed">TLS unavailable</string>
+    <string name="route_h2_media">Cloudflare HTTP/2 · TLS/443</string>
+    <string name="route_media_result">Media DC %1$d · %2$s · %3$s</string>
+    <string name="route_media_reply">first reply in %1$d ms</string>
+    <string name="route_media_no_reply">no confirmed response</string>
+    <string name="field_show">Show value</string>
+    <string name="field_hide">Hide value</string>
+</resources>

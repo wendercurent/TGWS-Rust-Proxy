@@ -39,6 +39,7 @@ pub const PROTO_PADDED_INTERMEDIATE_INT: u32 = 0xDDDDDDDD;
 pub const RESERVED_FIRST_BYTE: u8 = 0xEF;
 
 pub const BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+pub const PARTIAL_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -90,18 +91,53 @@ pub static BUFFER_SIZE: AtomicI32 = AtomicI32::new(256 * 1024);
 pub static POOL_SIZE: AtomicI32 = AtomicI32::new(DEFAULT_POOL_SZ);
 pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
 // proxy/config.py::ProxyConfig — мобильные эквиваленты
-// Plaintext WS/80 is opt-in. Flowseal disable_secure defaults to false, and
-// the Android service never calls SetDisableSecure, so this default is live.
+
+/// The C ABI is stable. A process using the legacy setters starts in Manual.
+/// An unknown value fails closed instead of silently enabling an insecure route.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(i32)]
+pub enum RouteMode {
+    Manual = 0,
+    Automatic = 1,
+    TlsOnly = 2,
+}
+static ROUTE_MODE: AtomicI32 = AtomicI32::new(RouteMode::Manual as i32);
+
+pub fn route_mode() -> RouteMode {
+    match ROUTE_MODE.load(Ordering::Acquire) {
+        0 => RouteMode::Manual,
+        1 => RouteMode::Automatic,
+        _ => RouteMode::TlsOnly,
+    }
+}
+
+pub fn set_route_mode(mode: i32) {
+    ROUTE_MODE.store(mode, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) struct TestRouteMode(RouteMode);
+#[cfg(test)]
+impl TestRouteMode {
+    pub(crate) fn new(mode: RouteMode) -> Self {
+        let old = route_mode();
+        set_route_mode(mode as i32);
+        Self(old)
+    }
+}
+#[cfg(test)]
+impl Drop for TestRouteMode {
+    fn drop(&mut self) {
+        set_route_mode(self.0 as i32);
+    }
+}
+
 pub static DISABLE_SECURE: AtomicBool = AtomicBool::new(false);
-/// Cloudflare-only plaintext WebSocket on port 80 (cellular). Direct WSS stays on 443.
-/// Default is off. This transport has no TLS and no server authentication.
 pub static CFPROXY_PLAIN_WS80: AtomicBool = AtomicBool::new(false);
-/// Experimental opt-in flag: allow Cloudflare/Worker plaintext WS/80 on Wi-Fi
-/// when TLS/443 is unavailable. Default is off. Never applies to DirectWss or H2.
 pub static CF_WS80_WIFI: AtomicBool = AtomicBool::new(false);
 
 pub fn secure_transport_enabled() -> bool {
-    !DISABLE_SECURE.load(Ordering::Relaxed)
+    route_mode() != RouteMode::Manual || !DISABLE_SECURE.load(Ordering::Relaxed)
 }
 
 pub fn direct_websocket_secure() -> bool {
@@ -109,15 +145,41 @@ pub fn direct_websocket_secure() -> bool {
 }
 
 pub fn cloudflare_websocket_secure() -> bool {
-    secure_transport_enabled() && !CFPROXY_PLAIN_WS80.load(Ordering::Relaxed)
+    route_mode() != RouteMode::Manual
+        || (secure_transport_enabled() && !CFPROXY_PLAIN_WS80.load(Ordering::Relaxed))
 }
 
 pub fn cloudflare_wifi_ws80_enabled() -> bool {
-    CF_WS80_WIFI.load(Ordering::Relaxed)
+    match route_mode() {
+        RouteMode::Automatic => true,
+        RouteMode::TlsOnly => false,
+        RouteMode::Manual => CF_WS80_WIFI.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn offers_ws_reserve(epoch: u64) -> bool {
+    use crate::trace::NetworkKind;
+    match NetworkKind::from_epoch(epoch) {
+        NetworkKind::Wifi => cloudflare_wifi_ws80_enabled(),
+        NetworkKind::Cellular => route_mode() == RouteMode::Automatic,
+        _ => false,
+    }
+}
+
+pub(crate) fn automatic_order() -> bool {
+    route_mode() != RouteMode::Manual || AUTO_STICKY_ROUTING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn allows_tcp_fallback() -> bool {
+    route_mode() != RouteMode::TlsOnly && TCP_FALLBACK_ENABLED.load(Ordering::Relaxed)
 }
 
 pub fn upstream_ws_port(secure: bool) -> u16 {
-    if secure { 443 } else { 80 }
+    if secure {
+        443
+    } else {
+        80
+    }
 }
 
 /// Raw MTProto TCP to a Telegram DC stays on 443.
@@ -136,7 +198,10 @@ pub struct Cfproxy429State {
 
 impl Default for Cfproxy429State {
     fn default() -> Self {
-        Cfproxy429State { until: None, strikes: 0 }
+        Cfproxy429State {
+            until: None,
+            strikes: 0,
+        }
     }
 }
 
@@ -162,10 +227,8 @@ pub static CFPROXY: Lazy<RwLock<CfproxyConfig>> = Lazy::new(|| {
 });
 
 // proxy/config.py: cfproxy_worker_domains + fake_tls_domain
-pub static CF_WORKER_DOMAINS: Lazy<RwLock<Vec<String>>> =
-    Lazy::new(|| RwLock::new(Vec::new()));
-pub static FAKE_TLS_DOMAIN: Lazy<RwLock<String>> =
-    Lazy::new(|| RwLock::new(String::new()));
+pub static CF_WORKER_DOMAINS: Lazy<RwLock<Vec<String>>> = Lazy::new(|| RwLock::new(Vec::new()));
+pub static FAKE_TLS_DOMAIN: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
 
 pub static CFPROXY_429: Lazy<RwLock<HashMap<(u64, String), Cfproxy429State>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
@@ -288,7 +351,10 @@ pub fn is_valid_domain(domain: &str) -> bool {
         if label.starts_with('-') || label.ends_with('-') {
             return false;
         }
-        if !label.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
+        if !label
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        {
             return false;
         }
     }
@@ -416,7 +482,10 @@ impl Stats {
     }
 
     pub fn summary_ru(&self) -> String {
-        let mut parts = vec![format!("акт:{}", self.connections_active.load(Ordering::Relaxed))];
+        let mut parts = vec![format!(
+            "акт:{}",
+            self.connections_active.load(Ordering::Relaxed)
+        )];
         let ws = self.connections_ws.load(Ordering::Relaxed);
         if ws > 0 {
             parts.push(format!("ws:{}", ws));
@@ -445,7 +514,8 @@ impl Stats {
         self.connections_total.store(0, Ordering::Relaxed);
         self.connections_active.store(0, Ordering::Relaxed);
         self.connections_validated.store(0, Ordering::Relaxed);
-        self.connections_validated_active.store(0, Ordering::Relaxed);
+        self.connections_validated_active
+            .store(0, Ordering::Relaxed);
         self.connections_ws.store(0, Ordering::Relaxed);
         self.connections_tcp_fallback.store(0, Ordering::Relaxed);
         self.connections_cfproxy.store(0, Ordering::Relaxed);
@@ -487,9 +557,11 @@ fn android_log_line(line: &str) {
         fn __android_log_print(prio: i32, tag: *const i8, fmt: *const i8, ...) -> i32;
     }
     const ANDROID_LOG_INFO: i32 = 4;
-    if let (Ok(tag), Ok(fmt), Ok(msg)) =
-        (CString::new("TgWsProxy"), CString::new("%s"), CString::new(line))
-    {
+    if let (Ok(tag), Ok(fmt), Ok(msg)) = (
+        CString::new("TgWsProxy"),
+        CString::new("%s"),
+        CString::new(line),
+    ) {
         unsafe {
             __android_log_print(
                 ANDROID_LOG_INFO,
@@ -553,9 +625,7 @@ fn is_likely_domain(token: &str) -> bool {
         return false;
     }
     parts.iter().all(|p| {
-        !p.is_empty()
-            && p.len() <= 63
-            && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        !p.is_empty() && p.len() <= 63 && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
 }
 
@@ -580,6 +650,7 @@ fn mask_domain(domain: &str) -> String {
 }
 
 fn emit(prefix: &str, msg: &str) {
+    crate::diagnostics::record(msg);
     let line = format!("{}{}", prefix, censor_domains(msg));
     eprintln!("{}", line);
     android_log_line(&line);
@@ -594,9 +665,17 @@ pub fn log_warn(msg: &str) {
 pub fn log_error(msg: &str) {
     emit("[ERROR] ", msg);
 }
+#[inline]
+pub fn debug_enabled() -> bool {
+    LOG_VERBOSE.load(Ordering::Relaxed) || crate::diagnostics::enabled()
+}
+
 pub fn log_debug(msg: &str) {
     if LOG_VERBOSE.load(Ordering::Relaxed) {
         emit("[DEBUG] ", msg);
+    } else {
+        // Opt-in diagnostics never enable verbose Android logging in release.
+        crate::diagnostics::record(msg);
     }
 }
 
@@ -607,7 +686,13 @@ macro_rules! lwarn  { ($($a:tt)*) => { $crate::config::log_warn(&format!($($a)*)
 #[macro_export]
 macro_rules! lerror { ($($a:tt)*) => { $crate::config::log_error(&format!($($a)*)) }; }
 #[macro_export]
-macro_rules! ldebug { ($($a:tt)*) => { $crate::config::log_debug(&format!($($a)*)) }; }
+macro_rules! ldebug {
+    ($($a:tt)*) => {
+        if $crate::config::debug_enabled() {
+            $crate::config::log_debug(&format!($($a)*))
+        }
+    };
+}
 
 pub fn init_logging(verbose: bool) {
     LOG_VERBOSE.store(verbose, Ordering::Relaxed);

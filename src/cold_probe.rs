@@ -194,7 +194,9 @@ async fn fixture_peer<S: AsyncRead + AsyncWrite + Unpin>(
                 read_cipher.xor(&mut body);
                 assert_eq!(&body[24..28], &0xbe7e8ef1u32.to_le_bytes());
                 if host == "kws2-1.web.telegram.org"
-                    && scenario.as_ref().is_some_and(|fixture| fixture.reject_media.load(Ordering::Relaxed))
+                    && scenario
+                        .as_ref()
+                        .is_some_and(|fixture| fixture.reject_media.load(Ordering::Relaxed))
                 {
                     let mut reply = [0; 24];
                     reply[..4].copy_from_slice(&8u32.to_le_bytes());
@@ -285,7 +287,11 @@ async fn client_reply_on(stream: &mut TcpStream, dc: i16) -> FixtureReply {
     client_reply_with_budget(stream, dc, Duration::from_secs(3)).await
 }
 
-async fn client_reply_with_budget(stream: &mut TcpStream, dc: i16, budget: Duration) -> FixtureReply {
+async fn client_reply_with_budget(
+    stream: &mut TcpStream,
+    dc: i16,
+    budget: Duration,
+) -> FixtureReply {
     let result = tokio::time::timeout(budget, async {
         let init = client_init(&KEY, dc);
         let (_, mut tx, _) = decode_client_init(&init, &KEY, false).unwrap();
@@ -357,9 +363,15 @@ async fn reference_client_accepts_padded_res_pq() {
 #[tokio::test]
 #[ignore = "requires an isolated loopback reference proxy with a synthetic secret"]
 async fn reference_loopback_proxy_probe() {
-    let port: u16 = std::env::var("TGWS_REFERENCE_PORT").unwrap().parse().unwrap();
+    let port: u16 = std::env::var("TGWS_REFERENCE_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
     let (main, media) = tokio::join!(probe_reference(port, 2), probe_reference(port, -4));
-    assert!(main && media, "reference proxy did not return both nonce-matched responses");
+    assert!(
+        main && media,
+        "reference proxy did not return both nonce-matched responses"
+    );
 }
 
 async fn probe_reference(port: u16, dc: i16) -> bool {
@@ -527,10 +539,20 @@ async fn sticky_listener_pins_one_init_and_rejects_cross_epoch_upgrade() {
     // A link/DNS update invalidates new dials but preserves the established relay.
     crate::NotifyDefaultNetworkState(2, 1, 0);
     let mut byte = [0];
-    assert!(tokio::time::timeout(Duration::from_millis(150), media.read(&mut byte)).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), media.read(&mut byte))
+            .await
+            .is_err()
+    );
     // A replaced Android default network releases the old client promptly.
     crate::NotifyDefaultNetworkState(1, 2, 1);
-    assert_eq!(tokio::time::timeout(Duration::from_secs(1), media.read(&mut byte)).await.unwrap().unwrap(), 0);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), media.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
     assert_eq!(client_reply(address, -2).await, FixtureReply::ResPq);
 
     cancel.cancel();

@@ -1,0 +1,21 @@
+<resources>
+    <string name="turn_trial_explainer">Маршрут только для официального Telegram. Проверка завершится через 105 секунд или после 3 МиБ данных. Другой VPN нужно предварительно выключить.</string>
+    <string name="turn_picker_unavailable">Системный выбор файла недоступен.</string>
+    <string name="turn_picker_document">Выберите документ через системное окно.</string>
+    <string name="turn_reading_profile">Чтение профиля…</string>
+    <string name="turn_file_timeout">Не удалось прочитать файл за 10 секунд.</string>
+    <string name="turn_disconnect_vpn">Сначала отключите действующий VPN, затем запустите проверку.</string>
+    <string name="turn_missing_telegram">Официальный Telegram не установлен.</string>
+    <string name="turn_vpn_denied">Android не разрешил запуск VPN.</string>
+    <string name="turn_pick_again">Выберите временный JSON заново.</string>
+    <string name="turn_other_vpn">Обнаружен другой VPN. Отключите его перед проверкой.</string>
+    <string name="turn_profile_sent">Профиль передан службе на одну проверку.</string>
+    <string name="turn_start_failed">Маршрут не запущен. Подробности ниже.</string>
+    <string name="turn_open_home">Откройте Telegram с домашнего экрана.</string>
+    <string name="turn_vpn_permission">Разрешение VPN не предоставлено.</string>
+    <string name="turn_choose_profile">Выбрать JSON-профиль</string>
+    <string name="turn_stun_request">Проверяется один STUN-запрос через TURN/TLS.</string>
+    <string name="turn_profile_deadline">%1$s\n%2$s</string>
+    <string name="turn_stun_ok">Ответ STUN получен. TURN-выделение закрыто.</string>
+    <string name="turn_stun_failure">Проверка не прошла. Этап %1$s (%2$s)</string>
+</resources>

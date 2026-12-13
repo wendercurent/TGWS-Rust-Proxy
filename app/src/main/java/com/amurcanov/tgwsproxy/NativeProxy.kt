@@ -15,10 +15,14 @@ interface ProxyLibrary : Library {
     fun NotifyDefaultNetworkWithIdentity(kind: Int, identity: Long)
     fun NotifyDefaultNetworkState(kind: Int, identity: Long, replaced: Int)
     fun SetRouteCacheDir(path: String)
+    fun SetRouteMode(mode: Int)
+    fun SetTcpFallbackEnabled(enabled: Int)
     fun SetStickyRouting(enabled: Int)
     fun RetryFailedRoutes(): Int
     fun GetRouteDiagnostics(): Pointer?
     fun GetProxyStatus(): Int
+    fun SetEventCapture(enabled: Int)
+    fun DrainEvents(): Pointer?
     fun SetPoolSize(size: Int)
     fun SetBufferSizeKb(kb: Int)
     fun SetCfProxyCacheDir(cacheDir: String)
@@ -71,6 +75,18 @@ object NativeProxy {
         try { ProxyLibrary.INSTANCE.SetRouteCacheDir(path) } catch (_: UnsatisfiedLinkError) { }
     }
 
+    internal fun configureTransport(settings: TransportSettings, domain: String) {
+        // A missing ABI entry point must fail startup rather than silently relaxing TLS-only.
+        ProxyLibrary.INSTANCE.SetRouteMode(settings.mode.nativeCode)
+        ProxyLibrary.INSTANCE.SetTcpFallbackEnabled(if (settings.tcpFallback) 1 else 0)
+        setDisableSecure(false)
+        setStickyRouting(settings.sticky)
+        setCfPlainWs80(settings.plainCellular)
+        setCfWs80Wifi(settings.plainWifi)
+        setCfH2MediaEnabled(settings.h2)
+        setCfProxyConfig(settings.cf, settings.priority, domain.takeIf { settings.mode == RouteMode.MANUAL }.orEmpty())
+    }
+
     fun setStickyRouting(enabled: Boolean) {
         try { ProxyLibrary.INSTANCE.SetStickyRouting(if (enabled) 1 else 0) } catch (_: UnsatisfiedLinkError) { }
     }
@@ -84,6 +100,15 @@ object NativeProxy {
             try { pointer.getString(0) } finally { ProxyLibrary.INSTANCE.FreeString(pointer) }
         }
     } catch (_: UnsatisfiedLinkError) { null }
+
+    internal fun captureEvents(enabled: Boolean) {
+        ProxyLibrary.INSTANCE.SetEventCapture(if (enabled) 1 else 0)
+    }
+
+    internal fun drainEvents(): String {
+        val pointer = checkNotNull(ProxyLibrary.INSTANCE.DrainEvents())
+        return try { pointer.getString(0, "UTF-8") } finally { ProxyLibrary.INSTANCE.FreeString(pointer) }
+    }
 
     fun connectionState(): ProxyConnectionState = try {
         ProxyConnectionState.entries.getOrElse(ProxyLibrary.INSTANCE.GetProxyStatus()) {

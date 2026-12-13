@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.0 (1254)
+
+- Prefer verified TLS on Wi-Fi and mobile. Automatic mode allows WS/80 and ordinary TCP as fallback. TLS-only mode excludes both. Preserve custom manual policies.
+- Use protocol responses, repeated delays and interrupted transfers to select new routes. Require a nonce-matched resPQ before accepting a new HTTP/2 media connection.
+- Keep the circular proxy control and separate local proxy status from Telegram calls. Add rounded fields, explicit secret visibility controls and compact profile selection. Personal call profiles require Android 8 or later.
+- Open the calls screen with the active TGWS palette. Round profile menu actions and show a compact release card in Information.
+- Persist boot and developer settings independently of screen lifetime. Report boot results after native listener startup. Show bounded live diagnostics in release builds when enabled.
+- Exclude private storage from backup and device transfer. Update the same application ID in place to retain local settings and keys.
+
 ## 1.2.0
 
 - Improve Telegram media loading, multi-stream downloads, and cold-start recovery: stop misrouting unconfigured CDN DC 203 to DC 2, support up to 8 concurrent download streams with bounded local backpressure (`30 s` write cap), and cancel dead-client dials immediately on local EOF.

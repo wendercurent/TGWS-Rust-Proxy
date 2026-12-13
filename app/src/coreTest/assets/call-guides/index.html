@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Подключение звонков TGWS</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:18px 18px 36px;max-width:760px;background:#edf4f7;color:#172e3b;font:1rem/1.53 system-ui,sans-serif}
+h1{font-size:1.75rem;line-height:1.18;margin:.25rem 0 1rem}h2{font-size:1.35rem;margin:1.65rem 0 .45rem}p{margin:.45rem 0 .8rem}
+nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin-bottom:1.3rem}a{color:#145c78;text-underline-offset:.2em}
+figure{margin:.8rem 0 1.25rem}img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid #b6cbd3;background:white}
+figcaption,small{font-size:.88rem;color:#48616b}code{overflow-wrap:anywhere}@supports selector(section:has(:target)){body:has(:target) section{display:none}body:has(:target) section:target,body:has(:target) section:has(:target){display:block}}footer{margin-top:2rem}a:focus-visible{outline:3px solid #007491}
+body{overflow-wrap:anywhere}nav a,p a{display:inline-flex;align-items:center;min-height:48px}section:target{scroll-margin-top:12px}
+@media (prefers-color-scheme:dark){body{background:#141b24;color:#eaf4fa}a{color:#9cddf4}small,figcaption{color:#b7c9d6}img{border-color:#354f60}}
+</style>
+<nav aria-label="Провайдер"><a href="#rstream">rstream</a><a href="#expressturn">ExpressTURN</a><a href="#cloudflare">Cloudflare</a><a href="#xirsys">Xirsys</a><a href="#generic">Файл или JSON</a></nav>
+<section id="rstream"><h1>Личный rstream</h1>
+<p>Понадобятся проект Free (Basic в кабинете rstream) и один личный токен. Для этого проекта провайдер включает 5 ГБ TURN в месяц. Срок текущего доступа к серверу учитывается отдельно.</p>
+<h2>1. Откройте проект</h2><p>Войдите на сайте rstream через предложенного провайдера. В <b>Workspace projects</b> откройте существующий проект Basic или нажмите <b>Create new project</b> и выберите Basic.</p>
+<figure><a href="rstream-signin.jpg"><img src="rstream-signin.jpg" width="882" height="878" alt="Кнопки выбора Microsoft, Google и GitHub на экране входа rstream"></a><figcaption>Войдите под тем аккаунтом, которому принадлежит проект.</figcaption></figure>
+<figure><a href="projects.webp"><img src="projects.webp" width="1217" height="85" alt="В списке проектов справа выделена кнопка Create new project"></a><figcaption>Создание проекта из списка. Нажмите снимок, чтобы увеличить.</figcaption></figure>
+<p><a href="https://rstream.io/dashboard">Открыть кабинет</a> · <a href="https://rstream.io/pricing">Тарифы rstream</a></p>
+<h2 id="rstream-project">2. Скопируйте Endpoint</h2><p>Внутри проекта откройте <b>Overview → Project overview → Details</b>. Скопируйте короткое значение строки <b>Endpoint</b> и вставьте в TGWS в поле <b>Project endpoint</b>. Для альтернативного режима найдите внизу страницы <b>Project identifier → Project ID</b>, в TGWS выберите «ID проекта» и вставьте значение в <b>Project ID</b>.</p>
+<figure><a href="endpoint.webp"><img src="endpoint.webp" width="812" height="88" alt="Строка Endpoint в блоке Details. Значение проекта скрыто"></a><figcaption>Нужно значение напротив Endpoint. Личный идентификатор на снимке скрыт.</figcaption></figure>
+<h2 id="rstream-key">3. Разрешите выдачу доступа для одного проекта</h2>
+<p>В настройках личного аккаунта откройте <b>Personal tokens → Create new token</b>. Введите понятное имя, например TGWS. В <b>Type</b> выберите <b>Access token (PAT)</b>.</p>
+<figure><a href="tokens.webp"><img src="tokens.webp" width="1217" height="89" alt="Кнопка Create new token на странице Personal tokens"></a><figcaption>Открыть форму личного токена.</figcaption></figure>
+<figure><a href="pat.webp"><img src="pat.webp" width="1187" height="104" alt="В группе Type выбран Access token (PAT)"></a><figcaption>Тип доступа для поля «Ключ подключения (PAT)».</figcaption></figure>
+<p>В <b>Control plane API permissions</b> и <b>Engine API permissions</b> выберите <b>No permissions</b>. В <b>TURN permissions</b> выберите <b>Select permissions</b>. Откройте список у <b>TURN Credentials</b> и установите <b>Create</b> — это право <code>turn.credentials.create</code>. Для <b>TURN Relay</b> оставьте <b>No-Access</b>.</p>
+<figure><a href="scope.webp"><img src="scope.webp" width="592" height="233" alt="В группе TURN permissions выделена строка TURN Credentials с раскрывающимся списком"></a><figcaption>Нажмите список в выделенной строке и выберите Create.</figcaption></figure>
+<p>В <b>Resource boundaries → Project access</b> выберите <b>Selected projects</b> и отметьте только свой проект. Проверьте итог в <b>Overview</b> и нажмите <b>Create token</b>. Скопируйте выданное значение в TGWS. Для отзыва вернитесь в Personal tokens.</p>
+<figure><a href="selected.webp"><img src="selected.webp" width="1036" height="201" alt="В Resource boundaries выделен вариант Selected projects"></a><figcaption>Ограничить личный токен одним проектом.</figcaption></figure>
+<p><a href="https://rstream.io/dashboard/account/tokens">Открыть Personal tokens</a> · <a href="https://rstream.io/docs/security/tokens">Правила выдачи и отзыва</a></p>
+<h2>4. Проверьте и сохраните</h2><p>В TGWS укажите имя профиля, вставьте короткий Endpoint и личный токен в «Ключ подключения (PAT)». Нажмите «Проверить и сохранить». При успешной выдаче появится сохранённый профиль. Им можно управлять в «Мои профили».</p>
+<figure><a href="rstream-fields.webp"><img src="rstream-fields.webp" width="680" height="1223" alt="Поля имени, Project endpoint и личного ключа в мастере TGWS"></a><figcaption>Вставьте короткий Endpoint и личный токен в разные поля.</figcaption></figure>
+<h2>5. Включите звонки</h2><p>Нажмите <b>Включить звонки</b> и при необходимости подтвердите системное разрешение VPN. Android может отключить другое VPN-приложение. Дождитесь статуса «Маршрут звонков включён» и откройте Telegram.</p>
+<p>Перед включением TGWS при необходимости запрашивает новый доступ по PAT. Если ключ отозван, откройте профиль и нажмите <b>Изменить проект или ключ</b>. Новый ключ создайте по шагу 3.</p>
+<p><a href="https://rstream.io/docs/integrations/stun-turn">TURN API и сроки rstream</a></p></section>
+<section id="expressturn"><h1>ExpressTURN</h1><p>Для Free провайдер указывает 1000 ГБ в месяц и UDP/TCP на 3478. Этот режим TGWS использует UDP. Условия оплаты и состояние своей квоты можно посмотреть в кабинете.</p>
+<h2>1. Откройте свой Dashboard</h2><p>На сайте нажмите <b>Dashboard</b> или <b>Get Started</b>. Существующий аккаунт открывается через <b>Sign in</b>, для регистрации есть <b>Sign up</b>. После входа в панели <b>Dashboard</b> появятся <b>TURN Servers</b>, <b>Username</b> и <b>Password</b>. Рядом с каждым значением есть значок копирования. Обновлять пару через Refresh Credentials для переноса в TGWS не требуется.</p>
+<figure><a href="express-dashboard.webp"><img src="express-dashboard.webp" width="483" height="390" alt="Строки TURN Servers, Username и Password в личном Free-кабинете. Значения закрыты."></a><figcaption>Скопируйте три значения из Dashboard. Данные аккаунта на снимке закрыты.</figcaption></figure>
+<h2>2. Заполните три поля в TGWS</h2><p>Выберите «Добавить профиль → ExpressTURN». В «Адрес сервера» вставьте имя сервера и порт из своей выдачи. В «Имя пользователя» и «Пароль» вставьте соответствующую пару TURN. Пароль для входа на сайт используется только в браузере.</p>
+<figure><a href="express-fields.webp"><img src="express-fields.webp" width="680" height="1223" alt="Форма ExpressTURN в TGWS с полями сервера, имени пользователя и пароля"></a><figcaption>TURN Servers → Адрес сервера, Username → Имя пользователя, Password → Пароль.</figcaption></figure>
+<h2>3. Сохраните и включите звонки</h2>
+<p>Нажмите <b>Сохранить данные</b>, затем <b>Включить звонки</b>. Подтвердите запрос VPN, если он появится. Дождитесь статуса «Маршрут звонков включён» и нажмите <b>Открыть Telegram</b>.</p>
+<h2>4. Обновите данные при замене</h2>
+<p>Выберите тот же профиль и нажмите <b>Обновить данные доступа</b>. Вставьте актуальные значения из Dashboard и сохраните. Если срок неизвестен, уточните его в кабинете. Кнопка <b>Проверить сервер</b> запускает отдельный запрос и оставляет звонки выключенными.</p><p><a href="https://www.expressturn.com/#dashboard">Открыть ExpressTURN Dashboard</a> · <a href="https://www.expressturn.com/">Условия бесплатного плана</a></p></section>
+<section id="cloudflare"><h1>Cloudflare Realtime</h1><p>В TGWS подключается временный ответ вашего проекта. Выдающий TURN key хранится на вашем доверенном сервере.</p>
+<h2>1. Получите временный ответ</h2><p>В Realtime TURN откройте свой проект. На доверенном сервере оператор проекта запрашивает временный доступ через <code>credentials/generate-ice-servers</code>. Попросите файл или полный ответ с <code>iceServers</code>, содержащий адрес TURN по UDP, username и credential.</p>
+<h2>2. Импортируйте в TGWS</h2><p>Выберите <b>Добавить → Cloudflare</b>. Нажмите <b>Выбрать файл</b> или <b>Вставить текст</b> и вставьте весь ответ. Нажмите <b>Сохранить профиль</b> и <b>Включить звонки</b>. Для нового ответа откройте этот профиль и выберите <b>Обновить данные доступа</b>.</p>
+<p>Cloudflare указывает общий бесплатный объём 1000 ГБ в месяц для SFU и TURN, далее применяется тарификация. Срок временного доступа задаёт ваш сервер при выдаче. Для активации может потребоваться способ оплаты.</p>
+<p><a href="https://dash.cloudflare.com/?to=/:account/realtime/turn">Кабинет</a> · <a href="https://developers.cloudflare.com/realtime/turn/generate-credentials/">Точная выдача credentials</a> · <a href="https://developers.cloudflare.com/realtime/turn/faq/">Срок доступа</a> · <a href="https://developers.cloudflare.com/realtime/sfu/platform/pricing/">Тариф</a></p></section>
+<section id="xirsys"><h1>Xirsys · динамический доступ</h1><p>После начальных 30 дней Free включает 500 МБ TURN в месяц, один регион и два канала.</p>
+<h2>1. Выберите канал в Connect</h2><p>Откройте Connect. В разделе Channel нажмите «+», введите имя и нажмите <b>Add</b>. Откройте канал и вкладку <b>Dynamic</b>. Снимки этих шагов есть в официальной инструкции Xirsys, включая примеры платного кабинета.</p>
+<p><a href="https://docs.xirsys.com/getting-started">Инструкция со снимками Connect и Dynamic</a></p>
+<h2>2. Получите данные от своего сервера</h2><p>Оператор канала на доверенном сервере запрашивает временный доступ по TURN API. При <code>webrtc=1</code> ответ содержит массив <code>v.iceServers</code>. Старый <code>format=urls</code> возвращает одну запись. TGWS понимает обе формы. Постоянные API-секреты остаются на сервере. Новые secondary API keys доступны на поддерживаемых платных планах.</p>
+<h2>3. Обновляйте сохранённый профиль</h2><p>В TGWS откройте <b>Добавить → Xirsys</b>. Выберите файл или вставьте полный динамический ответ. Нажмите <b>Сохранить профиль</b> и <b>Включить звонки</b>. Для следующей выдачи используйте <b>Обновить данные доступа</b>. Xirsys ограничивает по сроку создание нового соединения. Если существующий сервер продолжает подтверждать выделенный маршрут, он может обслуживаться прежними данными.</p>
+<p><a href="https://xirsys.com/pricing/">Тарифы</a> · <a href="https://docs.xirsys.com/api/turn">Получение динамического доступа</a> · <a href="https://docs.xirsys.com/api-keys">Правила API keys</a></p></section>
+<section id="generic"><h1>Файл или JSON</h1>
+<h2>1. Получите доступ у своего сервиса</h2>
+<p>Попросите полный JSON или файл с данными TURN/UDP. Нужен адрес <code>turn:</code> в <code>urls</code>, имя <code>username</code> и пароль <code>credential</code>. Они могут находиться внутри <code>iceServers</code>. Храните файл в тайне. Постоянные API-ключи оставьте на сервере.</p>
+<h2>2. Сохраните профиль</h2>
+<p>В TGWS выберите <b>У меня уже есть данные подключения</b>. Задайте название, нажмите <b>Выбрать файл</b> или <b>Вставить текст</b> и вставьте весь ответ. Нажмите <b>Сохранить профиль</b>.</p>
+<h2>3. Включите звонки</h2>
+<p>Нажмите <b>Включить звонки</b>. Если Android запросит разрешение VPN, подтвердите его. Дождитесь статуса «Маршрут звонков включён» и откройте Telegram.</p>
+<h2>4. Обновите данные вручную</h2>
+<p>Если в ответе нет даты окончания и неизвестно время выдачи, TGWS не может вычислить срок. Уточните его у провайдера. Когда получите новые данные, откройте тот же профиль и нажмите <b>Обновить данные доступа</b>. Выберите файл или вставьте новый JSON и нажмите <b>Обновить данные</b>.</p></section>
+<footer><h2>Если звонки уже включены</h2><p>Новый профиль будет выбран для следующего подключения. Текущий маршрут продолжит работать. Для немедленной смены нажмите <b>Переключиться сейчас</b> и подтвердите перезапуск. Текущий звонок может прерваться.</p>
+<p>Если сервер не отвечает, проверьте сеть и повторите попытку. Такая ошибка сама по себе не означает, что срок доступа истёк.</p>
+<small>Тарифы сверены 13 декабря 2026 года. Иллюстрации кабинетов rstream и ExpressTURN получены 11 декабря 2026 года. Нажмите на изображение для увеличения, затем вернитесь назад.</small></footer>
+</html>

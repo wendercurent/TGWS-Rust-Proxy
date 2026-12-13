@@ -68,10 +68,16 @@ pub fn try_cf_domain(host: &str) -> Option<OwnedSemaphorePermit> {
 }
 
 pub(crate) async fn acquire_cf_media_slot() -> SemaphorePermit<'static> {
-    CF_MEDIA_TOTAL.acquire().await.expect("CF media slots remain open")
+    CF_MEDIA_TOTAL
+        .acquire()
+        .await
+        .expect("CF media slots remain open")
 }
 
-pub(crate) async fn acquire_cf_domain(base_domain: &str, media: bool) -> io::Result<CfDomainPermit> {
+pub(crate) async fn acquire_cf_domain(
+    base_domain: &str,
+    media: bool,
+) -> io::Result<CfDomainPermit> {
     let slots = {
         let mut domains = CF_DOMAINS.lock();
         domains.retain(|_, slots| slots.strong_count() != 0);
@@ -88,12 +94,28 @@ pub(crate) async fn acquire_cf_domain(base_domain: &str, media: bool) -> io::Res
     };
     tokio::time::timeout(SLOT_WAIT, async {
         let media = if media {
-            Some(slots.media.clone().acquire_owned().await.expect("CF media slots remain open"))
+            Some(
+                slots
+                    .media
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("CF media slots remain open"),
+            )
         } else {
             None
         };
-        let total = slots.total.clone().acquire_owned().await.expect("CF domain slots remain open");
-        CfDomainPermit { _slots: slots, _total: total, _media: media }
+        let total = slots
+            .total
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("CF domain slots remain open");
+        CfDomainPermit {
+            _slots: slots,
+            _total: total,
+            _media: media,
+        }
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "cf domain dial budget busy"))
@@ -154,10 +176,17 @@ async fn cf_domain_media_leaves_room_for_the_interactive_dial() {
     for _ in 0..7 {
         media.push(acquire_cf_domain(domain, true).await.unwrap());
     }
-    assert!(tokio::time::timeout(Duration::from_millis(40), acquire_cf_domain(domain, true))
-        .await.is_err(), "an eighth media dial must wait");
-    let foreground = tokio::time::timeout(Duration::from_millis(40), acquire_cf_domain(domain, false))
-        .await.expect("interactive dial must not wait behind media").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), acquire_cf_domain(domain, true))
+            .await
+            .is_err(),
+        "an eighth media dial must wait"
+    );
+    let foreground =
+        tokio::time::timeout(Duration::from_millis(40), acquire_cf_domain(domain, false))
+            .await
+            .expect("interactive dial must not wait behind media")
+            .unwrap();
     drop(foreground);
     drop(media);
 }

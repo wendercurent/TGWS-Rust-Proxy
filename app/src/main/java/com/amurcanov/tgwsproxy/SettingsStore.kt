@@ -22,7 +22,7 @@ class SettingsStore(private val context: Context) {
         const val DEFAULT_DIRECT_DC4_IP = "149.154.167.220"
         private const val LEGACY_DIRECT_DC_IP = "149.154.167.220"
         const val DEFAULT_LOG_SHOW_INFO = true
-        const val DEFAULT_LOG_SHOW_ERROR = false
+        const val DEFAULT_LOG_SHOW_ERROR = true
     }
 
     private object Keys {
@@ -48,7 +48,6 @@ class SettingsStore(private val context: Context) {
         val CF_WS80_WIFI_CONSENTED = booleanPreferencesKey("cf_ws80_wifi_consented")
         val CF_H2_MEDIA = booleanPreferencesKey("cf_h2_media")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
-        val SECRET_KEY = stringPreferencesKey("secret_key")
         val LOG_SHOW_DEBUG = booleanPreferencesKey("log_show_debug")
         val LOG_SHOW_INFO = booleanPreferencesKey("log_show_info")
         val LOG_SHOW_ERROR = booleanPreferencesKey("log_show_error")
@@ -74,6 +73,12 @@ class SettingsStore(private val context: Context) {
         val DEVELOPER_MODE = booleanPreferencesKey("developer_mode")
     }
 
+    internal val routeMode: Flow<RouteMode> = context.dataStore.data.map { RouteMode.read(it) }
+
+    internal suspend fun saveRouteMode(mode: RouteMode) {
+        context.dataStore.edit { it[RouteMode.key] = mode.name }
+    }
+
     val isReady: Flow<Boolean> = context.dataStore.data.map { true }
     val isExperimentalMode: Flow<Boolean> = context.dataStore.data.map { it[Keys.IS_EXPERIMENTAL_MODE] ?: false }
     val themeMode: Flow<String> = context.dataStore.data.map { it[Keys.THEME_MODE] ?: "system" }
@@ -92,7 +97,7 @@ class SettingsStore(private val context: Context) {
     val dc4m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc4m")] ?: "" }
     val dc5m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc5m")] ?: "" }
     val dc203m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc203m")] ?: "" }
-    val port: Flow<String> = context.dataStore.data.map { it[Keys.PORT] ?: "1443" }
+    val port: Flow<String> = context.dataStore.data.map { it[Keys.PORT] ?: BuildConfig.DEFAULT_PROXY_PORT.toString() }
     val bindIp: Flow<String> = context.dataStore.data.map { it[Keys.BIND_IP] ?: "127.0.0.1" }
     val poolSize: Flow<Int> = context.dataStore.data.map { it[Keys.POOL_SIZE] ?: 4 }
     val stickyRouting: Flow<Boolean> = context.dataStore.data.map { it[Keys.STICKY_ROUTING] ?: true }
@@ -106,7 +111,7 @@ class SettingsStore(private val context: Context) {
     val cfWs80WifiConsented: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_WS80_WIFI_CONSENTED] ?: false }
     val cfH2Media: Flow<Boolean> = context.dataStore.data.map { it[Keys.CF_H2_MEDIA] ?: false }
     val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_START_ON_BOOT] ?: false }
-    val secretKey: Flow<String> = context.dataStore.data.map { it[Keys.SECRET_KEY] ?: "" }
+    internal val secrets = ProxySecrets(context.dataStore)
 
     val logShowDebug: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_DEBUG] ?: false }
     val logShowInfo: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_INFO] ?: DEFAULT_LOG_SHOW_INFO }
@@ -146,10 +151,6 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setWs80SuggestionNever(never: Boolean) {
         context.dataStore.edit { it[Keys.WS80_SUGGESTION_NEVER] = never }
-    }
-
-    suspend fun saveSecretKey(key: String) {
-        context.dataStore.edit { it[Keys.SECRET_KEY] = key }
     }
 
     suspend fun saveStickyRouting(enabled: Boolean) {
@@ -227,6 +228,7 @@ class SettingsStore(private val context: Context) {
 
     suspend fun migrateLegacyDefaults() {
         context.dataStore.edit {
+            if (it[RouteMode.key] == null) it[RouteMode.key] = RouteMode.read(it).name
             if (it[Keys.DIRECT_DC_DEFAULTS_V2_MIGRATED] == true) return@edit
 
             val dc2 = it[Keys.DC2].orEmpty().trim()
@@ -251,7 +253,7 @@ class SettingsStore(private val context: Context) {
     suspend fun saveAll(isDcAuto: Boolean, dc1: String, dc2: String, dc3: String, dc4: String, dc5: String, dc203: String,
                         dc1m: String, dc2m: String, dc3m: String, dc4m: String, dc5m: String, dc203m: String,
                         isExperimental: Boolean, bindIp: String, port: String, poolSize: Int,
-                        cfproxyEnabled: Boolean, customCfDomainEnabled: Boolean, customCfDomain: String, secretKey: String,
+                        cfproxyEnabled: Boolean, customCfDomainEnabled: Boolean, customCfDomain: String,
                         bufferKb: Int, workerDomains: String, cfPlainWs80: Boolean,
                         cfWs80Wifi: Boolean = false, cfH2Media: Boolean = false) {
         context.dataStore.edit {
@@ -270,7 +272,7 @@ class SettingsStore(private val context: Context) {
             it[stringPreferencesKey("dc203m")] = dc203m
             it[Keys.IS_EXPERIMENTAL_MODE] = isExperimental
             it[Keys.BIND_IP] = bindIp
-            it[Keys.PORT] = port
+            if (parseProxyPort(port) != null) it[Keys.PORT] = port
             it[Keys.POOL_SIZE] = poolSize
             it[Keys.CFPROXY_ENABLED] = cfproxyEnabled
             it[Keys.CUSTOM_CF_DOMAIN_ENABLED] = customCfDomainEnabled
@@ -280,7 +282,6 @@ class SettingsStore(private val context: Context) {
             it[Keys.CF_PLAIN_WS80] = cfPlainWs80
             it[Keys.CF_WS80_WIFI] = cfWs80Wifi
             it[Keys.CF_H2_MEDIA] = cfH2Media
-            it[Keys.SECRET_KEY] = secretKey
         }
     }
 }

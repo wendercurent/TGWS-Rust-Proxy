@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="preference_write_failed">Не удалось сохранить настройку. Выберите её ещё раз перед запуском прокси.</string>
+    <string name="foreground_start_denied">Android не запустил службу с уведомлением. Откройте приложение и включите прокси вручную.</string>
+    <string name="boot_user_stopped">Вы остановили прокси. Автозапуск сработает при следующей перезагрузке.</string>
+    <string name="boot_already_active">К завершению загрузки прокси уже работал или запускался.</string>
+    <string name="boot_listener_started">После последней перезагрузки локальный прокси запустился.</string>
+    <string name="boot_unconfirmed">Автозапуск запрошен. Подтверждение от прокси пока не получено.</string>
+    <string name="boot_settings_failed">Не удалось прочитать параметры запуска. Откройте приложение и проверьте настройки прокси.</string>
+    <string name="boot_invalid_port">Автозапуск не удался. Укажите допустимый локальный порт в дополнительных настройках.</string>
+    <string name="boot_busy">При автозапуске локальный порт был занят. Остановите другую службу или смените порт.</string>
+    <string name="boot_start_failed">Прокси не запустился после перезагрузки. Включите его вручную, чтобы увидеть причину.</string>
+    <string name="boot_not_received">Сигнал загрузки пока не зарегистрирован. Проверьте разрешение на автозапуск в системе.</string>
+    <string name="boot_restricted">Android ограничивает фоновую работу приложения. Проверьте разрешение на фоновую работу в настройках системы.</string>
+    <string name="logs_loading">Загрузка журнала…</string>
+    <string name="logs_empty">Событий пока нет</string>
+    <string name="logs_failed">Не удалось получить журнал</string>
+    <string name="logs_filtered">Для этого фильтра событий нет</string>
+    <string name="logs_all">Все</string>
+    <string name="logs_retry">Повторить</string>
+</resources>

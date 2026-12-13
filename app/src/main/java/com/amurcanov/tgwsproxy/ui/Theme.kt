@@ -12,6 +12,10 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
@@ -27,10 +31,10 @@ import androidx.compose.ui.unit.sp
 import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.DEFAULT_THEME_PALETTE
 
-// ═══ System Font Family ═══
+// в•ђв•ђв•ђ System Font Family в•ђв•ђв•ђ
 val AppFontFamily = FontFamily.Default
 
-// ═══ Типография ═══
+// в•ђв•ђв•ђ РўРёРїРѕРіСЂР°С„РёСЏ в•ђв•ђв•ђ
 val TgWsProxyTypography = Typography(
     displayLarge = TextStyle(fontFamily = AppFontFamily, fontWeight = FontWeight.Bold, fontSize = 57.sp, lineHeight = 64.sp),
     displayMedium = TextStyle(fontFamily = AppFontFamily, fontWeight = FontWeight.Bold, fontSize = 45.sp, lineHeight = 52.sp),
@@ -155,7 +159,7 @@ private fun getAppColorScheme(palette: String, isDark: Boolean): ColorScheme {
     )
 }
 
-// ═══ Расширенные цвета для кастомных элементов ═══
+// в•ђв•ђв•ђ Р Р°СЃС€РёСЂРµРЅРЅС‹Рµ С†РІРµС‚Р° РґР»СЏ РєР°СЃС‚РѕРјРЅС‹С… СЌР»РµРјРµРЅС‚РѕРІ в•ђв•ђв•ђ
 object AppColors {
     val connected = Color(0xFF4CAF50)
     val connectedContainer = Color(0xFF4CAF50).copy(alpha = 0.12f)
@@ -182,6 +186,16 @@ object AppColors {
     val githubDark = Color(0xFF333C47)
 
     val donate = Color(0xFF8B3FFD)
+}
+
+internal data class AppAppearance(
+    val mode: String,
+    val dynamic: Boolean,
+    val palette: String,
+)
+
+internal val LocalAppearance = staticCompositionLocalOf {
+    AppAppearance("system", false, DEFAULT_THEME_PALETTE)
 }
 
 @Composable
@@ -231,9 +245,11 @@ fun TgWsProxyTheme(
         }
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = TgWsProxyTypography,
-        content = content
-    )
+    CompositionLocalProvider(LocalAppearance provides AppAppearance(themeMode, dynamicColor, themePalette)) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = TgWsProxyTypography,
+            content = content
+        )
+    }
 }

@@ -1,9 +1,11 @@
-use crate::trace::{self, Route};
-use crate::routing::{Candidate, CfTlsEpochGate, Evidence, FailureClass, Manager, RouteUse, Scope, SkipReason};
 use crate::cfproxy::*;
 use crate::config::*;
 use crate::crypto::*;
 use crate::faketls;
+use crate::routing::{
+    Candidate, CfTlsEpochGate, Evidence, FailureClass, Manager, RouteUse, Scope, SkipReason,
+};
+use crate::trace::{self, Route};
 use crate::ws::*;
 use crate::{ldebug, linfo, lwarn};
 use byteorder::{ByteOrder, LittleEndian};
@@ -23,6 +25,66 @@ use tokio_util::sync::CancellationToken;
 // ---------------------------------------------------------------------------
 
 pub(crate) const SHARED_DIRECT_WSS_IP: &str = "149.154.167.220";
+
+/// Aggregate foreground search budget, separate from the watchdog for the
+/// first request after a stream has been pinned. No application replay.
+const SEARCH_BUDGET: Duration = Duration::from_secs(10);
+const RESERVE_BUDGET: Duration = Duration::from_secs(3);
+#[derive(Clone, Copy)]
+struct RouteSearch {
+    end: Option<tokio::time::Instant>,
+}
+impl RouteSearch {
+    fn new() -> Self {
+        Self {
+            end: (route_mode() != RouteMode::Manual)
+                .then(|| tokio::time::Instant::now() + SEARCH_BUDGET),
+        }
+    }
+    fn remaining(&self) -> Option<Duration> {
+        self.end
+            .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+    }
+    fn expired(&self) -> bool {
+        self.remaining().is_some_and(|left| left.is_zero())
+    }
+    fn allowance(&self, candidate: &Candidate, tail: &[Candidate]) -> Option<Duration> {
+        let mut left = self.remaining()?;
+        if candidate.secure && tail.iter().any(|c| !c.secure) {
+            left = left.saturating_sub(RESERVE_BUDGET);
+        } else if !candidate.secure
+            && candidate.kind != Route::Tcp
+            && tail.iter().any(|c| c.kind == Route::Tcp)
+        {
+            left = left.saturating_sub(Duration::from_secs(1));
+        }
+        let cap = match candidate.kind {
+            Route::WorkerWss => Duration::from_secs(3),
+            Route::DirectWss if !tail.is_empty() => Duration::from_millis(3500),
+            _ => SEARCH_BUDGET,
+        };
+        Some(left.min(cap))
+    }
+}
+async fn limited_dial<F, T>(budget: Option<Duration>, dial: F) -> Result<T, WsError>
+where
+    F: std::future::Future<Output = Result<T, WsError>>,
+{
+    match budget {
+        None => dial.await,
+        Some(left) => tokio::time::timeout(left, dial)
+            .await
+            .map_err(|_| WsError::Timeout)?,
+    }
+}
+fn compatible_h2(scope: Scope, proto: u32) -> bool {
+    scope.dc.is_media != 0
+        && scope.dc.is_test == 0
+        && matches!(scope.dc.dc, 1..=5 | 203)
+        && crate::cf_h2::h2_media_enabled()
+        && crate::cf_h2::is_supported_media_proto(proto)
+}
+
 const MIN_FAILED_SESSION_TIME: Duration = Duration::from_millis(500);
 
 pub fn resolve_configured_target(key: DcKey) -> Option<String> {
@@ -31,7 +93,8 @@ pub fn resolve_configured_target(key: DcKey) -> Option<String> {
 
 fn configured_target(map: &HashMap<i32, String>, dc: i32, is_media: bool) -> Option<&String> {
     let media_target = is_media.then(|| map.get(&-dc)).flatten();
-    media_target.filter(|target| !target.is_empty())
+    media_target
+        .filter(|target| !target.is_empty())
         .or_else(|| map.get(&dc).filter(|target| !target.is_empty()))
 }
 
@@ -195,12 +258,15 @@ impl WsPool {
                 q.retain(|entry| {
                     now - entry.created < WS_POOL_REUSE_MAX_AGE
                         && !entry.ws.is_closed()
+                        && (route_mode() != RouteMode::TlsOnly || entry.ws.secure)
                         && entry.ws.network == live_epoch
                 });
                 let index = q
                     .iter()
                     .position(|entry| preferred.is_none_or(|host| entry.ws.peer_domain == host));
-                index.and_then(|index| q.remove(index)).map(|entry| entry.ws)
+                index
+                    .and_then(|index| q.remove(index))
+                    .map(|entry| entry.ws)
             };
 
             let Some(ws) = candidate else {
@@ -299,8 +365,10 @@ impl WsPool {
             return;
         }
         // pool_size <= 0 — преконнект отключён (как pool_size=0 в оригинале).
-        if self.cancel_token.is_cancelled() || !secure_transport_enabled()
-            || POOL_SIZE.load(Ordering::Relaxed) <= 0 {
+        if self.cancel_token.is_cancelled()
+            || !secure_transport_enabled()
+            || POOL_SIZE.load(Ordering::Relaxed) <= 0
+        {
             state.refilling.store(0, Ordering::SeqCst);
             return;
         }
@@ -322,11 +390,15 @@ impl WsPool {
         let epoch = trace::network();
         let cur_len = {
             let mut queue = state.queue.lock().await;
-            queue.retain(|entry| entry.ws.network == epoch && !entry.ws.is_closed()
-                && now_monotonic() - entry.created < WS_POOL_REUSE_MAX_AGE);
+            queue.retain(|entry| {
+                entry.ws.network == epoch
+                    && !entry.ws.is_closed()
+                    && now_monotonic() - entry.created < WS_POOL_REUSE_MAX_AGE
+            });
             queue.len()
         };
-        let pool_size = (POOL_SIZE.load(Ordering::Relaxed).clamp(0, MAX_POOL_SIZE) as usize).min(limit);
+        let pool_size =
+            (POOL_SIZE.load(Ordering::Relaxed).clamp(0, MAX_POOL_SIZE) as usize).min(limit);
         if cur_len >= pool_size {
             return;
         }
@@ -355,7 +427,10 @@ impl WsPool {
                 if ws.network != epoch || epoch != trace::network() {
                     return;
                 }
-                queue.push_back(PoolEntry { ws, created: now_monotonic() });
+                queue.push_back(PoolEntry {
+                    ws,
+                    created: now_monotonic(),
+                });
             }
             connected += 1;
         }
@@ -443,11 +518,7 @@ impl WsPool {
         spec
     }
 
-    async fn rotate(
-        self: Arc<Self>,
-        slot: DcSlot,
-        cancel: CancellationToken,
-    ) {
+    async fn rotate(self: Arc<Self>, slot: DcSlot, cancel: CancellationToken) {
         let mut replenish: Option<(String, Vec<String>)> = None;
         loop {
             // Спим до ближайшего протухания, но не реже CHECK_INTERVAL.
@@ -493,7 +564,10 @@ impl WsPool {
                 let mut ready = VecDeque::with_capacity(q.len());
                 let mut expired = Vec::new();
                 while let Some(e) = q.pop_front() {
-                    if now - e.created >= WS_POOL_REUSE_MAX_AGE || e.ws.is_closed() || e.ws.network != current_epoch {
+                    if now - e.created >= WS_POOL_REUSE_MAX_AGE
+                        || e.ws.is_closed()
+                        || e.ws.network != current_epoch
+                    {
                         expired.push(e.ws);
                     } else {
                         ready.push_back(e);
@@ -540,12 +614,20 @@ impl WsPool {
             let logical_dc = dc.abs();
             let roles: &[bool] = if dc > 0 { &[false, true] } else { &[true] };
             for &is_media in roles {
-                let slot = DcSlot { dc: logical_dc, is_media: is_media_int(is_media) };
+                let slot = DcSlot {
+                    dc: logical_dc,
+                    is_media: is_media_int(is_media),
+                };
                 if !warmed.insert(slot) {
                     continue;
                 }
-                let Some(target) = resolve_configured_target(DcKey::new(logical_dc, is_media, false)) else { continue };
-                self.schedule_refill(slot, target, ws_domains(logical_dc, is_media), 1).await;
+                let Some(target) =
+                    resolve_configured_target(DcKey::new(logical_dc, is_media, false))
+                else {
+                    continue;
+                };
+                self.schedule_refill(slot, target, ws_domains(logical_dc, is_media), 1)
+                    .await;
             }
         }
         linfo!("WS pool warmup started for {} slot(s)", warmed.len());
@@ -607,11 +689,7 @@ fn spawn_refill_task(
     });
 }
 
-fn spawn_rotate_task(
-    pool: Arc<WsPool>,
-    slot: DcSlot,
-    cancel: CancellationToken,
-) {
+fn spawn_rotate_task(pool: Arc<WsPool>, slot: DcSlot, cancel: CancellationToken) {
     tokio::spawn(async move {
         pool.rotate(slot, cancel).await;
     });
@@ -682,6 +760,15 @@ impl WsBridgeSummary {
     }
 }
 
+// Flush buffered FakeTLS records before counting delivery or waiting for the next upstream frame.
+pub(crate) async fn write_client_payload<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> std::io::Result<()> {
+    writer.write_all(data).await?;
+    writer.flush().await
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn bridge_ws<R, W>(
@@ -724,6 +811,62 @@ where
     .succeeded()
 }
 
+// A large upload may span a full response interval before the peer can reply.
+// Only completed writes extend the deadline, up to three intervals in total.
+async fn wait_for_first_response_timeout(
+    mut upload_progress: tokio::sync::watch::Receiver<bool>,
+    timeout: Option<Duration>,
+) {
+    let Some(timeout) = timeout else {
+        return std::future::pending().await;
+    };
+    if upload_progress.wait_for(|sent| *sent).await.is_err() {
+        return std::future::pending().await;
+    }
+    let hard_deadline = tokio::time::Instant::now() + timeout.saturating_mul(3);
+    loop {
+        let deadline = (tokio::time::Instant::now() + timeout).min(hard_deadline);
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => return,
+            change = upload_progress.changed() => {
+                if change.is_err() {
+                    tokio::time::sleep_until(deadline).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// A client write may block while the upstream is healthy. Snapshot the
+// sample at reception and deduct only earlier client waits since the upload.
+// A concurrent new upload starts a new sample without inheriting those waits.
+#[derive(Default)]
+struct FirstReplyClock(parking_lot::Mutex<Option<(Instant, Duration)>>);
+impl FirstReplyClock {
+    fn sent(&self) {
+        if route_mode() != RouteMode::Manual {
+            *self.0.lock() = Some((Instant::now(), Duration::ZERO));
+        }
+    }
+
+    fn received(&self, at: Instant) -> Option<u32> {
+        self.0.lock().map(|(sent, local_wait)| {
+            at.saturating_duration_since(sent)
+                .saturating_sub(local_wait)
+                .as_millis()
+                .min(u32::MAX as u128) as u32
+        })
+    }
+
+    fn client_wait(&self, before: Instant) {
+        if let Some((sent, local_wait)) = self.0.lock().as_mut() {
+            *local_wait += before.max(*sent).elapsed();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn bridge_ws_detailed<R, W>(
     conn_read: R,
@@ -751,10 +894,12 @@ where
     let mut conn_write = conn_write;
     let mut up_bytes = 0;
     let sent_payload = AtomicBool::new(false);
-    let (sent_tx, mut sent_rx) = tokio::sync::watch::channel(0usize);
+    let clock = FirstReplyClock::default();
+    let (sent_tx, sent_rx) = tokio::sync::watch::channel(false);
     let mut down_bytes = 0;
     let mut upstream_read = 0;
     let mut replies = trace::ReplyObserver::for_session();
+    let mut next_tls_check = None;
     let mut last_relay_update = None;
     let mut first_response_ms = None;
     let mut last_down_at: Option<Instant> = None;
@@ -803,49 +948,32 @@ where
                 if sent == 0 {
                     continue;
                 }
+                clock.sent();
                 if up_bytes == 0 {
                     sent_payload.store(true, Ordering::Release);
-                    ldebug!("[{}] stage=first_upstream_payload elapsed_ms={}", label, started.elapsed().as_millis());
+                    ldebug!(
+                        "[{}] stage=first_upstream_payload elapsed_ms={}",
+                        label,
+                        started.elapsed().as_millis()
+                    );
                 }
                 up_bytes += sent;
-                let _ = sent_tx.send(up_bytes);
+                let _ = sent_tx.send(true);
                 STATS.bytes_up.fetch_add(sent as i64, Ordering::Relaxed);
                 *activity.lock() = std::time::Instant::now();
             }
         };
         let down = async {
-            let first_response_wait = async {
-                let Some(timeout) = probe_timeout else {
-                    std::future::pending::<()>().await;
-                    return;
-                };
-                if *sent_rx.borrow() == 0 && sent_rx.wait_for(|&bytes| bytes > 0).await.is_err() {
-                    std::future::pending::<()>().await;
-                    return;
-                }
-                // Large upload RPCs (e.g. 512 KiB saveBigFilePart chunks on a slow
-                // uplink) cannot receive Telegram's reply until the chunk finishes
-                // transmitting. Extend the first-response window while upstream
-                // writes keep completing, bounded to 3x timeout so blackholes still
-                // expire promptly.
-                let hard_deadline = tokio::time::Instant::now() + timeout.saturating_mul(3);
-                loop {
-                    let next_deadline = (tokio::time::Instant::now() + timeout).min(hard_deadline);
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(next_deadline) => return,
-                        changed = sent_rx.changed() => {
-                            if changed.is_err() {
-                                tokio::time::sleep_until(next_deadline).await;
-                                return;
-                            }
-                        }
-                    }
-                }
-            };
+            let first_response_wait = wait_for_first_response_timeout(sent_rx, probe_timeout);
             tokio::pin!(first_response_wait);
             loop {
+                // An unfinished MTProto frame is evidence of expected downstream
+                // bytes. A silent socket after a complete frame can be idle or
+                // carry a one-way ACK. Do not penalize that socket.
+                let partial = replies.incomplete() && route_mode() != RouteMode::Manual;
                 let incoming = tokio::select! {
-                    _ = &mut first_response_wait, if probe_timeout.is_some() && !has_response && !transport_error => {
+                    _=tokio::time::sleep(PARTIAL_REPLY_TIMEOUT), if partial => return "partial_reply_timeout",
+                    _ = &mut first_response_wait, if probe_timeout.is_some() && !has_response && !transport_error && !partial => {
                         return "first_response_timeout";
                     }
                     incoming = ws.recv() => incoming,
@@ -853,13 +981,23 @@ where
                 let mut data = match incoming {
                     Ok(data) if data.is_empty() => continue,
                     Ok(data) => data,
+                    Err(WsError::Timeout) if route_mode() != RouteMode::Manual => {
+                        return "partial_reply_timeout"
+                    }
                     Err(WsError::Closed(code)) => {
                         trace::event("upstream_end", format_args!("kind=ws_close code={code:?}"));
                         return "upstream_ws_close";
                     }
                     Err(WsError::Io(error)) => {
-                        trace::event("upstream_end", format_args!("kind={} errno={:?}", error.kind(), error.raw_os_error()));
-                        return if error.kind() == std::io::ErrorKind::UnexpectedEof { "upstream_eof" } else { "upstream_read" };
+                        trace::event(
+                            "upstream_end",
+                            format_args!("kind={} errno={:?}", error.kind(), error.raw_os_error()),
+                        );
+                        return if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                            "upstream_eof"
+                        } else {
+                            "upstream_read"
+                        };
                     }
                     Err(_) => {
                         trace::event("upstream_end", format_args!("kind=ws_protocol_or_write"));
@@ -867,54 +1005,112 @@ where
                     }
                 };
                 if upstream_read == 0 {
-                    trace::event("first_upstream_frame", format_args!("message_bytes={}", data.len()));
+                    trace::event(
+                        "first_upstream_frame",
+                        format_args!("message_bytes={}", data.len()),
+                    );
                 }
                 upstream_read += data.len();
-                STATS.bytes_upstream_received.fetch_add(data.len() as i64, Ordering::Relaxed);
+                STATS
+                    .bytes_upstream_received
+                    .fetch_add(data.len() as i64, Ordering::Relaxed);
                 tg_dec.xor(&mut data);
-                replies.observe(&data, |class| {
-                    match class {
-                        trace::ReplyClass::TransportError(code) if !transport_error => {
-                            transport_error = true;
-                            transport_error_code = Some(code);
-                            trace::event("transport_error", format_args!("code={code} after_payload={framed}"));
-                            if !framed {
-                                observe(Evidence::TransportError(code));
-                            }
+                let mut complete_reply = false;
+                replies.observe(&data, |class| match class {
+                    trace::ReplyClass::TransportError(code) if !transport_error => {
+                        transport_error = true;
+                        transport_error_code = Some(code);
+                        trace::event(
+                            "transport_error",
+                            format_args!("code={code} after_payload={framed}"),
+                        );
+                        if !framed {
+                            observe(Evidence::TransportError(code));
                         }
-                        trace::ReplyClass::FramedPayload => framed = true,
-                        trace::ReplyClass::InvalidEnvelope if !invalid_envelope && !transport_error => {
-                            invalid_envelope = true;
-                            trace::event("transport_envelope_invalid", format_args!("direction=downstream"));
-                            observe(Evidence::InvalidEnvelope);
-                        }
-                        _ => {}
                     }
+                    trace::ReplyClass::FramedPayload => {
+                        framed = true;
+                        complete_reply = true;
+                    }
+                    trace::ReplyClass::InvalidEnvelope if !invalid_envelope && !transport_error => {
+                        invalid_envelope = true;
+                        trace::event(
+                            "transport_envelope_invalid",
+                            format_args!("direction=downstream"),
+                        );
+                        observe(Evidence::InvalidEnvelope);
+                    }
+                    _ => {}
                 });
                 clt_enc.xor(&mut data);
-                match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, conn_write.write_all(&data)).await {
+                let before_write = Instant::now();
+                let latency = if !has_response {
+                    clock.received(before_write)
+                } else {
+                    None
+                };
+                match tokio::time::timeout(
+                    CLIENT_WRITE_TIMEOUT,
+                    write_client_payload(&mut conn_write, &data),
+                )
+                .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
-                        trace::event("client_end", format_args!("kind={} errno={:?}", error.kind(), error.raw_os_error()));
+                        trace::event(
+                            "client_end",
+                            format_args!("kind={} errno={:?}", error.kind(), error.raw_os_error()),
+                        );
                         return "client_write";
                     }
                     Err(_) => return "client_backpressure",
                 }
+                if !has_response {
+                    clock.client_wait(before_write);
+                }
                 if down_bytes == 0 {
-                    ldebug!("[{}] stage=first_downstream_payload elapsed_ms={}", label, started.elapsed().as_millis());
+                    ldebug!(
+                        "[{}] stage=first_downstream_payload elapsed_ms={}",
+                        label,
+                        started.elapsed().as_millis()
+                    );
                 }
                 down_bytes += data.len();
                 last_down_at = Some(std::time::Instant::now());
-                let verified = down_bytes >= 32 && framed && !transport_error
+                let verified = down_bytes >= 32
+                    && framed
+                    && !transport_error
                     && !invalid_envelope
                     && sent_payload.load(Ordering::Relaxed);
                 if verified && !has_response {
                     has_response = true;
                     first_response_ms = Some(started.elapsed().as_millis() as u64);
-                    trace::event("transport_response", format_args!("delivered_bytes={down_bytes}"));
+                    trace::event(
+                        "transport_response",
+                        format_args!("delivered_bytes={down_bytes}"),
+                    );
+                    if let Some(ms) = latency {
+                        observe(Evidence::ReplyLatency(ms));
+                    }
+                    observe(Evidence::ProtocolResponse);
+                    if !ws.secure && offers_ws_reserve(ws.network) && automatic_order() {
+                        next_tls_check =
+                            Some(tokio::time::Instant::now() + crate::routing::TLS_PROBE_INTERVAL);
+                    }
+                } else if verified
+                    && complete_reply
+                    && next_tls_check.is_some_and(|at| tokio::time::Instant::now() >= at)
+                {
+                    // A long-lived relay can become eligible again without another
+                    // connection. No timer or background traffic on an idle stream.
+                    next_tls_check =
+                        Some(tokio::time::Instant::now() + crate::routing::TLS_PROBE_INTERVAL);
                     observe(Evidence::ProtocolResponse);
                 }
-                if verified && last_relay_update.is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(3)) {
+                if verified
+                    && last_relay_update
+                        .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(3))
+                {
                     trace::mark_relay();
                     last_relay_update = Some(Instant::now());
                 }
@@ -922,7 +1118,9 @@ where
                     sustained = true;
                     observe(Evidence::Sustained);
                 }
-                STATS.bytes_down.fetch_add(data.len() as i64, Ordering::Relaxed);
+                STATS
+                    .bytes_down
+                    .fetch_add(data.len() as i64, Ordering::Relaxed);
                 *activity.lock() = std::time::Instant::now();
                 if transport_error {
                     let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, conn_write.shutdown()).await;
@@ -955,10 +1153,23 @@ where
         }
     };
     if replies.incomplete() {
-        trace::event("transport_record_incomplete", format_args!("direction=downstream"));
+        trace::event(
+            "transport_record_incomplete",
+            format_args!("direction=downstream"),
+        );
     }
     trace::event("relay_end", format_args!("reason={close_reason} read_bytes={upstream_read} up_bytes={up_bytes} down_bytes={down_bytes}"));
-    if !has_response && !transport_error && !invalid_envelope && up_bytes > 0 {
+    if !transport_error
+        && !invalid_envelope
+        && up_bytes > 0
+        && route_mode() != RouteMode::Manual
+        && matches!(
+            close_reason,
+            "partial_reply_timeout" | "upstream_write_timeout"
+        )
+    {
+        observe(Evidence::ResponseTimeout);
+    } else if !has_response && !transport_error && !invalid_envelope && up_bytes > 0 {
         if matches!(
             close_reason,
             "probe_timeout" | "first_response_timeout" | "idle_timeout" | "upstream_write_timeout"
@@ -988,7 +1199,6 @@ where
         transport_error_code,
     }
 }
-
 
 pub async fn bridge_tcp<CR, CW>(
     c_read: CR,
@@ -1028,6 +1238,7 @@ enum TcpClose {
     ClientWrite,
     ClientBackpressure,
     FirstResponseTimeout,
+    PartialResponseTimeout,
     TransportError,
 }
 
@@ -1043,6 +1254,7 @@ impl TcpClose {
             Self::ClientWrite => "client_write",
             Self::ClientBackpressure => "client_backpressure",
             Self::FirstResponseTimeout => "first_response_timeout",
+            Self::PartialResponseTimeout => "partial_reply_timeout",
             Self::TransportError => "transport_error",
         }
     }
@@ -1064,12 +1276,14 @@ async fn bridge_tcp_observed<CR, CW>(
     CW: AsyncWriteExt + Unpin + Send + 'static,
 {
     let (mut r_read, mut r_write) = remote.split();
+    let clock = FirstReplyClock::default();
     let up_bytes = std::sync::atomic::AtomicUsize::new(0);
-    let (sent_tx, mut sent_rx) = tokio::sync::watch::channel(false);
+    let (sent_tx, sent_rx) = tokio::sync::watch::channel(false);
     let up = async {
         let mut buffer = vec![0; WS_BRIDGE_CHUNK_SIZE];
         loop {
-            let n = match tokio::time::timeout(BRIDGE_READ_TIMEOUT, c_read.read(&mut buffer)).await {
+            let n = match tokio::time::timeout(BRIDGE_READ_TIMEOUT, c_read.read(&mut buffer)).await
+            {
                 Ok(Ok(0)) => {
                     match tokio::time::timeout(WS_WRITE_TIMEOUT, r_write.shutdown()).await {
                         Ok(Ok(())) => return Ok::<(), TcpClose>(()),
@@ -1089,9 +1303,9 @@ async fn bridge_tcp_observed<CR, CW>(
                 Ok(Err(_)) => return Err(TcpClose::UpstreamWrite),
                 Err(_) => return Err(TcpClose::UpstreamTimeout),
             }
-            if up_bytes.fetch_add(n, Ordering::Relaxed) == 0 {
-                let _ = sent_tx.send(true);
-            }
+            clock.sent();
+            up_bytes.fetch_add(n, Ordering::Relaxed);
+            let _ = sent_tx.send(true);
             STATS.bytes_up.fetch_add(n as i64, Ordering::Relaxed);
         }
     };
@@ -1101,25 +1315,19 @@ async fn bridge_tcp_observed<CR, CW>(
     let mut framed = false;
     let mut invalid_envelope = false;
     let mut reported_response = false;
+    let mut next_tls_check = None;
     let mut reported_sustained = false;
     let mut reported_peer_failure = false;
     let mut transport_error = false;
     let down = async {
-        let first_response_wait = async {
-            let Some(timeout) = first_response_timeout else {
-                std::future::pending::<()>().await;
-                return;
-            };
-            if !*sent_rx.borrow() {
-                let _ = sent_rx.wait_for(|sent| *sent).await;
-            }
-            tokio::time::sleep(timeout).await;
-        };
+        let first_response_wait = wait_for_first_response_timeout(sent_rx, first_response_timeout);
         tokio::pin!(first_response_wait);
         let mut buffer = vec![0; WS_BRIDGE_CHUNK_SIZE];
         loop {
+            let partial = reply.incomplete() && route_mode() != RouteMode::Manual;
             let read_res = tokio::select! {
-                _ = &mut first_response_wait, if first_response_timeout.is_some() && !reported_response && !transport_error => {
+                _=tokio::time::sleep(PARTIAL_REPLY_TIMEOUT), if partial=>return Err(TcpClose::PartialResponseTimeout),
+                _ = &mut first_response_wait, if first_response_timeout.is_some() && !reported_response && !transport_error && !partial => {
                     return Err::<(), TcpClose>(TcpClose::FirstResponseTimeout);
                 }
                 res = tokio::time::timeout(BRIDGE_READ_TIMEOUT, r_read.read(&mut buffer)) => res,
@@ -1155,27 +1363,46 @@ async fn bridge_tcp_observed<CR, CW>(
                 }
                 Ok(Ok(n)) => n,
                 Ok(Err(error)) => {
-                    trace::event("tcp_relay_error", format_args!("side=upstream kind={} errno={:?}", error.kind(), error.raw_os_error()));
+                    trace::event(
+                        "tcp_relay_error",
+                        format_args!(
+                            "side=upstream kind={} errno={:?}",
+                            error.kind(),
+                            error.raw_os_error()
+                        ),
+                    );
                     return Err(TcpClose::UpstreamRead);
                 }
                 Err(_) => return Err(TcpClose::UpstreamTimeout),
             };
             let chunk = &mut buffer[..n];
             tg_dec.xor(chunk);
-            STATS.bytes_upstream_received.fetch_add(n as i64, Ordering::Relaxed);
+            STATS
+                .bytes_upstream_received
+                .fetch_add(n as i64, Ordering::Relaxed);
             let mut new_transport_error = None;
+            let mut complete = false;
             reply.observe(chunk, |class| match class {
                 trace::ReplyClass::TransportError(code) if !transport_error => {
                     transport_error = true;
-                    trace::event("transport_error", format_args!("code={code} after_payload={framed}"));
+                    trace::event(
+                        "transport_error",
+                        format_args!("code={code} after_payload={framed}"),
+                    );
                     if !framed {
                         new_transport_error = Some(code);
                     }
                 }
-                trace::ReplyClass::FramedPayload => framed = true,
+                trace::ReplyClass::FramedPayload => {
+                    framed = true;
+                    complete = true;
+                }
                 trace::ReplyClass::InvalidEnvelope if !invalid_envelope && !transport_error => {
                     invalid_envelope = true;
-                    trace::event("transport_envelope_invalid", format_args!("direction=downstream"));
+                    trace::event(
+                        "transport_envelope_invalid",
+                        format_args!("direction=downstream"),
+                    );
                     observe(Evidence::InvalidEnvelope);
                 }
                 _ => {}
@@ -1184,13 +1411,34 @@ async fn bridge_tcp_observed<CR, CW>(
                 observe(Evidence::TransportError(code));
             }
             clt_enc.xor(chunk);
-            match tokio::time::timeout(CLIENT_WRITE_TIMEOUT, c_write.write_all(chunk)).await {
+            let before_write = Instant::now();
+            let latency = if !reported_response {
+                clock.received(before_write)
+            } else {
+                None
+            };
+            match tokio::time::timeout(
+                CLIENT_WRITE_TIMEOUT,
+                write_client_payload(&mut c_write, chunk),
+            )
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    trace::event("tcp_relay_error", format_args!("side=client kind={} errno={:?}", error.kind(), error.raw_os_error()));
+                    trace::event(
+                        "tcp_relay_error",
+                        format_args!(
+                            "side=client kind={} errno={:?}",
+                            error.kind(),
+                            error.raw_os_error()
+                        ),
+                    );
                     return Err(TcpClose::ClientWrite);
                 }
                 Err(_) => return Err(TcpClose::ClientBackpressure),
+            }
+            if !reported_response {
+                clock.client_wait(before_write);
             }
             STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
             delivered += n;
@@ -1199,12 +1447,44 @@ async fn bridge_tcp_observed<CR, CW>(
                 return Err(TcpClose::TransportError);
             }
             let sent = up_bytes.load(Ordering::Relaxed) > 0;
-            if sent && framed && !transport_error && !invalid_envelope && !reported_response && delivered >= 32 {
+            if sent
+                && framed
+                && !transport_error
+                && !invalid_envelope
+                && !reported_response
+                && delivered >= 32
+            {
                 reported_response = true;
+                if let Some(ms) = latency {
+                    observe(Evidence::ReplyLatency(ms));
+                }
+                trace::event(
+                    "transport_response",
+                    format_args!("delivered_bytes={delivered}"),
+                );
+                if route_mode() == RouteMode::Automatic {
+                    next_tls_check =
+                        Some(tokio::time::Instant::now() + crate::routing::TLS_PROBE_INTERVAL);
+                }
                 observe(Evidence::ProtocolResponse);
                 trace::mark_relay();
             }
-            if sent && framed && !transport_error && !invalid_envelope && !reported_sustained && delivered >= 32 * 1024 {
+            if reported_response
+                && complete
+                && !invalid_envelope
+                && next_tls_check.is_some_and(|at| tokio::time::Instant::now() >= at)
+            {
+                next_tls_check =
+                    Some(tokio::time::Instant::now() + crate::routing::TLS_PROBE_INTERVAL);
+                observe(Evidence::ProtocolResponse);
+            }
+            if sent
+                && framed
+                && !transport_error
+                && !invalid_envelope
+                && !reported_sustained
+                && delivered >= 32 * 1024
+            {
                 reported_sustained = true;
                 observe(Evidence::Sustained);
                 trace::mark_relay();
@@ -1219,7 +1499,9 @@ async fn bridge_tcp_observed<CR, CW>(
             Err(close) => close.as_str(),
         },
     };
-    if !reported_response
+    if ended == "partial_reply_timeout" && !invalid_envelope {
+        observe(Evidence::ResponseTimeout);
+    } else if !reported_response
         && !transport_error
         && !invalid_envelope
         && !reported_peer_failure
@@ -1232,7 +1514,10 @@ async fn bridge_tcp_observed<CR, CW>(
         }
     }
     if reply.incomplete() {
-        trace::event("transport_record_incomplete", format_args!("direction=downstream"));
+        trace::event(
+            "transport_record_incomplete",
+            format_args!("direction=downstream"),
+        );
     }
     trace::event(
         "relay_end",
@@ -1271,16 +1556,29 @@ pub async fn bridge_tcp_stream(
 // ---------------------------------------------------------------------------
 
 async fn connect_tcp_candidate(dst: &str) -> Result<TcpStream, WsError> {
+    if route_mode() == RouteMode::TlsOnly {
+        return Err(WsError::Canceled);
+    }
     let port = direct_dc_tcp_port();
     let endpoint = format!("tcp:{dst}:{port}");
     let _probe = crate::dial::try_cf_domain(&endpoint).ok_or(WsError::Busy)?;
-    let _permit = crate::dial::acquire(dst, 2).await.map_err(|_| WsError::Busy)?;
+    let _permit = crate::dial::acquire(dst, 2)
+        .await
+        .map_err(|_| WsError::Busy)?;
     trace::attempt();
-    let result = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((dst, port))).await;
+    let result =
+        tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((dst, port))).await;
     let remote = match result {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
-            trace::event("tcp_connect", format_args!("outcome=error port={port} kind={} errno={:?}", error.kind(), error.raw_os_error()));
+            trace::event(
+                "tcp_connect",
+                format_args!(
+                    "outcome=error port={port} kind={} errno={:?}",
+                    error.kind(),
+                    error.raw_os_error()
+                ),
+            );
             return Err(WsError::Tcp(error));
         }
         Err(_) => {
@@ -1304,21 +1602,41 @@ async fn try_cfproxy_base_domain(
     candidate: &Candidate,
     ws_path: &str,
 ) -> Result<RawWebSocket, WsError> {
+    let started = tokio::time::Instant::now();
     let base_domain = &candidate.target;
     if !cfproxy_429_cooldown_remaining(scope.epoch, base_domain).is_zero() {
         return Err(WsError::Busy);
     }
     let media = scope.dc.is_media != 0;
     let admission = async {
-        let media_slot = if media { Some(crate::dial::acquire_cf_media_slot().await) } else { None };
+        let media_slot = if media {
+            Some(crate::dial::acquire_cf_media_slot().await)
+        } else {
+            None
+        };
         let domain_slot = crate::dial::acquire_cf_domain(base_domain, media)
-            .await.map_err(|_| WsError::Busy)?;
-        let global_slot = acquire_cfproxy_attempt_slot_bounded().await.ok_or(WsError::Busy)?;
+            .await
+            .map_err(|_| WsError::Busy)?;
+        let global_slot = acquire_cfproxy_attempt_slot_bounded()
+            .await
+            .ok_or(WsError::Busy)?;
         Ok::<_, WsError>((media_slot, domain_slot, global_slot))
     };
     let _permits = tokio::time::timeout(Duration::from_millis(750), admission)
-        .await.map_err(|_| WsError::Busy)??;
-    let result = cf_connect_domain(&candidate.host, ws_path, candidate.secure).await;
+        .await
+        .map_err(|_| WsError::Busy)??;
+    let remaining = CFPROXY_DIAL_PHASE_TIMEOUT.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(WsError::Busy);
+    }
+    let result = cf_connect_with_budget(
+        &candidate.host,
+        ws_path,
+        candidate.secure,
+        scope.epoch,
+        remaining,
+    )
+    .await;
     match &result {
         Ok(_) => clear_cfproxy_429_cooldown(scope.epoch, base_domain),
         Err(error) if is_http_status_error(error, 429) => {
@@ -1350,31 +1668,67 @@ async fn acquire_candidate(
                         let pool = pools.ws.clone();
                         let target = candidate.target.clone();
                         let host = candidate.host.clone();
-                        let slot = DcSlot { dc, is_media: is_media_int(media) };
+                        let slot = DcSlot {
+                            dc,
+                            is_media: is_media_int(media),
+                        };
                         tokio::spawn(async move {
                             if scope.epoch == trace::network() {
-                                pool.schedule_refill(slot, target, vec![host], MAX_POOL_SIZE as usize).await;
+                                pool.schedule_refill(
+                                    slot,
+                                    target,
+                                    vec![host],
+                                    MAX_POOL_SIZE as usize,
+                                )
+                                .await;
                             }
                         });
                     }
-                    return Ok(Upstream::WebSocket { ws, from_pool: true });
+                    return Ok(Upstream::WebSocket {
+                        ws,
+                        from_pool: true,
+                    });
                 }
             }
-            ws_connect_full_opts(&candidate.target, &candidate.host, ws_path,
-                WS_DIRECT_TIMEOUT, None, Some(candidate.secure))
-                .await
-                .map(|ws| Upstream::WebSocket { ws, from_pool: false })
+            ws_connect_full_opts(
+                &candidate.target,
+                &candidate.host,
+                ws_path,
+                WS_DIRECT_TIMEOUT,
+                None,
+                Some(candidate.secure),
+            )
+            .await
+            .map(|ws| Upstream::WebSocket {
+                ws,
+                from_pool: false,
+            })
         }
         Route::CfWss => try_cfproxy_base_domain(scope, candidate, ws_path)
             .await
-            .map(|ws| Upstream::WebSocket { ws, from_pool: false }),
+            .map(|ws| Upstream::WebSocket {
+                ws,
+                from_pool: false,
+            }),
         Route::WorkerWss => {
             let path = format!("/apiws?dst={}&dc={dc}", candidate.target);
-            ws_connect_full_opts(&candidate.host, &candidate.host, &path, 10.0, None, Some(candidate.secure))
-                .await
-                .map(|ws| Upstream::WebSocket { ws, from_pool: false })
+            ws_connect_full_opts(
+                &candidate.host,
+                &candidate.host,
+                &path,
+                10.0,
+                None,
+                Some(candidate.secure),
+            )
+            .await
+            .map(|ws| Upstream::WebSocket {
+                ws,
+                from_pool: false,
+            })
         }
-        Route::Tcp => connect_tcp_candidate(&candidate.target).await.map(Upstream::Tcp),
+        Route::Tcp => connect_tcp_candidate(&candidate.target)
+            .await
+            .map(Upstream::Tcp),
     }
 }
 
@@ -1565,41 +1919,122 @@ pub(crate) fn validate_res_pq_stream(buf: &[u8], nonce: &[u8; 16]) -> ResPqStrea
     }
 }
 
-/// Detached, bounded, cancellation-aware background TLS/443 probe triggered periodically
-/// while Wi-Fi WS/80 opt-in is serving a scope whose TLS/443 previously failed.
-/// Only promotes TLS/443 on a complete validated MTProto `resPQ` response.
-async fn run_background_wifi_tls_probe(
+struct CfTlsEpochProbeGuard<'a> {
+    routes: &'a parking_lot::Mutex<Manager>,
+    epoch: u64,
+    active: bool,
+}
+
+impl Drop for CfTlsEpochProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.routes.lock().release_cf_tls_epoch_probe(self.epoch);
+        }
+    }
+}
+
+/// Triggered by useful reserve traffic. A short-lived client may close
+/// immediately, so the probe belongs to the service, not that client.
+/// Only a nonce-validated MTProto resPQ can promote TLS.
+fn schedule_tls_check(
+    pools: &Arc<ProxyPools>,
+    scope: Scope,
+    path: &'static str,
+    candidates: &[Candidate],
+) {
+    let cancel = &pools.ws.cancel_token;
+    if cancel.is_cancelled()
+        || !automatic_order()
+        || scope.epoch != trace::network()
+        || !offers_ws_reserve(scope.epoch)
+    {
+        return;
+    }
+    let selected = pools
+        .routes
+        .lock()
+        .take_tls_probe_candidate(scope, candidates, Instant::now());
+    if let Some(candidate) = selected {
+        tokio::spawn(run_background_tls_probe(
+            pools.clone(),
+            scope,
+            candidate,
+            path,
+            cancel.clone(),
+        ));
+    }
+}
+
+async fn run_background_tls_probe(
     pools: Arc<ProxyPools>,
     scope: Scope,
     candidate: Candidate,
     ws_path: &'static str,
     cancel_token: CancellationToken,
 ) {
-    if !candidate.secure || scope.epoch != trace::network() {
+    if !candidate.secure
+        || candidate.kind == Route::Tcp
+        || scope.epoch != trace::network()
+        || !offers_ws_reserve(scope.epoch)
+        || !automatic_order()
+    {
         return;
     }
+    // Cover writes and close as well as dial/read. Dropping the probe releases
+    // the socket and any half-open breaker permit without penalizing a new epoch.
+    tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => {},
+        _ = trace::network_changed(scope.epoch) => {},
+        _ = probe_tls(&pools, scope, candidate, ws_path) => {},
+    }
+}
+
+async fn probe_tls(pools: &ProxyPools, scope: Scope, candidate: Candidate, ws_path: &str) {
+    let mut cf_guard = if candidate.kind == Route::CfWss {
+        match pools.routes.lock().scoped_cf_gate(scope, Instant::now()) {
+            CfTlsEpochGate::Cooling => return,
+            CfTlsEpochGate::Allow => None,
+            CfTlsEpochGate::HalfOpenProbe => Some(CfTlsEpochProbeGuard {
+                routes: &pools.routes,
+                epoch: scope.epoch,
+                active: true,
+            }),
+        }
+    } else {
+        None
+    };
     let mut route_use = match RouteUse::start(&pools.routes, scope, &candidate) {
         Ok(ru) => ru,
         Err(_) => return,
     };
-    let acquired = tokio::select! {
-        _ = cancel_token.cancelled() => return,
-        _ = trace::network_changed(scope.epoch) => return,
-        res = tokio::time::timeout(Duration::from_secs(6), acquire_candidate(&pools, scope, &candidate, ws_path)) => {
-            match res {
-                Ok(inner) => inner,
-                Err(_) => {
-                    route_use.observe_connect_failure(crate::routing::FailureClass::Timeout, false);
-                    return;
-                }
-            }
-        }
-    };
+    let acquired = tokio::time::timeout(
+        Duration::from_secs(6),
+        acquire_candidate(pools, scope, &candidate, ws_path),
+    )
+    .await;
     let ws = match acquired {
-        Ok(Upstream::WebSocket { ws, .. }) if ws.secure && ws.network == scope.epoch => ws,
-        Ok(_) => return,
-        Err(err) => {
-            route_use.observe_connect_failure(connect_failure_class(&err), is_network_dial_failure(&err));
+        Ok(Ok(Upstream::WebSocket { ws, .. })) if ws.secure && ws.network == scope.epoch => ws,
+        Ok(Ok(_) | Err(WsError::Busy | WsError::Canceled | WsError::NetworkChanged)) => return,
+        Err(_) => {
+            route_use.observe_connect_failure(FailureClass::Timeout, false);
+            return;
+        }
+        Ok(Err(err)) => {
+            if candidate.kind == Route::CfWss && cf_443_path_timeout(&err) {
+                if let Some(guard) = cf_guard.as_mut() {
+                    guard.active = false;
+                }
+                pools
+                    .routes
+                    .lock()
+                    .record_cf_path_timeout(scope, &candidate, Instant::now());
+            }
+            crate::ldebug!("stage=tls_recovery epoch={} network={} dc={} media={} kind={:?} secure=true port=443 verified=false class={} reason=dial_failed",scope.epoch>>3,scope.epoch&7,scope.dc.dc,scope.dc.is_media!=0,candidate.kind,connect_failure_class(&err).as_str());
+            route_use.observe_connect_failure(
+                connect_failure_class(&err),
+                is_network_dial_failure(&err),
+            );
             return;
         }
     };
@@ -1660,6 +2095,7 @@ async fn run_background_wifi_tls_probe(
     payload.extend_from_slice(&wire_init);
     payload.extend_from_slice(&req);
 
+    let request_started = Instant::now();
     if ws.send(&payload).await.is_err() {
         route_use.observe(Evidence::PeerFailure, peer);
         return;
@@ -1672,13 +2108,9 @@ async fn run_background_wifi_tls_probe(
         if remain.is_zero() {
             break false;
         }
-        let chunk = tokio::select! {
-            _ = cancel_token.cancelled() => return,
-            _ = trace::network_changed(scope.epoch) => return,
-            res = tokio::time::timeout(remain, ws.recv()) => match res {
-                Ok(Ok(data)) => data,
-                _ => break false,
-            }
+        let chunk = match tokio::time::timeout(remain, ws.recv()).await {
+            Ok(Ok(data)) => data,
+            _ => break false,
         };
         let mut plain = chunk;
         dec.xor(&mut plain);
@@ -1693,12 +2125,19 @@ async fn run_background_wifi_tls_probe(
             }
         }
     };
-    let _ = ws.close().await;
     if ok {
+        if route_mode() == RouteMode::Automatic {
+            route_use.observe(
+                Evidence::ReplyLatency(request_started.elapsed().as_millis() as u32),
+                peer,
+            );
+        }
         route_use.observe(Evidence::ProtocolResponse, peer);
     } else {
         route_use.observe(Evidence::ResponseTimeout, peer);
     }
+    crate::linfo!("stage=tls_recovery epoch={} network={} dc={} media={} kind={:?} secure=true port=443 verified={ok} reason={} ms={}",scope.epoch>>3,scope.epoch&7,scope.dc.dc,scope.dc.is_media!=0,candidate.kind,if ok {"tls_recovered"} else {"response_timeout"},request_started.elapsed().as_millis());
+    let _ = ws.close().await;
 }
 
 fn route_candidates(scope: Scope) -> Vec<Candidate> {
@@ -1712,13 +2151,14 @@ fn route_candidates(scope: Scope) -> Vec<Candidate> {
         trace::NetworkKind::Cellular => cloudflare_websocket_secure(),
         _ => true,
     };
-    let wifi_ws80_fallback = net_kind == trace::NetworkKind::Wifi
-        && cloudflare_wifi_ws80_enabled()
-        && secure;
+    let ws80_fallback = offers_ws_reserve(scope.epoch) && secure;
     let mut candidates = Vec::new();
     if let Some(target) = resolve_configured_target(dc_key) {
-        candidates.extend(direct_ws_domains(dc_key, &target, secure).into_iter()
-            .map(|host| Candidate::new(Route::DirectWss, host, target.clone(), secure)));
+        candidates.extend(
+            direct_ws_domains(dc_key, &target, secure)
+                .into_iter()
+                .map(|host| Candidate::new(Route::DirectWss, host, target.clone(), secure)),
+        );
     }
     let fallback = resolve_fallback_target(dc, media, test);
     if !test {
@@ -1726,35 +2166,89 @@ fn route_candidates(scope: Scope) -> Vec<Candidate> {
         if !fallback.is_empty() && !workers.is_empty() {
             use rand::seq::SliceRandom;
             workers.shuffle(&mut rand::thread_rng());
-            let selected: Vec<String> = workers.into_iter().take(CF_ATTEMPTS_PER_SESSION).collect();
-            for host in &selected {
-                candidates.push(Candidate::new(Route::WorkerWss, host.clone(), fallback.clone(), secure));
+            // In automatic fallback mode, apply the same foreground limit
+            // after ordering so the shuffle cannot discard a recovered Worker.
+            if !ws80_fallback || !automatic_order() {
+                workers.truncate(CF_ATTEMPTS_PER_SESSION);
             }
-            if wifi_ws80_fallback {
-                for host in &selected {
-                    candidates.push(Candidate::new(Route::WorkerWss, host.clone(), fallback.clone(), false));
+            for host in &workers {
+                candidates.push(Candidate::new(
+                    Route::WorkerWss,
+                    host.clone(),
+                    fallback.clone(),
+                    secure,
+                ));
+            }
+            if ws80_fallback {
+                for host in &workers {
+                    candidates.push(Candidate::new(
+                        Route::WorkerWss,
+                        host.clone(),
+                        fallback.clone(),
+                        false,
+                    ));
                 }
             }
         }
         if CFPROXY_ENABLED.load(Ordering::Relaxed) {
             let signed_dc = if media { -dc } else { dc };
-            let domains: Vec<String> = crate::balancer::BALANCER.read().get_domains_for_dc(signed_dc)
-                .into_iter().filter(|domain| cfproxy_429_cooldown_remaining(scope.epoch, domain).is_zero())
+            let domains: Vec<String> = crate::balancer::BALANCER
+                .read()
+                .get_domains_for_dc(signed_dc)
+                .into_iter()
+                .filter(|domain| cfproxy_429_cooldown_remaining(scope.epoch, domain).is_zero())
                 .collect();
             for domain in &domains {
-                candidates.push(Candidate::new(Route::CfWss, format!("kws{dc}.{domain}"), domain.clone(), cf_secure));
+                candidates.push(Candidate::new(
+                    Route::CfWss,
+                    format!("kws{dc}.{domain}"),
+                    domain.clone(),
+                    cf_secure,
+                ));
             }
-            if wifi_ws80_fallback {
+            if ws80_fallback {
                 for domain in &domains {
-                    candidates.push(Candidate::new(Route::CfWss, format!("kws{dc}.{domain}"), domain.clone(), false));
+                    candidates.push(Candidate::new(
+                        Route::CfWss,
+                        format!("kws{dc}.{domain}"),
+                        domain.clone(),
+                        false,
+                    ));
                 }
             }
         }
     }
-    if tcp_fallback_allowed(TCP_FALLBACK_ENABLED.load(Ordering::Relaxed), &fallback) {
+    if tcp_fallback_allowed(allows_tcp_fallback(), &fallback) {
         candidates.push(Candidate::new(Route::Tcp, String::new(), fallback, false));
     }
+    if route_mode() != RouteMode::Manual {
+        candidates.sort_by_key(|c| (!c.secure, c.kind == Route::Tcp));
+    }
     candidates
+}
+
+/// Keep both ports of the first two distinct Worker hosts. Only retain an
+/// expanded plan for the rate-limited background probe if a host was omitted.
+fn limit_workers(candidates: &mut Vec<Candidate>) -> Option<Vec<Candidate>> {
+    let workers = candidates
+        .iter()
+        .filter(|c| c.kind == Route::WorkerWss && c.secure);
+    if workers.count() <= CF_ATTEMPTS_PER_SESSION {
+        return None;
+    }
+    let all = candidates.clone();
+    let mut selected = Vec::new();
+    candidates.retain(|c| {
+        if c.kind != Route::WorkerWss || selected.contains(&c.host) {
+            return true;
+        }
+        if selected.len() >= CF_ATTEMPTS_PER_SESSION {
+            return false;
+        }
+        selected.push(c.host.clone());
+        true
+    });
+    Some(all)
 }
 
 // ---------------------------------------------------------------------------
@@ -1834,8 +2328,7 @@ pub async fn handle_client(
     let masking = FAKE_TLS_DOMAIN.read().clone();
     if !masking.is_empty() {
         let mut first = [0u8; 1];
-        match tokio::time::timeout(Duration::from_secs(10), conn.read_exact(&mut first)).await
-        {
+        match tokio::time::timeout(Duration::from_secs(10), conn.read_exact(&mut first)).await {
             Ok(Ok(_)) => {}
             _ => {
                 ldebug!("[{}] client disconnected before handshake", label);
@@ -1843,8 +2336,7 @@ pub async fn handle_client(
             }
         }
         if first[0] == faketls::TLS_RECORD_HANDSHAKE {
-            match faketls::server_handshake(conn, first[0], &secret_bytes, &masking, &label).await
-            {
+            match faketls::server_handshake(conn, first[0], &secret_bytes, &masking, &label).await {
                 Some(plain) => {
                     serve_core(
                         &pools,
@@ -1860,7 +2352,11 @@ pub async fn handle_client(
             }
             return;
         } else {
-            ldebug!("[{}] non-TLS byte 0x{:02X} -> HTTP redirect", label, first[0]);
+            ldebug!(
+                "[{}] non-TLS byte 0x{:02X} -> HTTP redirect",
+                label,
+                first[0]
+            );
             let redirect = format!(
                 "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 masking
@@ -1905,7 +2401,11 @@ fn decode_client_init(
     if !valid_proto(proto) || dc == 0 {
         return None;
     }
-    Some((proto, stream, DcKey::new(dc, signed < 0, force_test || test)))
+    Some((
+        proto,
+        stream,
+        DcKey::new(dc, signed < 0, force_test || test),
+    ))
 }
 
 fn relay_init(proto_tag: [u8; 4], dc_idx: i16) -> ([u8; 64], TrackedStream, TrackedStream) {
@@ -2038,17 +2538,25 @@ async fn serve_core<R, W>(
             read += count;
         }
         Ok::<(), std::io::Error>(())
-    }).await;
-    STATS.bytes_client_init.fetch_add(read as i64, Ordering::Relaxed);
+    })
+    .await;
+    STATS
+        .bytes_client_init
+        .fetch_add(read as i64, Ordering::Relaxed);
     if !matches!(result, Ok(Ok(()))) {
         if trace::sample_unverified() {
-            trace::event("client_init_incomplete", format_args!("bytes={read} timeout={}", result.is_err()));
+            trace::event(
+                "client_init_incomplete",
+                format_args!("bytes={read} timeout={}", result.is_err()),
+            );
         }
         return;
     }
 
     if is_http_transport(&handshake) {
-        STATS.connections_http_reject.fetch_add(1, Ordering::Relaxed);
+        STATS
+            .connections_http_reject
+            .fetch_add(1, Ordering::Relaxed);
         let _ = conn_write
             .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
             .await;
@@ -2056,9 +2564,11 @@ async fn serve_core<R, W>(
         return;
     }
 
-    let Some((proto, clt_decryptor, dc_key)) =
-        decode_client_init(&handshake, &secret_bytes, FORCE_TEST_DC.load(Ordering::Relaxed))
-    else {
+    let Some((proto, clt_decryptor, dc_key)) = decode_client_init(
+        &handshake,
+        &secret_bytes,
+        FORCE_TEST_DC.load(Ordering::Relaxed),
+    ) else {
         STATS.connections_bad.fetch_add(1, Ordering::Relaxed);
         if trace::sample_unverified() {
             lwarn!("[{}] stage=invalid_init bytes={read}", label);
@@ -2066,11 +2576,15 @@ async fn serve_core<R, W>(
         return;
     };
     STATS.connections_validated.fetch_add(1, Ordering::Relaxed);
-    STATS.connections_validated_active.fetch_add(1, Ordering::Relaxed);
+    STATS
+        .connections_validated_active
+        .fetch_add(1, Ordering::Relaxed);
     struct ValidatedGuard;
     impl Drop for ValidatedGuard {
         fn drop(&mut self) {
-            STATS.connections_validated_active.fetch_sub(1, Ordering::Relaxed);
+            STATS
+                .connections_validated_active
+                .fetch_sub(1, Ordering::Relaxed);
         }
     }
     let _validated = ValidatedGuard;
@@ -2080,8 +2594,20 @@ async fn serve_core<R, W>(
     let proto_tag = proto.to_le_bytes();
     trace::set_protocol(proto);
     trace::event("client_init_received", format_args!("bytes={read}"));
-    trace::event("mtproto_init", format_args!("signed_dc={} dc={} media={} test={}",
-        if is_media { -(dc + 10000 * i32::from(is_test_dc)) } else { dc + 10000 * i32::from(is_test_dc) }, dc, is_media, is_test_dc));
+    trace::event(
+        "mtproto_init",
+        format_args!(
+            "signed_dc={} dc={} media={} test={}",
+            if is_media {
+                -(dc + 10000 * i32::from(is_test_dc))
+            } else {
+                dc + 10000 * i32::from(is_test_dc)
+            },
+            dc,
+            is_media,
+            is_test_dc
+        ),
+    );
 
     let proto_int = proto; // u32 tag; MsgSplitter маппит через proto_tag_to_type
     let dc_idx = if is_media { -dc } else { dc };
@@ -2095,7 +2621,8 @@ async fn serve_core<R, W>(
         if is_test_dc { " test" } else { "" }
     );
 
-    let (mut relay_init_bytes, mut tg_encryptor, mut tg_decryptor) = relay_init(proto_tag, dc_idx as i16);
+    let (mut relay_init_bytes, mut tg_encryptor, mut tg_decryptor) =
+        relay_init(proto_tag, dc_idx as i16);
 
     // clt_encryptor: prekey/iv = reverse(client_dec_prekey_iv), key=SHA256+secret.
     let mut clt_enc_prekey_and_iv = [0u8; 48];
@@ -2107,60 +2634,180 @@ async fn serve_core<R, W>(
     hash_enc.update(&secret_bytes);
     let clt_encryptor = new_aes_ctr(&hash_enc.finalize(), &clt_enc_prekey_and_iv[32..]);
 
-    let scope = Scope { epoch: trace::session_network(), dc: dc_key };
+    let scope = Scope {
+        epoch: trace::session_network(),
+        dc: dc_key,
+    };
 
-    // Experimental Cloudflare HTTP/2 media transport:
-    // - Only for eligible media sessions (not main DC, not test DC) when explicitly enabled.
-    // - Always requires TLS/443 + ALPN h2 + certificate verification.
-    // - If opening the H2 lane fails before reading any client payload after handshake,
-    //   fall through cleanly to the existing WS/CF/TCP routing plan without touching their breakers.
-    // - Once the H2 lane is opened and bridge_h2_media starts reading client packets,
-    //   the session is pinned to H2 and never replayed to another upstream.
+    // Evaluate H2 as a separate media-only transport. Before any client
+    // request leaves this process, the pool requires a nonce-matched resPQ.
+    let search = RouteSearch::new();
     let media_sid = if is_media {
-        Some((trace::next_media_session_id(), trace::now_unix_ms(), Instant::now()))
+        Some((
+            trace::next_media_session_id(),
+            trace::now_unix_ms(),
+            Instant::now(),
+        ))
     } else {
         None
     };
     let signed_dc = if is_media { -dc.abs() } else { dc.abs() };
 
-    if is_media
-        && !is_test_dc
-        && crate::cf_h2::h2_media_enabled()
-        && crate::cf_h2::is_supported_media_proto(proto_int)
+    let failed_session_deadline = tokio::time::Instant::now() + MIN_FAILED_SESSION_TIME;
+    let ws_path = ws_path_for(is_test_dc);
+    let mut candidates = route_candidates(scope);
+    let direct_target = resolve_configured_target(dc_key);
+    if scope.epoch != trace::network() {
+        return;
+    }
+    let automatic = automatic_order();
     {
-        let h2_started = Instant::now();
-        match crate::cf_h2::GLOBAL_H2_POOL
-            .open_for_dc(dc, scope.epoch, cancel_token.clone())
-            .await
-        {
-            Ok(lane) => {
-                let host = lane.host.clone();
+        let mut routes = pools.routes.lock();
+        if scope.epoch != trace::network() {
+            return;
+        }
+        routes.order(scope, &mut candidates, Instant::now(), automatic);
+    }
+    let probe_candidates = limit_workers(&mut candidates);
+    trace::event(
+        "candidate_plan",
+        format_args!(
+            "automatic={automatic} first={:?} count={}",
+            candidates.first().map(|candidate| candidate.kind),
+            candidates.len()
+        ),
+    );
+
+    let mut cf_tls_attempts = 0;
+    let mut cf_tls_timeout_spent = Duration::ZERO;
+    let mut cf_ws80_attempts = 0;
+    let mut dial_attempts = 0u32;
+    let mut route_cooling = 0u32;
+    let mut route_probing = 0u32;
+    let mut family_cooling = 0u32;
+    let mut family_budget = 0u32;
+    let mut busy_count = 0u32;
+    let mut dial_failed = 0u32;
+    let mut dns_failures = 0u32;
+    let mut tls_ws_failures = 0u32;
+    let mut busy_indices: Vec<usize> = Vec::new();
+    let mut pending_client: Vec<u8> = Vec::new();
+    let mut pass = 0u8;
+    let h2_position = compatible_h2(scope, proto_int).then(|| {
+        pools
+            .routes
+            .lock()
+            .h2_position(scope, &candidates, Instant::now())
+    });
+
+    'search: loop {
+        let indices: Vec<Option<usize>> = if pass == 0 {
+            let mut plan: Vec<_> = (0..candidates.len()).map(Some).collect();
+            if let Some(position) = h2_position {
+                plan.insert(position, None);
+            }
+            plan
+        } else {
+            std::mem::take(&mut busy_indices)
+                .into_iter()
+                .map(Some)
+                .collect()
+        };
+        for step in indices {
+            if search.expired() {
                 trace::event(
-                    "route_pinned",
-                    format_args!("kind=CfH2Media host={host} dc={dc} media=true test=false"),
+                    "route_budget",
+                    format_args!("reason=deadline dc={dc} media={is_media}"),
                 );
-                STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-                match crate::cf_h2::bridge_h2_media(
-                    conn_read,
-                    conn_write,
-                    lane,
-                    proto_int,
-                    clt_decryptor,
-                    clt_encryptor,
-                    cancel_token.clone(),
-                )
-                .await
-                {
-                    Ok(stats) => {
-                        STATS.bytes_up.fetch_add(stats.bytes_up as i64, Ordering::Relaxed);
-                        STATS.bytes_down.fetch_add(stats.bytes_down as i64, Ordering::Relaxed);
-                        crate::cf_h2::record_h2_success(
-                            scope.epoch,
-                            dc,
-                            &host,
-                            h2_started.elapsed(),
-                            &stats,
-                        );
+                break 'search;
+            }
+            let Some(idx) = step else {
+                let h2_started = Instant::now();
+                let reserve = if candidates.iter().any(|c| !c.secure) {
+                    RESERVE_BUDGET
+                } else {
+                    Duration::ZERO
+                };
+                let h2_budget = search
+                    .remaining()
+                    .map_or(Duration::from_secs(4), |d| d.saturating_sub(reserve));
+                if h2_budget < Duration::from_millis(250) {
+                    continue;
+                }
+                let opened = tokio::select! {
+                    biased;
+                    _=cancel_token.cancelled()=>return,
+                    _=trace::network_changed(scope.epoch)=>return,
+                    reason=watch_client_closed(&mut conn_read,&mut pending_client)=>{
+                        trace::event("route_aborted",format_args!("reason={reason}"));return;
+                    }
+                    result=tokio::time::timeout(h2_budget,crate::cf_h2::GLOBAL_H2_POOL.open_for_dc(dc,scope.epoch,cancel_token.clone()))=>
+                        result.unwrap_or_else(|_|Err(crate::cf_h2::H2Error::Timeout("session_budget".into()))),
+                };
+                match opened {
+                    Ok(lane) => {
+                        if lane.epoch != scope.epoch
+                            || scope.epoch != trace::network()
+                            || cancel_token.is_cancelled()
+                        {
+                            return;
+                        }
+                        let host = lane.host.clone();
+                        trace::mark_verified();
+                        trace::event(
+                    "route_pinned",
+                    format_args!("kind=CfH2Media secure=true port=443 dc={dc} media=true test=false reason=h2_verified"),
+                );
+                        STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+                        let mut stats = crate::cf_h2::H2BridgeStats::default();
+                        let result = crate::cf_h2::bridge_h2_media_counted(
+                            PrependReader::new(pending_client, conn_read),
+                            conn_write,
+                            lane,
+                            proto_int,
+                            clt_decryptor,
+                            clt_encryptor,
+                            cancel_token.clone(),
+                            &mut stats,
+                        )
+                        .await;
+                        STATS
+                            .bytes_up
+                            .fetch_add(stats.bytes_up as i64, Ordering::Relaxed);
+                        STATS
+                            .bytes_down
+                            .fetch_add(stats.bytes_down as i64, Ordering::Relaxed);
+                        let reason = match result {
+                            Ok(()) => {
+                                crate::cf_h2::record_h2_success(
+                                    scope.epoch,
+                                    dc,
+                                    &host,
+                                    stats
+                                        .first_response_ms
+                                        .map(Duration::from_millis)
+                                        .unwrap_or_else(|| h2_started.elapsed()),
+                                    &stats,
+                                );
+                                "client_eof"
+                            }
+                            Err(err) => {
+                                trace::event("h2_failed",format_args!("kind=CfH2Media secure=true port=443 reason=h2_post class={}",err.failure_class().as_str()));
+                                crate::cf_h2::record_h2_failure(scope.epoch, dc, &host, &err);
+                                lwarn!("[{}] CfH2Media bridge ended: {}", label, err);
+                                match err {
+                                    crate::cf_h2::H2Error::Cancelled => "service_stop",
+                                    crate::cf_h2::H2Error::NetworkChanged => "network_changed",
+                                    crate::cf_h2::H2Error::Timeout(ref label)
+                                        if label == "client_write" || label == "client_read" =>
+                                    {
+                                        "client_backpressure"
+                                    }
+                                    crate::cf_h2::H2Error::Timeout(_) => "partial_reply_timeout",
+                                    _ => "h2_error",
+                                }
+                            }
+                        };
                         if let Some((sid, started_ms, started_inst)) = media_sid {
                             // `resp` means a verified unencrypted resPQ, not merely an HTTP body.
                             // Opaque encrypted replies still show up in bytes_down.
@@ -2179,7 +2826,7 @@ async fn serve_core<R, W>(
                                 endpoint: host.clone(),
                                 phase: trace::classify_media_phase(
                                     true,
-                                    "client_eof",
+                                    reason,
                                     has_resp,
                                     sustained,
                                     stats.bytes_down,
@@ -2188,10 +2835,10 @@ async fn serve_core<R, W>(
                                     0,
                                     stats.opaque_encrypted_replies,
                                 ),
-                                close_reason: "client_eof",
+                                close_reason: reason,
                                 bytes_up: stats.bytes_up,
                                 bytes_down: stats.bytes_down,
-                                first_response_ms: None,
+                                first_response_ms: stats.first_response_ms,
                                 last_down_age_ms: None,
                                 duration_ms: started_inst.elapsed().as_millis() as u64,
                                 has_mtproto_response: has_resp,
@@ -2204,108 +2851,56 @@ async fn serve_core<R, W>(
                                 reconnect_count: 0,
                             });
                         }
+                        return;
+                    }
+                    Err(
+                        crate::cf_h2::H2Error::Cancelled | crate::cf_h2::H2Error::NetworkChanged,
+                    ) => {
+                        return;
                     }
                     Err(err) => {
-                        crate::cf_h2::record_h2_failure(scope.epoch, dc, &host, &err);
-                        lwarn!("[{}] CfH2Media bridge ended: {}", label, err);
-                        if let Some((sid, started_ms, started_inst)) = media_sid {
-                            let reason = match err {
-                                crate::cf_h2::H2Error::Cancelled => "service_stop",
-                                crate::cf_h2::H2Error::NetworkChanged => "network_changed",
-                                crate::cf_h2::H2Error::Timeout(_) => "idle_timeout",
-                                _ => "h2_error",
-                            };
-                            trace::record_media_session(trace::MediaSessionRecord {
-                                session_id: sid,
-                                started_unix_ms: started_ms,
-                                ended_unix_ms: trace::now_unix_ms(),
-                                epoch: scope.epoch,
-                                dc,
-                                signed_dc,
-                                is_test_dc,
-                                transport: "CfH2Media",
-                                secure: true,
-                                endpoint: host.clone(),
-                                phase: trace::classify_media_phase(
-                                    true, reason, false, false, 0, 0, 0, 0, 0,
-                                ),
-                                close_reason: reason,
-                                bytes_up: 0,
-                                bytes_down: 0,
-                                first_response_ms: None,
-                                last_down_age_ms: None,
-                                duration_ms: started_inst.elapsed().as_millis() as u64,
-                                has_mtproto_response: false,
-                                sustained: false,
-                                transport_error_code: None,
-                                attempts: 1,
-                                dns_failures: 0,
-                                tls_ws_failures: 0,
-                                cooling_skips: 0,
-                                reconnect_count: 0,
-                            });
+                        let cooling = matches!(&err,crate::cf_h2::H2Error::Transport(msg) if msg=="h2_domain_cooling"||msg=="h2_domain_probing");
+                        let reason = if cooling {
+                            "h2_cooling"
+                        } else {
+                            "h2_preflight"
+                        };
+                        trace::event("h2_failed",format_args!("kind=CfH2Media secure=true port=443 dc={dc} media=true reason={reason} class={} ms={}",err.failure_class().as_str(),h2_started.elapsed().as_millis()));
+                        if cooling || matches!(err, crate::cf_h2::H2Error::BudgetExhausted) {
+                            continue;
                         }
+                        crate::cf_h2::record_h2_failure(scope.epoch, dc, "", &err);
+                        lwarn!(
+                            "[{}] CfH2Media unavailable ({}), falling back to WS/CF/TCP",
+                            label,
+                            err
+                        );
                     }
                 }
-                return;
-            }
-            Err(crate::cf_h2::H2Error::Cancelled | crate::cf_h2::H2Error::NetworkChanged) => {
-                return;
-            }
-            Err(err) => {
-                crate::cf_h2::record_h2_failure(scope.epoch, dc, "", &err);
-                lwarn!("[{}] CfH2Media unavailable ({}), falling back to WS/CF/TCP", label, err);
-            }
-        }
-    }
 
-    let failed_session_deadline = tokio::time::Instant::now() + MIN_FAILED_SESSION_TIME;
-    let ws_path = ws_path_for(is_test_dc);
-    let mut candidates = route_candidates(scope);
-    let direct_target = resolve_configured_target(dc_key);
-    if scope.epoch != trace::network() {
-        return;
-    }
-    let automatic = AUTO_STICKY_ROUTING.load(Ordering::Relaxed);
-    {
-        let mut routes = pools.routes.lock();
-        if scope.epoch != trace::network() {
-            return;
-        }
-        routes.order(scope, &mut candidates, Instant::now(), automatic);
-    }
-    trace::event("candidate_plan", format_args!("automatic={automatic} first={:?} count={}",
-        candidates.first().map(|candidate| candidate.kind), candidates.len()));
-
-    let mut cf_tls_attempts = 0;
-    let mut cf_tls_timeout_spent = Duration::ZERO;
-    let mut cf_ws80_attempts = 0;
-    let mut dial_attempts = 0u32;
-    let mut route_cooling = 0u32;
-    let mut route_probing = 0u32;
-    let mut family_cooling = 0u32;
-    let mut family_budget = 0u32;
-    let mut busy_count = 0u32;
-    let mut dial_failed = 0u32;
-    let mut dns_failures = 0u32;
-    let mut tls_ws_failures = 0u32;
-    let mut busy_indices: Vec<usize> = Vec::new();
-    let mut pending_client: Vec<u8> = Vec::new();
-    let mut pass = 0u8;
-
-    loop {
-        let indices: Vec<usize> = if pass == 0 {
-            (0..candidates.len()).collect()
-        } else {
-            std::mem::take(&mut busy_indices)
-        };
-        for idx in indices {
+                continue;
+            };
             let candidate = &candidates[idx];
+            let dial_budget = search.allowance(candidate, &candidates[idx + 1..]);
+            if dial_budget.is_some_and(|d| d < Duration::from_millis(200)) {
+                trace::event(
+                    "route_budget",
+                    format_args!(
+                        "kind={:?} secure={} reason=deadline",
+                        candidate.kind, candidate.secure
+                    ),
+                );
+                continue;
+            }
             let has_non_cf_tls_fallback = candidates[idx + 1..]
                 .iter()
                 .any(|c| !(c.kind == Route::CfWss && c.secure));
             if candidate.kind == Route::CfWss {
-                let attempts = if candidate.secure { cf_tls_attempts } else { cf_ws80_attempts };
+                let attempts = if candidate.secure {
+                    cf_tls_attempts
+                } else {
+                    cf_ws80_attempts
+                };
                 if attempts >= CF_ATTEMPTS_PER_SESSION {
                     continue;
                 }
@@ -2313,28 +2908,21 @@ async fn serve_core<R, W>(
                 // user-allowed fallback candidate (WorkerWss, opted-in CfWs80, or Tcp) remains,
                 // advance immediately instead of burning a second 3-5s TLS timeout past
                 // Telegram's connect timeout.
-                if candidate.secure
+                if automatic
+                    && candidate.secure
                     && has_non_cf_tls_fallback
                     && cf_tls_timeout_spent >= Duration::from_millis(2500)
                 {
                     continue;
                 }
             }
-            struct CfTlsEpochProbeGuard<'a> {
-                routes: &'a parking_lot::Mutex<Manager>,
-                epoch: u64,
-                active: bool,
-            }
-            impl Drop for CfTlsEpochProbeGuard<'_> {
-                fn drop(&mut self) {
-                    if self.active {
-                        self.routes.lock().release_cf_tls_epoch_probe(self.epoch);
-                    }
-                }
-            }
             let mut cf_tls_probe_guard = None;
-            if automatic && candidate.kind == Route::CfWss && candidate.secure && has_non_cf_tls_fallback {
-                match pools.routes.lock().check_cf_tls_epoch_gate(scope.epoch, Instant::now()) {
+            if automatic
+                && candidate.kind == Route::CfWss
+                && candidate.secure
+                && has_non_cf_tls_fallback
+            {
+                match pools.routes.lock().scoped_cf_gate(scope, Instant::now()) {
                     CfTlsEpochGate::Allow => {}
                     CfTlsEpochGate::Cooling => {
                         family_cooling += 1;
@@ -2417,7 +3005,7 @@ async fn serve_core<R, W>(
                     }
                     return;
                 }
-                result = acquire_candidate(pools, scope, candidate, ws_path) => result,
+                result = limited_dial(dial_budget,acquire_candidate(pools, scope, candidate, ws_path)) => result,
             };
             if scope.epoch != trace::network() {
                 trace::event("route_aborted", format_args!("reason=network_changed"));
@@ -2442,22 +3030,24 @@ async fn serve_core<R, W>(
                         dns_failures += 1;
                     } else if matches!(
                         failure_class,
-                        FailureClass::Tls | FailureClass::Tcp | FailureClass::Timeout | FailureClass::Other
+                        FailureClass::Tls
+                            | FailureClass::Tcp
+                            | FailureClass::Timeout
+                            | FailureClass::Other
                     ) {
                         tls_ws_failures += 1;
                     }
                     if candidate.kind == Route::CfWss {
                         if candidate.secure {
                             cf_tls_attempts += 1;
-                            if matches!(failure_class, FailureClass::Tls | FailureClass::Timeout) {
+                            if automatic && cf_443_path_timeout(&error) {
                                 cf_tls_timeout_spent += dial_started.elapsed();
                                 if let Some(guard) = cf_tls_probe_guard.as_mut() {
                                     guard.active = false;
                                 }
-                                pools.routes.lock().record_cf_tls_connect_failure(
-                                    scope.epoch,
+                                pools.routes.lock().record_cf_path_timeout(
+                                    scope,
                                     candidate,
-                                    failure_class,
                                     Instant::now(),
                                 );
                             }
@@ -2465,11 +3055,27 @@ async fn serve_core<R, W>(
                             cf_ws80_attempts += 1;
                         }
                     }
-                    STATS.ws_errors.fetch_add(i64::from(candidate.kind != Route::Tcp), Ordering::Relaxed);
-                    trace::event("candidate_failed", format_args!("kind={:?} host={} error={} class={}",
-                        candidate.kind, trace::allowlisted_host(&candidate.host), error.compact(),
-                        failure_class.as_str()));
-                    route_use.observe_connect_failure(failure_class, is_network_dial_failure(&error));
+                    STATS
+                        .ws_errors
+                        .fetch_add(i64::from(candidate.kind != Route::Tcp), Ordering::Relaxed);
+                    trace::event(
+                        "candidate_failed",
+                        format_args!(
+                            "kind={:?} secure={} port={} host={} error={} class={}",
+                            candidate.kind,
+                            candidate.secure,
+                            if candidate.secure || candidate.kind == Route::Tcp {
+                                443
+                            } else {
+                                80
+                            },
+                            trace::allowlisted_host(&candidate.host),
+                            error.compact(),
+                            failure_class.as_str()
+                        ),
+                    );
+                    route_use
+                        .observe_connect_failure(failure_class, is_network_dial_failure(&error));
                     continue;
                 }
             };
@@ -2480,14 +3086,24 @@ async fn serve_core<R, W>(
             // without dropping the Telegram client or falsely penalizing DirectWss.
             match upstream {
                 Upstream::WebSocket { mut ws, from_pool } => {
-                    if ws.network != scope.epoch || scope.epoch != trace::network() {
+                    if (!ws.secure && route_mode() == RouteMode::TlsOnly)
+                        || ws.network != scope.epoch
+                        || scope.epoch != trace::network()
+                    {
                         return;
                     }
-                    if ws.send(&relay_init_bytes).await.is_err() {
+                    if limited_dial(search.remaining(), ws.send(&relay_init_bytes))
+                        .await
+                        .is_err()
+                    {
                         if from_pool {
-                            trace::event("relay_init_failed", format_args!("reason=pooled_write_retry"));
+                            trace::event(
+                                "relay_init_failed",
+                                format_args!("reason=pooled_write_retry"),
+                            );
                             drop(ws);
-                            let (fresh_init, fresh_enc, fresh_dec) = relay_init(proto_tag, dc_idx as i16);
+                            let (fresh_init, fresh_enc, fresh_dec) =
+                                relay_init(proto_tag, dc_idx as i16);
                             let redial = tokio::select! {
                                 biased;
                                 _ = cancel_token.cancelled() => return,
@@ -2499,11 +3115,14 @@ async fn serve_core<R, W>(
                                     trace::event("route_aborted", format_args!("reason={reason} buffered={}", pending_client.len()));
                                     return;
                                 }
-                                result = ws_connect_full_opts(&candidate.target, &candidate.host, ws_path,
-                                    WS_DIRECT_TIMEOUT, None, Some(candidate.secure)) => result,
+                                result = limited_dial(search.allowance(candidate,&candidates[idx+1..]),ws_connect_full_opts(&candidate.target, &candidate.host, ws_path,
+                                    WS_DIRECT_TIMEOUT, None, Some(candidate.secure))) => result,
                             };
                             if scope.epoch != trace::network() {
-                                trace::event("route_aborted", format_args!("reason=network_changed"));
+                                trace::event(
+                                    "route_aborted",
+                                    format_args!("reason=network_changed"),
+                                );
                                 return;
                             }
                             match redial {
@@ -2512,13 +3131,23 @@ async fn serve_core<R, W>(
                                         return;
                                     }
                                     let fresh_peer = fresh.peer;
-                                    if fresh.send(&fresh_init).await.is_err() {
+                                    if limited_dial(search.remaining(), fresh.send(&fresh_init))
+                                        .await
+                                        .is_err()
+                                    {
                                         route_use.observe(
-                                            if fresh.secure { Evidence::TransportVerified } else { Evidence::Reachable },
+                                            if fresh.secure {
+                                                Evidence::TransportVerified
+                                            } else {
+                                                Evidence::Reachable
+                                            },
                                             fresh_peer,
                                         );
                                         route_use.observe(Evidence::PeerFailure, fresh_peer);
-                                        trace::event("relay_init_failed", format_args!("reason=write"));
+                                        trace::event(
+                                            "relay_init_failed",
+                                            format_args!("reason=write"),
+                                        );
                                         return;
                                     }
                                     ws = fresh;
@@ -2543,87 +3172,135 @@ async fn serve_core<R, W>(
                                         dns_failures += 1;
                                     } else if matches!(
                                         failure_class,
-                                        FailureClass::Tls | FailureClass::Tcp | FailureClass::Timeout | FailureClass::Other
+                                        FailureClass::Tls
+                                            | FailureClass::Tcp
+                                            | FailureClass::Timeout
+                                            | FailureClass::Other
                                     ) {
                                         tls_ws_failures += 1;
                                     }
                                     STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
-                                    trace::event("candidate_failed", format_args!("kind={:?} host={} error={} class={}",
-                                        candidate.kind, trace::allowlisted_host(&candidate.host), error.compact(),
-                                        failure_class.as_str()));
-                                    route_use.observe_connect_failure(failure_class, is_network_dial_failure(&error));
+                                    trace::event(
+                                        "candidate_failed",
+                                        format_args!(
+                                            "kind={:?} host={} error={} class={}",
+                                            candidate.kind,
+                                            trace::allowlisted_host(&candidate.host),
+                                            error.compact(),
+                                            failure_class.as_str()
+                                        ),
+                                    );
+                                    route_use.observe_connect_failure(
+                                        failure_class,
+                                        is_network_dial_failure(&error),
+                                    );
                                     continue;
                                 }
                             }
                         } else {
                             let peer = ws.peer;
-                            route_use.observe(if ws.secure { Evidence::TransportVerified } else { Evidence::Reachable }, peer);
+                            route_use.observe(
+                                if ws.secure {
+                                    Evidence::TransportVerified
+                                } else {
+                                    Evidence::Reachable
+                                },
+                                peer,
+                            );
                             route_use.observe(Evidence::PeerFailure, peer);
                             trace::event("relay_init_failed", format_args!("reason=write"));
                             return;
                         }
                     }
                     let peer = ws.peer;
-                    route_use.observe(if ws.secure { Evidence::TransportVerified } else { Evidence::Reachable }, peer);
+                    route_use.observe(
+                        if ws.secure {
+                            Evidence::TransportVerified
+                        } else {
+                            Evidence::Reachable
+                        },
+                        peer,
+                    );
                     trace::mark_verified();
                     let ws_secure = ws.secure;
-                    trace::event("relay_init_sent", format_args!("route={:?} secure={ws_secure} dc={dc} media={is_media}", candidate.kind));
-                    trace::event("route_pinned", format_args!("kind={:?} secure={ws_secure} host={} dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={} busy={} family_budget={}",
-                        candidate.kind, trace::allowlisted_host(&candidate.host), dial_attempts + 1, tls_ws_failures, route_cooling + family_cooling, busy_count, family_budget));
-                    let splitter = if candidate.kind == Route::WorkerWss { None } else { MsgSplitter::new(&relay_init_bytes, proto_int) };
+                    trace::event(
+                        "relay_init_sent",
+                        format_args!(
+                            "route={:?} secure={ws_secure} dc={dc} media={is_media}",
+                            candidate.kind
+                        ),
+                    );
+                    trace::event("route_pinned", format_args!("kind={:?} secure={ws_secure} port={} host={} dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={} busy={} family_budget={}",
+                        candidate.kind, upstream_ws_port(ws_secure), trace::allowlisted_host(&candidate.host), dial_attempts + 1, tls_ws_failures, route_cooling + family_cooling, busy_count, family_budget));
+                    let splitter = if candidate.kind == Route::WorkerWss {
+                        None
+                    } else {
+                        MsgSplitter::new(&relay_init_bytes, proto_int)
+                    };
                     if candidate.kind == Route::DirectWss {
                         STATS.connections_ws.fetch_add(1, Ordering::Relaxed);
                     } else {
                         STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
                     }
                     let probe_timeout = Some(FIRST_RESPONSE_TIMEOUT);
-                    let bg_cancel = cancel_token.clone();
-                    let bg_pools_handle = Arc::clone(pools);
                     let client_reader = PrependReader::new(pending_client, conn_read);
-                    let summary = bridge_ws_detailed(client_reader, conn_write, ws, label, dc, is_media, splitter,
-                        clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor, cancel_token, probe_timeout,
+                    let summary = bridge_ws_detailed(
+                        client_reader,
+                        conn_write,
+                        ws,
+                        label,
+                        dc,
+                        is_media,
+                        splitter,
+                        clt_decryptor,
+                        clt_encryptor,
+                        tg_encryptor,
+                        tg_decryptor,
+                        cancel_token,
+                        probe_timeout,
                         |evidence| {
                             route_use.observe(evidence, peer);
-                            if evidence == Evidence::ProtocolResponse && candidate.kind == Route::DirectWss && candidate.secure
-                                && scope.epoch == trace::network() && !is_test_dc {
+                            if evidence == Evidence::ProtocolResponse
+                                && candidate.kind == Route::DirectWss
+                                && candidate.secure
+                                && scope.epoch == trace::network()
+                                && !is_test_dc
+                            {
                                 if let Some(target) = direct_target.clone() {
                                     let pool = pools.ws.clone();
                                     let host = candidate.host.clone();
                                     tokio::spawn(async move {
                                         if scope.epoch == trace::network() {
-                                            let slot = DcSlot { dc, is_media: is_media_int(is_media) };
+                                            let slot = DcSlot {
+                                                dc,
+                                                is_media: is_media_int(is_media),
+                                            };
                                             pool.clear_refill_failure(scope.epoch, slot).await;
-                                            pool.schedule_refill(slot, target, vec![host], MAX_POOL_SIZE as usize).await;
+                                            pool.schedule_refill(
+                                                slot,
+                                                target,
+                                                vec![host],
+                                                MAX_POOL_SIZE as usize,
+                                            )
+                                            .await;
                                         }
                                     });
                                 }
                             }
                             if evidence == Evidence::ProtocolResponse
+                                && automatic
                                 && !candidate.secure
-                                && matches!(candidate.kind, Route::CfWss | Route::WorkerWss)
-                                && scope.epoch == trace::network()
                             {
-                                let tls_probe = pools.routes.lock().take_wifi_tls_probe_candidate(
+                                schedule_tls_check(
+                                    pools,
                                     scope,
-                                    &candidates,
-                                    Instant::now(),
+                                    ws_path,
+                                    probe_candidates.as_deref().unwrap_or(&candidates),
                                 );
-                                if let Some(tls_candidate) = tls_probe {
-                                    let bg_pools = Arc::clone(&bg_pools_handle);
-                                    let bg_cancel = bg_cancel.clone();
-                                    tokio::spawn(async move {
-                                        run_background_wifi_tls_probe(
-                                            bg_pools,
-                                            scope,
-                                            tls_candidate,
-                                            ws_path,
-                                            bg_cancel,
-                                        )
-                                        .await;
-                                    });
-                                }
                             }
-                        }).await;
+                        },
+                    )
+                    .await;
                     if let Some((sid, started_ms, _)) = media_sid {
                         let transport = match (candidate.kind, ws_secure) {
                             (Route::DirectWss, _) => "DirectWss",
@@ -2673,27 +3350,72 @@ async fn serve_core<R, W>(
                     }
                 }
                 Upstream::Tcp(mut remote) => {
-                    if scope.epoch != trace::network() { return; }
+                    if scope.epoch != trace::network() {
+                        return;
+                    }
                     let peer = remote.peer_addr().ok();
                     route_use.observe(Evidence::Reachable, peer);
-                    if !matches!(tokio::time::timeout(WS_WRITE_TIMEOUT, remote.write_all(&relay_init_bytes)).await, Ok(Ok(()))) {
+                    if !matches!(
+                        tokio::time::timeout(
+                            search
+                                .remaining()
+                                .map_or(WS_WRITE_TIMEOUT, |left| left.min(WS_WRITE_TIMEOUT)),
+                            remote.write_all(&relay_init_bytes)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
                         route_use.observe(Evidence::PeerFailure, peer);
                         trace::event("relay_init_failed", format_args!("reason=write"));
                         return;
                     }
-                    STATS.connections_tcp_fallback.fetch_add(1, Ordering::Relaxed);
-                    trace::event("relay_init_sent", format_args!("route=Tcp secure=false dc={dc} media={is_media}"));
-                    trace::event("route_pinned", format_args!("kind=Tcp secure=false dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={}",
+                    STATS
+                        .connections_tcp_fallback
+                        .fetch_add(1, Ordering::Relaxed);
+                    trace::event(
+                        "relay_init_sent",
+                        format_args!("route=Tcp secure=false dc={dc} media={is_media}"),
+                    );
+                    trace::event("route_pinned", format_args!("kind=Tcp secure=false port=443 dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={}",
                         dial_attempts + 1, tls_ws_failures, route_cooling + family_cooling));
                     let client_reader = PrependReader::new(pending_client, conn_read);
-                    bridge_tcp_observed(client_reader, conn_write, remote, clt_decryptor, clt_encryptor,
-                        tg_encryptor, tg_decryptor, cancel_token, Some(FIRST_RESPONSE_TIMEOUT), |evidence| route_use.observe(evidence, peer)).await;
+                    bridge_tcp_observed(
+                        client_reader,
+                        conn_write,
+                        remote,
+                        clt_decryptor,
+                        clt_encryptor,
+                        tg_encryptor,
+                        tg_decryptor,
+                        cancel_token,
+                        Some(FIRST_RESPONSE_TIMEOUT),
+                        |evidence| {
+                            route_use.observe(evidence, peer);
+                            if evidence == Evidence::ProtocolResponse
+                                && route_mode() == RouteMode::Automatic
+                            {
+                                schedule_tls_check(
+                                    pools,
+                                    scope,
+                                    ws_path,
+                                    probe_candidates.as_deref().unwrap_or(&candidates),
+                                );
+                            }
+                        },
+                    )
+                    .await;
                 }
             }
             return;
         }
         if pass < 2 && !busy_indices.is_empty() {
             let backoff_ms = if pass == 0 { 200 } else { 350 };
+            if search
+                .remaining()
+                .is_some_and(|d| d <= Duration::from_millis(backoff_ms))
+            {
+                break;
+            }
             pass += 1;
             tokio::select! {
                 biased;
@@ -2837,7 +3559,7 @@ pub async fn run_proxy(
             CF_WORKER_DOMAINS.read().join(", ")
         );
     }
-    if DISABLE_SECURE.load(Ordering::Relaxed) {
+    if !secure_transport_enabled() {
         linfo!("  No secure:     enabled (port 80 for CF proxy/worker)");
     }
     if CFPROXY_PLAIN_WS80.load(Ordering::Relaxed) {
@@ -2918,9 +3640,29 @@ pub async fn run_proxy(
 /// DC2 and DC4 still have a direct WebSocket target. Other DCs stay
 /// unconfigured and use CF/TCP fallback. An explicit IP is not replaced.
 pub fn apply_default_dc_redirects(mut map: HashMap<i32, String>) -> HashMap<i32, String> {
-    map.entry(2).or_insert_with(|| SHARED_DIRECT_WSS_IP.to_owned());
-    map.entry(4).or_insert_with(|| SHARED_DIRECT_WSS_IP.to_owned());
+    map.entry(2)
+        .or_insert_with(|| SHARED_DIRECT_WSS_IP.to_owned());
+    map.entry(4)
+        .or_insert_with(|| SHARED_DIRECT_WSS_IP.to_owned());
     map
+}
+
+// Only a stalled TCP or TLS handshake contributes to the cross-domain
+// breaker. DNS, certificate and Upgrade failures remain endpoint-local here.
+fn cf_443_path_timeout(error: &WsError) -> bool {
+    matches!(error, WsError::Tcp(e) | WsError::Tls(e) if e.kind() == std::io::ErrorKind::TimedOut)
+}
+
+#[test]
+fn cf_443_gate_preserves_tcp_loss_without_counting_certificate_dns_or_upgrade_errors() {
+    use std::io::ErrorKind::{InvalidData, TimedOut};
+    assert!(cf_443_path_timeout(&WsError::Tcp(TimedOut.into())));
+    assert!(cf_443_path_timeout(&WsError::Tls(TimedOut.into())));
+    assert!(!cf_443_path_timeout(&WsError::Tls(InvalidData.into())));
+    assert!(!cf_443_path_timeout(&WsError::Dns(TimedOut.into())));
+    assert!(!cf_443_path_timeout(&WsError::Upgrade(Box::new(
+        WsError::Timeout
+    ))));
 }
 
 fn is_network_dial_failure(error: &WsError) -> bool {
@@ -2933,7 +3675,10 @@ fn connect_failure_class(error: &WsError) -> FailureClass {
     match error {
         WsError::Timeout => FailureClass::Timeout,
         WsError::Dns(err) | WsError::Tcp(err) | WsError::Tls(err) | WsError::Io(err)
-            if err.kind() == TimedOut => FailureClass::Timeout,
+            if err.kind() == TimedOut =>
+        {
+            FailureClass::Timeout
+        }
         WsError::Upgrade(err) if matches!(err.as_ref(), WsError::Timeout) => FailureClass::Timeout,
         WsError::Dns(_) => FailureClass::Dns,
         WsError::Tcp(_) => FailureClass::Tcp,
@@ -2958,23 +3703,37 @@ pub fn limit_cf_domains(domains: Vec<String>) -> Vec<String> {
 mod cold_probe;
 
 #[cfg(test)]
-mod route_policy_tests {
+pub(crate) mod route_policy_tests {
     use super::*;
 
     #[test]
     fn alternate_positive_dc4_hostname_is_scoped_to_verified_direct_candidate() {
         let main = DcKey::new(4, false, false);
         let media = DcKey::new(4, true, false);
-        assert_eq!(direct_ws_domains(main, SHARED_DIRECT_WSS_IP, true),
-            ["kws4.web.telegram.org", "kws4-1.web.telegram.org"]);
-        assert_eq!(direct_ws_domains(media, SHARED_DIRECT_WSS_IP, true),
-            ["kws4-1.web.telegram.org"]);
-        assert_eq!(direct_ws_domains(DcKey::new(4, false, true), SHARED_DIRECT_WSS_IP, true),
-            ["kws4.web.telegram.org"]);
-        assert_eq!(direct_ws_domains(main, "192.0.2.4", true), ["kws4.web.telegram.org"]);
-        assert_eq!(direct_ws_domains(main, SHARED_DIRECT_WSS_IP, false), ["kws4.web.telegram.org"]);
-        assert_eq!(direct_ws_domains(DcKey::new(2, false, false), SHARED_DIRECT_WSS_IP, true),
-            ["kws2.web.telegram.org"]);
+        assert_eq!(
+            direct_ws_domains(main, SHARED_DIRECT_WSS_IP, true),
+            ["kws4.web.telegram.org", "kws4-1.web.telegram.org"]
+        );
+        assert_eq!(
+            direct_ws_domains(media, SHARED_DIRECT_WSS_IP, true),
+            ["kws4-1.web.telegram.org"]
+        );
+        assert_eq!(
+            direct_ws_domains(DcKey::new(4, false, true), SHARED_DIRECT_WSS_IP, true),
+            ["kws4.web.telegram.org"]
+        );
+        assert_eq!(
+            direct_ws_domains(main, "192.0.2.4", true),
+            ["kws4.web.telegram.org"]
+        );
+        assert_eq!(
+            direct_ws_domains(main, SHARED_DIRECT_WSS_IP, false),
+            ["kws4.web.telegram.org"]
+        );
+        assert_eq!(
+            direct_ws_domains(DcKey::new(2, false, false), SHARED_DIRECT_WSS_IP, true),
+            ["kws2.web.telegram.org"]
+        );
     }
 
     pub(super) fn client_init(secret: &[u8; 16], signed_dc: i16) -> [u8; 64] {
@@ -2982,7 +3741,8 @@ mod route_policy_tests {
         init[56..60].fill(0xdd);
         init[60..62].copy_from_slice(&signed_dc.to_le_bytes());
         let key = Sha256::digest([&init[8..40], secret.as_slice()].concat());
-        let mut cipher = ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&key, &init[40..56]).unwrap();
+        let mut cipher =
+            ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&key, &init[40..56]).unwrap();
         let mut encrypted = init;
         cipher.apply_keystream(&mut encrypted);
         init[56..].copy_from_slice(&encrypted[56..]);
@@ -2994,8 +3754,13 @@ mod route_policy_tests {
     #[test]
     fn client_init_validates_secret_and_keeps_media_and_test_independent() {
         let secret = [0x42; 16];
-        for (signed, dc, media, test) in [(2, 2, false, false), (-2, 2, true, false),
-            (203, 203, false, false), (-10004, 4, true, true), (10005, 5, false, true)] {
+        for (signed, dc, media, test) in [
+            (2, 2, false, false),
+            (-2, 2, true, false),
+            (203, 203, false, false),
+            (-10004, 4, true, true),
+            (10005, 5, false, true),
+        ] {
             let init = client_init(&secret, signed);
             let (proto, _, key) = decode_client_init(&init, &secret, false).unwrap();
             assert_eq!(proto, PROTO_PADDED_INTERMEDIATE_INT);
@@ -3014,10 +3779,14 @@ mod route_policy_tests {
         assert_eq!(ws_domains(203, true)[0], "kws2-1.web.telegram.org");
 
         let (init, _, _) = relay_init([0xdd; 4], -203);
-        let mut cipher = ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&init[8..40], &init[40..56]).unwrap();
+        let mut cipher =
+            ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&init[8..40], &init[40..56]).unwrap();
         let mut plaintext = init;
         cipher.apply_keystream(&mut plaintext);
-        assert_eq!(i16::from_le_bytes(plaintext[60..62].try_into().unwrap()), -203);
+        assert_eq!(
+            i16::from_le_bytes(plaintext[60..62].try_into().unwrap()),
+            -203
+        );
     }
 
     #[test]
@@ -3064,9 +3833,9 @@ mod route_policy_tests {
                     && c.host == "kws203.cdn-test.co.uk"
                     && c.target == "cdn-test.co.uk"
             }));
-            assert!(candidates.iter().any(|c| {
-                c.kind == Route::Tcp && c.target == "91.105.192.100"
-            }));
+            assert!(candidates
+                .iter()
+                .any(|c| { c.kind == Route::Tcp && c.target == "91.105.192.100" }));
         }
 
         *DC_OPT.write() = prev_dc_opt;
@@ -3131,7 +3900,9 @@ mod route_policy_tests {
 
     pub(super) fn request_pq() -> ([u8; 44], [u8; 16]) {
         let mut request = [0u8; 44];
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
         let id = (now.as_secs() << 32) | (u64::from(now.subsec_nanos()) << 2);
         let mut nonce = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut nonce);
@@ -3143,8 +3914,12 @@ mod route_policy_tests {
         (request, nonce)
     }
 
-    pub(super) fn build_valid_res_pq_frame(nonce: &[u8; 16]) -> Vec<u8> {
-        build_valid_res_pq_frame_parts(nonce, &[0x17, 0xED, 0x48, 0x94, 0x1A, 0x08, 0xF9, 0x81], &[0xC3B4_2B02_6CE8_6B21])
+    pub(crate) fn build_valid_res_pq_frame(nonce: &[u8; 16]) -> Vec<u8> {
+        build_valid_res_pq_frame_parts(
+            nonce,
+            &[0x17, 0xED, 0x48, 0x94, 0x1A, 0x08, 0xF9, 0x81],
+            &[0xC3B4_2B02_6CE8_6B21],
+        )
     }
 
     pub(super) fn build_valid_res_pq_frame_parts(
@@ -3247,19 +4022,35 @@ mod route_policy_tests {
     fn isolated_proxy_req_pq() {
         use std::ffi::CString;
 
-        let address = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        let address = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let host = CString::new("127.0.0.1").unwrap();
         let secret = [0x42; 16];
         let secret_argument = CString::new(hex::encode(secret)).unwrap();
-        let selected = std::env::var("TGWS_PROBE_DC").ok().and_then(|value| value.parse::<i16>().ok());
-        let candidates: Vec<_> = [2i16, 4, -2, -4].into_iter()
-            .filter(|dc| selected.is_none_or(|selected| selected == *dc)).collect();
-        assert!(!candidates.is_empty(), "select one of the supported signed DCs");
+        let selected = std::env::var("TGWS_PROBE_DC")
+            .ok()
+            .and_then(|value| value.parse::<i16>().ok());
+        let candidates: Vec<_> = [2i16, 4, -2, -4]
+            .into_iter()
+            .filter(|dc| selected.is_none_or(|selected| selected == *dc))
+            .collect();
+        assert!(
+            !candidates.is_empty(),
+            "select one of the supported signed DCs"
+        );
         let expected = candidates.len();
         crate::SetTcpFallbackEnabled(0);
         CFPROXY_ENABLED.store(false, Ordering::Relaxed);
         let result = unsafe {
-            crate::StartProxy(host.as_ptr(), i32::from(address.port()), std::ptr::null(), secret_argument.as_ptr(), 1)
+            crate::StartProxy(
+                host.as_ptr(),
+                i32::from(address.port()),
+                std::ptr::null(),
+                secret_argument.as_ptr(),
+                1,
+            )
         };
         assert_eq!(result, 0);
         struct StopGuard;
@@ -3272,12 +4063,18 @@ mod route_policy_tests {
         }
         let _guard = StopGuard;
 
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let passed = runtime.block_on(async {
             let mut wrong = TcpStream::connect(address).await.unwrap();
             wrong.write_all(&client_init(&[0x43; 16], 2)).await.unwrap();
             let rejected = tokio::time::timeout(Duration::from_secs(2), wrong.read(&mut [0])).await;
-            assert!(matches!(rejected, Ok(Ok(0))), "wrong secret was not rejected");
+            assert!(
+                matches!(rejected, Ok(Ok(0))),
+                "wrong secret was not rejected"
+            );
 
             let mut probes = tokio::task::JoinSet::new();
             for dc in candidates {
@@ -3294,10 +4091,15 @@ mod route_policy_tests {
                         up.xor(&mut request);
                         socket.write_all(&init).await?;
                         socket.write_all(&request).await?;
-                        let reply = read_full_intermediate_frame_tcp(&mut socket, &mut down).await?;
+                        let reply =
+                            read_full_intermediate_frame_tcp(&mut socket, &mut down).await?;
                         Ok::<_, std::io::Error>(reply_is_res_pq_padded(&reply, &nonce))
-                    }).await;
-                    println!("local_proxy dc={dc} elapsed_ms={} result={result:?}", started.elapsed().as_millis());
+                    })
+                    .await;
+                    println!(
+                        "local_proxy dc={dc} elapsed_ms={} result={result:?}",
+                        started.elapsed().as_millis()
+                    );
                     matches!(result, Ok(Ok(true)))
                 });
             }
@@ -3307,7 +4109,10 @@ mod route_policy_tests {
             }
             successes
         });
-        assert_eq!(passed, expected, "a DC did not return a validated resPQ through the isolated proxy");
+        assert_eq!(
+            passed, expected,
+            "a DC did not return a validated resPQ through the isolated proxy"
+        );
     }
 
     async fn public_wss_response(
@@ -3316,18 +4121,24 @@ mod route_policy_tests {
         domain: &str,
     ) -> Result<Result<usize, String>, tokio::time::error::Elapsed> {
         tokio::time::timeout(Duration::from_secs(12), async {
-        let ws = ws_connect_full_opts(ip, domain, WS_PATH, 4.0, None, Some(true)).await
-            .map_err(|e| format!("dial {}", e.compact()))?;
-        wss_req_pq(ws, dc).await
-        }).await
+            let ws = ws_connect_full_opts(ip, domain, WS_PATH, 4.0, None, Some(true))
+                .await
+                .map_err(|e| format!("dial {}", e.compact()))?;
+            wss_req_pq(ws, dc).await
+        })
+        .await
     }
 
     async fn wss_req_pq(ws: RawWebSocket, dc: i16) -> Result<usize, String> {
         let (init, mut up, mut down) = relay_init([0xdd; 4], dc);
-        ws.send(&init).await.map_err(|e| format!("init {}", e.compact()))?;
+        ws.send(&init)
+            .await
+            .map_err(|e| format!("init {}", e.compact()))?;
         let (mut request, nonce) = request_pq();
         up.xor(&mut request);
-        ws.send(&request).await.map_err(|e| format!("send {}", e.compact()))?;
+        ws.send(&request)
+            .await
+            .map_err(|e| format!("send {}", e.compact()))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let reply = read_full_intermediate_frame_ws(&ws, &mut down, deadline).await?;
         if !reply_is_res_pq_padded(&reply, &nonce) {
@@ -3340,23 +4151,32 @@ mod route_policy_tests {
     #[ignore = "requires public Cloudflare fallback connectivity"]
     async fn cloudflare_wss_probe() {
         init_logging(true);
-        let domains = std::env::var("TGWS_CF_PROBE_DOMAIN").ok()
+        let domains = std::env::var("TGWS_CF_PROBE_DOMAIN")
+            .ok()
             .map(|domain| configured_user_domains(&domain))
             .unwrap_or_else(default_cfproxy_domains);
         let mut successes = 0;
         for (index, base_domain) in domains.iter().take(2).enumerate() {
             let host = format!("kws2.{base_domain}");
-            let result = trace::SESSION.scope(trace::Session::new(1, index as u64 + 1), async {
-                trace::set_route(Route::CfWss);
-                tokio::time::timeout(Duration::from_secs(20), async {
-                    let ws = cf_connect_domain(&host, WS_PATH, true).await.map_err(|error| error.compact())?;
-                    wss_req_pq(ws, 2).await
-                }).await
-            }).await;
+            let result = trace::SESSION
+                .scope(trace::Session::new(1, index as u64 + 1), async {
+                    trace::set_route(Route::CfWss);
+                    tokio::time::timeout(Duration::from_secs(20), async {
+                        let ws = cf_connect_domain(&host, WS_PATH, true)
+                            .await
+                            .map_err(|error| error.compact())?;
+                        wss_req_pq(ws, 2).await
+                    })
+                    .await
+                })
+                .await;
             println!("cloudflare_wss candidate={index} result={result:?}");
             successes += usize::from(matches!(result, Ok(Ok(_))));
         }
-        assert_ne!(successes, 0, "no Cloudflare fallback returned a nonce-matched resPQ");
+        assert_ne!(
+            successes, 0,
+            "no Cloudflare fallback returned a nonce-matched resPQ"
+        );
     }
 
     #[tokio::test]
@@ -3373,24 +4193,34 @@ mod route_policy_tests {
             for dc in [2i16, 203i16] {
                 let host = format!("kws{dc}.{base_domain}");
                 let result = trace::SESSION
-                    .scope(trace::Session::new(203, (index * 2 + usize::from(dc == 203) + 1) as u64), async {
-                        trace::set_route(Route::CfWss);
-                        tokio::time::timeout(Duration::from_secs(16), async {
-                            let ws = cf_connect_domain(&host, WS_PATH, true)
-                                .await
-                                .map_err(|error| error.compact())?;
-                            let (init, mut up, mut down) = relay_init([0xdd; 4], dc);
-                            ws.send(&init).await.map_err(|e| format!("init {}", e.compact()))?;
-                            let (mut request, nonce) = request_pq();
-                            up.xor(&mut request);
-                            ws.send(&request).await.map_err(|e| format!("send {}", e.compact()))?;
-                            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                            let reply = read_full_intermediate_frame_ws(&ws, &mut down, deadline).await?;
-                            parse_res_pq_fingerprints(&reply, &nonce, true)
-                                .ok_or_else(|| format!("invalid_resPQ bytes={}", reply.len()))
-                        })
-                        .await
-                    })
+                    .scope(
+                        trace::Session::new(203, (index * 2 + usize::from(dc == 203) + 1) as u64),
+                        async {
+                            trace::set_route(Route::CfWss);
+                            tokio::time::timeout(Duration::from_secs(16), async {
+                                let ws = cf_connect_domain(&host, WS_PATH, true)
+                                    .await
+                                    .map_err(|error| error.compact())?;
+                                let (init, mut up, mut down) = relay_init([0xdd; 4], dc);
+                                ws.send(&init)
+                                    .await
+                                    .map_err(|e| format!("init {}", e.compact()))?;
+                                let (mut request, nonce) = request_pq();
+                                up.xor(&mut request);
+                                ws.send(&request)
+                                    .await
+                                    .map_err(|e| format!("send {}", e.compact()))?;
+                                let deadline =
+                                    tokio::time::Instant::now() + Duration::from_secs(10);
+                                let reply =
+                                    read_full_intermediate_frame_ws(&ws, &mut down, deadline)
+                                        .await?;
+                                parse_res_pq_fingerprints(&reply, &nonce, true)
+                                    .ok_or_else(|| format!("invalid_resPQ bytes={}", reply.len()))
+                            })
+                            .await
+                        },
+                    )
                     .await;
                 println!("cf_sni_split candidate={index} dc={dc} result={result:?}");
                 if let Ok(Ok(fps)) = result {
@@ -3403,7 +4233,8 @@ mod route_policy_tests {
             }
         }
         let dc2 = dc2_fps.expect("DC 2 via CF base-domain SNI did not return validated resPQ");
-        let dc203 = dc203_fps.expect("CDN DC 203 via CF base-domain SNI did not return validated resPQ");
+        let dc203 =
+            dc203_fps.expect("CDN DC 203 via CF base-domain SNI did not return validated resPQ");
         assert_ne!(
             dc2, dc203,
             "CDN DC 203 must return CDN RSA fingerprints distinct from DC 2 master fingerprints"
@@ -3414,7 +4245,8 @@ mod route_policy_tests {
     #[ignore = "compares public Cloudflare TLS and MTProto on the device under test"]
     async fn cloudflare_client_hello_comparison() {
         init_logging(true);
-        let domains = std::env::var("TGWS_CF_PROBE_DOMAIN").ok()
+        let domains = std::env::var("TGWS_CF_PROBE_DOMAIN")
+            .ok()
             .map(|domain| configured_user_domains(&domain))
             .unwrap_or_else(default_cfproxy_domains);
         let mut cases = tokio::task::JoinSet::new();
@@ -3422,28 +4254,45 @@ mod route_policy_tests {
             for dc in [2i16, -4] {
                 let host = format!("kws{}.{domain}", dc.abs());
                 cases.spawn(async move {
-                    let lookup = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((&*host, 443))).await;
+                    let lookup = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::lookup_host((&*host, 443)),
+                    )
+                    .await;
                     let Ok(Ok(mut addresses)) = lookup else {
                         println!("AB domain={index} dc={dc} step=dns failed");
                         return false;
                     };
-                    let Some(address) = addresses.find(|address| public_fallback_ip(address.ip())) else {
+                    let Some(address) = addresses.find(|address| public_fallback_ip(address.ip()))
+                    else {
                         println!("AB domain={index} dc={dc} step=dns no_public_address");
                         return false;
                     };
                     let ip = address.ip().to_string();
                     let mut replied = false;
                     use crate::ws::WsDialProfile::{SplitClientHello, Standard, Tls12};
-                    for (profile_index, profile) in [Standard, SplitClientHello, Tls12].into_iter().enumerate() {
+                    for (profile_index, profile) in
+                        [Standard, SplitClientHello, Tls12].into_iter().enumerate()
+                    {
                         let trial = index * 6 + usize::from(dc < 0) * 3 + profile_index + 1;
-                        let result = trace::SESSION.scope(trace::Session::new(2, trial as u64), async {
-                            trace::set_route(Route::CfWss);
-                            tokio::time::timeout(Duration::from_secs(16), async {
-                                let ws = crate::ws::ws_connect_profile(&ip, &host, WS_PATH, CFPROXY_DIAL_PHASE_TIMEOUT, profile)
-                                    .await.map_err(|error| error.compact())?;
-                                wss_req_pq(ws, dc).await
-                            }).await
-                        }).await;
+                        let result = trace::SESSION
+                            .scope(trace::Session::new(2, trial as u64), async {
+                                trace::set_route(Route::CfWss);
+                                tokio::time::timeout(Duration::from_secs(16), async {
+                                    let ws = crate::ws::ws_connect_profile(
+                                        &ip,
+                                        &host,
+                                        WS_PATH,
+                                        CFPROXY_DIAL_PHASE_TIMEOUT,
+                                        profile,
+                                    )
+                                    .await
+                                    .map_err(|error| error.compact())?;
+                                    wss_req_pq(ws, dc).await
+                                })
+                                .await
+                            })
+                            .await;
                         replied |= matches!(result, Ok(Ok(_)));
                         println!("AB domain={index} dc={dc} profile={profile:?} result={result:?}");
                     }
@@ -3473,16 +4322,23 @@ mod route_policy_tests {
         let mut successes = 0;
         for (i, (dc, host)) in candidates.into_iter().enumerate() {
             let started = std::time::Instant::now();
-            let result = trace::SESSION.scope(trace::Session::new(1, (i + 1) as u64), async {
-                trace::set_route(Route::DirectWss);
-                public_wss_response(dc, "", host).await
-            }).await;
-            println!("named_wss signed_dc={dc} host={host} elapsed_ms={} result={result:?}",
-                started.elapsed().as_millis());
+            let result = trace::SESSION
+                .scope(trace::Session::new(1, (i + 1) as u64), async {
+                    trace::set_route(Route::DirectWss);
+                    public_wss_response(dc, "", host).await
+                })
+                .await;
+            println!(
+                "named_wss signed_dc={dc} host={host} elapsed_ms={} result={result:?}",
+                started.elapsed().as_millis()
+            );
             successes += usize::from(matches!(result, Ok(Ok(_))));
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
-        assert!(successes != 0, "no named endpoint returned a validated resPQ");
+        assert!(
+            successes != 0,
+            "no named endpoint returned a validated resPQ"
+        );
     }
 
     // Run explicitly on each network under test. Uses an unauthenticated
@@ -3491,13 +4347,27 @@ mod route_policy_tests {
     #[ignore = "requires network access to Telegram public WebSocket endpoints"]
     async fn telegram_wss_probe() {
         init_logging(true);
-        let cases = [(1, "", false), (2, "149.154.167.220", false), (2, "149.154.167.220", true),
-            (-2, "149.154.167.220", true), (-2, "149.154.167.220", false),
-            (4, "149.154.167.220", false), (4, "149.154.167.220", true), (-4, "149.154.167.220", true),
-            (-4, "149.154.167.220", false), (5, "", false), (201, "", false), (203, "", false),
-            (1, "149.154.167.220", false), (5, "149.154.167.220", false),
-            (203, "149.154.167.220", false), (203, "91.105.192.100", false)];
-        let selected_dc = std::env::var("TGWS_PROBE_DC").ok().and_then(|dc| dc.parse::<i16>().ok());
+        let cases = [
+            (1, "", false),
+            (2, "149.154.167.220", false),
+            (2, "149.154.167.220", true),
+            (-2, "149.154.167.220", true),
+            (-2, "149.154.167.220", false),
+            (4, "149.154.167.220", false),
+            (4, "149.154.167.220", true),
+            (-4, "149.154.167.220", true),
+            (-4, "149.154.167.220", false),
+            (5, "", false),
+            (201, "", false),
+            (203, "", false),
+            (1, "149.154.167.220", false),
+            (5, "149.154.167.220", false),
+            (203, "149.154.167.220", false),
+            (203, "91.105.192.100", false),
+        ];
+        let selected_dc = std::env::var("TGWS_PROBE_DC")
+            .ok()
+            .and_then(|dc| dc.parse::<i16>().ok());
         let mut probes = tokio::task::JoinSet::new();
         for (index, (dc, ip, media_host)) in cases.into_iter().enumerate() {
             if selected_dc.is_some_and(|id| id != dc) {
@@ -3544,7 +4414,11 @@ mod route_policy_tests {
         assert!(evaluate_cf_res_pq_probe_results(Ok(()), Ok(())).is_ok());
         assert!(evaluate_cf_res_pq_probe_results(Ok(()), Err("reply_timeout".into())).is_err());
         assert!(evaluate_cf_res_pq_probe_results(Err("tls_timeout".into()), Ok(())).is_err());
-        assert!(evaluate_cf_res_pq_probe_results(Err("tls_timeout".into()), Err("tcp_error".into())).is_err());
+        assert!(evaluate_cf_res_pq_probe_results(
+            Err("tls_timeout".into()),
+            Err("tcp_error".into())
+        )
+        .is_err());
 
         // Verify full MTProto resPQ validation accepts variable valid sizes (1 and 3 fingerprints).
         let (_, nonce) = request_pq();
@@ -3609,14 +4483,19 @@ mod route_policy_tests {
     #[ignore = "external network probe: requires live Cloudflare WSS/443 and plaintext WS/80 returning MTProto resPQ"]
     async fn cf_wss443_and_plain_ws80_return_res_pq() {
         init_logging(true);
-        let domain = crate::cfproxy::default_cfproxy_domains().into_iter().next().expect("cf domain");
+        let domain = crate::cfproxy::default_cfproxy_domains()
+            .into_iter()
+            .next()
+            .expect("cf domain");
         let host = format!("kws2.{domain}");
         let mut wss443_result: Result<(), String> = Err("not_run".into());
         let mut ws80_result: Result<(), String> = Err("not_run".into());
         for (label, secure) in [("wss443", true), ("ws80", false)] {
             let started = std::time::Instant::now();
             let result = async {
-                let ws = crate::cfproxy::cf_connect_domain(&host, "/apiws", secure).await.map_err(|e| e.compact())?;
+                let ws = crate::cfproxy::cf_connect_domain(&host, "/apiws", secure)
+                    .await
+                    .map_err(|e| e.compact())?;
                 let (init, mut up, mut down) = relay_init([0xdd; 4], 2);
                 let (mut request, nonce) = request_pq();
                 up.xor(&mut request);
@@ -3629,9 +4508,13 @@ mod route_policy_tests {
                 } else {
                     Err(format!("invalid_resPQ bytes={}", reply.len()))
                 }
-            }.await;
-            println!("transport={label} port={} elapsed_ms={} result={result:?}",
-                if secure { 443 } else { 80 }, started.elapsed().as_millis());
+            }
+            .await;
+            println!(
+                "transport={label} port={} elapsed_ms={} result={result:?}",
+                if secure { 443 } else { 80 },
+                started.elapsed().as_millis()
+            );
             if secure {
                 wss443_result = result;
             } else {
@@ -3650,21 +4533,38 @@ mod route_policy_tests {
             probes.spawn(async move {
                 let started = std::time::Instant::now();
                 let result = async {
-                    let mut socket = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((ip, 443)))
-                        .await.map_err(|_| "tcp_timeout")?.map_err(|_| "tcp_error")?;
+                    let mut socket =
+                        tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((ip, 443)))
+                            .await
+                            .map_err(|_| "tcp_timeout")?
+                            .map_err(|_| "tcp_error")?;
                     tokio::time::timeout(Duration::from_secs(4), async {
                         let (init, mut up, mut down) = relay_init([0xdd; 4], dc);
                         let (mut request, nonce) = request_pq();
                         up.xor(&mut request);
-                        socket.write_all(&init).await.map_err(|_| "init_write_error")?;
-                        socket.write_all(&request).await.map_err(|_| "request_write_error")?;
+                        socket
+                            .write_all(&init)
+                            .await
+                            .map_err(|_| "init_write_error")?;
+                        socket
+                            .write_all(&request)
+                            .await
+                            .map_err(|_| "request_write_error")?;
                         let reply = read_full_intermediate_frame_tcp(&mut socket, &mut down)
                             .await
                             .map_err(|_| "reply_read_error")?;
-                        reply_is_res_pq_padded(&reply, &nonce).then_some(()).ok_or("invalid_resPQ")
-                    }).await.map_err(|_| "reply_timeout")?
-                }.await;
-                println!("raw_tcp dc={dc} elapsed_ms={} result={result:?}", started.elapsed().as_millis());
+                        reply_is_res_pq_padded(&reply, &nonce)
+                            .then_some(())
+                            .ok_or("invalid_resPQ")
+                    })
+                    .await
+                    .map_err(|_| "reply_timeout")?
+                }
+                .await;
+                println!(
+                    "raw_tcp dc={dc} elapsed_ms={} result={result:?}",
+                    started.elapsed().as_millis()
+                );
                 result.is_ok()
             });
         }
@@ -3672,7 +4572,10 @@ mod route_policy_tests {
         while let Some(result) = probes.join_next().await {
             passed += usize::from(result.unwrap());
         }
-        assert!(passed != 0, "no raw TCP destination returned a validated resPQ");
+        assert!(
+            passed != 0,
+            "no raw TCP destination returned a validated resPQ"
+        );
     }
 
     #[tokio::test]
@@ -3686,7 +4589,16 @@ mod route_policy_tests {
         let (mut client, proxy) = duplex(32);
         let (read, write) = tokio::io::split(proxy);
         let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
-        let relay = bridge_tcp(read, write, remote.unwrap(), cipher(), cipher(), cipher(), cipher(), CancellationToken::new());
+        let relay = bridge_tcp(
+            read,
+            write,
+            remote.unwrap(),
+            cipher(),
+            cipher(),
+            cipher(),
+            cipher(),
+            CancellationToken::new(),
+        );
         let exchange = async {
             client.write_all(b"request").await.unwrap();
             client.shutdown().await.unwrap();
@@ -3695,16 +4607,26 @@ mod route_policy_tests {
             assert_eq!(request, b"request");
             let response = vec![0x42; 1024 * 1024];
             let (sent, received) = tokio::join!(
-                async { upstream.write_all(&response).await?; upstream.shutdown().await },
-                async { let mut body = Vec::new(); client.read_to_end(&mut body).await?; Ok::<_, std::io::Error>(body) }
+                async {
+                    upstream.write_all(&response).await?;
+                    upstream.shutdown().await
+                },
+                async {
+                    let mut body = Vec::new();
+                    client.read_to_end(&mut body).await?;
+                    Ok::<_, std::io::Error>(body)
+                }
             );
             sent.unwrap();
             let received = received.unwrap();
             assert_eq!(received.len(), response.len());
             assert!(received == response);
         };
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(relay, exchange); })
-            .await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(relay, exchange);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -3867,17 +4789,37 @@ mod route_policy_tests {
         let (read, write) = tokio::io::split(proxy);
         let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
         let cancel = CancellationToken::new();
-        let relay = bridge_ws(read, write, ws, "test".into(), 2, true, None,
-            cipher(), cipher(), cipher(), cipher(), cancel.clone(), None, |_| {});
+        let relay = bridge_ws(
+            read,
+            write,
+            ws,
+            "test".into(),
+            2,
+            true,
+            None,
+            cipher(),
+            cipher(),
+            cipher(),
+            cipher(),
+            cancel.clone(),
+            None,
+            |_| {},
+        );
         let exchange = async {
-            upstream.write_all(&build_frame(OP_BINARY, &[0x51; 4096], false)).await.unwrap();
+            upstream
+                .write_all(&build_frame(OP_BINARY, &[0x51; 4096], false))
+                .await
+                .unwrap();
             let mut byte = [0];
             client.read_exact(&mut byte).await.unwrap();
             assert_eq!(byte, [0x51]);
             cancel.cancel();
         };
-        tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(relay, exchange); })
-            .await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(relay, exchange);
+        })
+        .await
+        .unwrap();
         let mut discarded = Vec::new();
         client.read_to_end(&mut discarded).await.unwrap();
         assert!(discarded.len() <= 16);
@@ -3908,13 +4850,20 @@ mod route_policy_tests {
 
     #[test]
     fn connect_errors_keep_timeout_tls_and_websocket_distinct() {
-        assert_eq!(super::connect_failure_class(&WsError::Timeout).as_str(), "timeout");
         assert_eq!(
-            super::connect_failure_class(&WsError::Tls(std::io::ErrorKind::InvalidData.into())).as_str(),
+            super::connect_failure_class(&WsError::Timeout).as_str(),
+            "timeout"
+        );
+        assert_eq!(
+            super::connect_failure_class(&WsError::Tls(std::io::ErrorKind::InvalidData.into()))
+                .as_str(),
             "tls"
         );
         assert_eq!(
-            super::connect_failure_class(&WsError::Upgrade(Box::new(WsError::Other("invalid headers".into())))).as_str(),
+            super::connect_failure_class(&WsError::Upgrade(Box::new(WsError::Other(
+                "invalid headers".into()
+            ))))
+            .as_str(),
             "websocket"
         );
     }
@@ -3936,9 +4885,23 @@ mod route_policy_tests {
         let (read, write) = tokio::io::split(proxy);
         let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
         let mut events = Vec::new();
-        let result = bridge_ws(read, write, ws, "probe".into(), 2, false, None,
-            cipher(), cipher(), cipher(), cipher(), CancellationToken::new(),
-            Some(Duration::from_millis(100)), |evidence| events.push(evidence)).await;
+        let result = bridge_ws(
+            read,
+            write,
+            ws,
+            "probe".into(),
+            2,
+            false,
+            None,
+            cipher(),
+            cipher(),
+            cipher(),
+            cipher(),
+            CancellationToken::new(),
+            Some(Duration::from_millis(100)),
+            |evidence| events.push(evidence),
+        )
+        .await;
         assert!(!result);
         assert_eq!(events, [Evidence::ResponseTimeout]);
     }
@@ -3957,23 +4920,38 @@ mod route_policy_tests {
         });
         let mut events = Vec::new();
         let result = bridge_ws(
-            read, write, ws, "idle".into(), 2, false, None,
-            cipher(), cipher(), cipher(), cipher(), cancel,
+            read,
+            write,
+            ws,
+            "idle".into(),
+            2,
+            false,
+            None,
+            cipher(),
+            cipher(),
+            cipher(),
+            cipher(),
+            cancel,
             Some(Duration::from_millis(60)),
             |evidence| events.push(evidence),
         )
         .await;
         assert!(!result);
-        assert!(events.is_empty(), "idle socket without client request must not record timeout: {events:?}");
+        assert!(
+            events.is_empty(),
+            "idle socket without client request must not record timeout: {events:?}"
+        );
     }
 
     #[tokio::test]
-    async fn ws_active_large_upload_extends_first_response_deadline_while_stalled_request_times_out_promptly() {
+    async fn ws_active_large_upload_extends_first_response_deadline_while_stalled_request_times_out_promptly(
+    ) {
         // 1. Active upload streaming chunks over 1.8x probe_timeout must not be
         //    killed by first_response_timeout before Telegram can reply.
         let (ws, mut peer) = crate::ws::tests::loopback_ws().await;
         let (mut client, proxy) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(proxy);
+        let write = tokio::io::BufWriter::new(write);
         let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
         let mut events = Vec::new();
         let session = trace::Session::new(2, 1);
@@ -4001,7 +4979,9 @@ mod route_policy_tests {
             reply.extend_from_slice(&[0x42u8; 36]);
             let mut peer_enc = cipher();
             peer_enc.xor(&mut reply);
-            peer.write_all(&build_frame(OP_BINARY, &reply, false)).await.unwrap();
+            peer.write_all(&build_frame(OP_BINARY, &reply, false))
+                .await
+                .unwrap();
             peer.flush().await.unwrap();
         });
 
@@ -4085,7 +5065,8 @@ mod route_policy_tests {
         );
         assert_eq!(events2, vec![Evidence::ResponseTimeout]);
         assert!(
-            WS_DATA_WRITE_TIMEOUT >= Duration::from_secs(15) && WS_WRITE_TIMEOUT < WS_DATA_WRITE_TIMEOUT,
+            WS_DATA_WRITE_TIMEOUT >= Duration::from_secs(15)
+                && WS_WRITE_TIMEOUT < WS_DATA_WRITE_TIMEOUT,
             "data upload write budget must exceed tight relay_init write timeout"
         );
     }
@@ -4107,7 +5088,9 @@ mod route_policy_tests {
         let mut peer_enc = cipher();
         peer_enc.xor(&mut frame);
         let peer_task = tokio::spawn(async move {
-            peer.write_all(&build_frame(OP_BINARY, &frame, false)).await.unwrap();
+            peer.write_all(&build_frame(OP_BINARY, &frame, false))
+                .await
+                .unwrap();
             // Deliberately keep peer open past the test deadline.
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
@@ -4168,7 +5151,9 @@ mod route_policy_tests {
         let mut peer_enc = cipher();
         peer_enc.xor(&mut frame);
         let peer_task = tokio::spawn(async move {
-            peer.write_all(&build_frame(OP_BINARY, &frame, false)).await.unwrap();
+            peer.write_all(&build_frame(OP_BINARY, &frame, false))
+                .await
+                .unwrap();
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
 
@@ -4205,6 +5190,80 @@ mod route_policy_tests {
         peer_task.abort();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn repeated_upload_writes_cannot_extend_the_hard_response_deadline() {
+        let (sent, received) = tokio::sync::watch::channel(false);
+        let timeout = Duration::from_secs(10);
+        let wait = super::wait_for_first_response_timeout(received, Some(timeout));
+        tokio::pin!(wait);
+        sent.send(true).unwrap();
+        for _ in 0..5 {
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            tokio::time::advance(Duration::from_secs(6)).await;
+            sent.send(true).unwrap();
+        }
+        // The sender is still live and there is a progress notification pending.
+        assert!(futures_util::poll!(&mut wait).is_ready());
+    }
+
+    #[tokio::test]
+    async fn tcp_upload_in_progress_receives_reply_after_first_response_interval() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (remote, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (mut upstream, _) = accepted.unwrap();
+        let (mut client, proxy) = tokio::io::duplex(128);
+        let (read, write) = tokio::io::split(proxy);
+        let write = tokio::io::BufWriter::new(write);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let mut events = Vec::new();
+        let relay = trace::SESSION.scope(trace::Session::new(2, 1), async {
+            trace::set_protocol(PROTO_INTERMEDIATE_INT);
+            bridge_tcp_observed(
+                read,
+                write,
+                remote.unwrap(),
+                cipher(),
+                cipher(),
+                cipher(),
+                cipher(),
+                CancellationToken::new(),
+                Some(Duration::from_secs(10)),
+                |evidence| events.push(evidence),
+            )
+            .await
+        });
+
+        let exchange = async {
+            for _ in 0..2 {
+                client.write_all(b"upload").await?;
+                let mut part = [0; 6];
+                upstream.read_exact(&mut part).await?;
+                assert_eq!(&part, b"upload");
+                // Advance only after upstream received each write. Leave the clock
+                // running for real loopback I/O so Tokio cannot auto-skip a deadline.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(6)).await;
+                tokio::time::resume();
+            }
+            let mut reply = [0x42; 40];
+            reply[..4].copy_from_slice(&36u32.to_le_bytes());
+            cipher().xor(&mut reply);
+            upstream.write_all(&reply).await?;
+            upstream.shutdown().await?;
+            let mut received = [0; 40];
+            client.read_exact(&mut received).await?;
+            assert_eq!(received, reply);
+            client.shutdown().await
+        };
+        let ((), transfer) = tokio::join!(relay, exchange);
+        assert!(
+            transfer.is_ok(),
+            "upload reply lost: {transfer:?}, evidence={events:?}"
+        );
+        assert_eq!(events, [Evidence::ProtocolResponse]);
+    }
+
     #[tokio::test]
     async fn tcp_silent_upstream_after_request_records_response_timeout() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -4224,8 +5283,13 @@ mod route_policy_tests {
         tokio::time::timeout(
             Duration::from_secs(2),
             bridge_tcp_observed(
-                read, write, remote,
-                cipher(), cipher(), cipher(), cipher(),
+                read,
+                write,
+                remote,
+                cipher(),
+                cipher(),
+                cipher(),
+                cipher(),
                 CancellationToken::new(),
                 Some(Duration::from_millis(100)),
                 |evidence| events.push(evidence),
@@ -4255,8 +5319,13 @@ mod route_policy_tests {
         tokio::time::timeout(
             Duration::from_secs(2),
             bridge_tcp_observed(
-                read, write, remote,
-                cipher(), cipher(), cipher(), cipher(),
+                read,
+                write,
+                remote,
+                cipher(),
+                cipher(),
+                cipher(),
+                cipher(),
                 CancellationToken::new(),
                 Some(Duration::from_secs(5)),
                 |evidence| events.push(evidence),
@@ -4296,8 +5365,13 @@ mod route_policy_tests {
                 tokio::time::timeout(
                     Duration::from_secs(2),
                     bridge_tcp_observed(
-                        read, write, remote,
-                        cipher(), cipher(), cipher(), cipher(),
+                        read,
+                        write,
+                        remote,
+                        cipher(),
+                        cipher(),
+                        cipher(),
+                        cipher(),
                         CancellationToken::new(),
                         Some(Duration::from_secs(2)),
                         |evidence| events.push(evidence),
@@ -4308,7 +5382,8 @@ mod route_policy_tests {
             })
             .await;
         assert!(
-            !events.contains(&Evidence::ProtocolResponse) && !events.contains(&Evidence::PeerFailure),
+            !events.contains(&Evidence::ProtocolResponse)
+                && !events.contains(&Evidence::PeerFailure),
             "client write failure must not emit ProtocolResponse or PeerFailure: {events:?}"
         );
     }
@@ -4331,7 +5406,11 @@ mod route_policy_tests {
             // Simulate Telegram kws2: never expect OP_PING; first frame must be OP_BINARY relay_init.
             let mut hdr = [0u8; 2];
             healthy_peer.read_exact(&mut hdr).await.unwrap();
-            assert_eq!(hdr[0] & 0x0F, OP_BINARY, "pooled socket must not receive pre-init OP_PING");
+            assert_eq!(
+                hdr[0] & 0x0F,
+                OP_BINARY,
+                "pooled socket must not receive pre-init OP_PING"
+            );
             let len = (hdr[1] & 0x7F) as usize;
             let mut mask = [0u8; 4];
             healthy_peer.read_exact(&mut mask).await.unwrap();
@@ -4347,9 +5426,18 @@ mod route_policy_tests {
         let state = pool.get_slot(slot).await;
         {
             let mut q = state.queue.lock().await;
-            q.push_back(PoolEntry { ws: stale_ws, created: now_monotonic() });
-            q.push_back(PoolEntry { ws: closing_ws, created: now_monotonic() });
-            q.push_back(PoolEntry { ws: healthy_ws, created: now_monotonic() });
+            q.push_back(PoolEntry {
+                ws: stale_ws,
+                created: now_monotonic(),
+            });
+            q.push_back(PoolEntry {
+                ws: closing_ws,
+                created: now_monotonic(),
+            });
+            q.push_back(PoolEntry {
+                ws: healthy_ws,
+                created: now_monotonic(),
+            });
         }
 
         let got = pool
@@ -4358,6 +5446,22 @@ mod route_policy_tests {
             .expect("pool checkout must skip stale sockets and return live entry");
         got.send(b"mtproto-init").await.unwrap();
         assert_eq!(server_task.await.unwrap(), b"mtproto-init");
+    }
+
+    #[tokio::test]
+    async fn adaptive_strict_never_checks_out_plain_socket_from_warm_pool() {
+        let pool = Arc::new(WsPool::new(CancellationToken::new()));
+        let _mode = crate::config::TestRouteMode::new(RouteMode::Automatic);
+        let (ws, _peer) = crate::ws::tests::loopback_ws().await;
+        assert!(!ws.secure);
+        let state = pool.get_slot(DcSlot { dc: 2, is_media: 1 }).await;
+        state.queue.lock().await.push_back(PoolEntry {
+            ws,
+            created: now_monotonic(),
+        });
+        let _strict = crate::config::TestRouteMode::new(RouteMode::TlsOnly);
+        assert!(pool.get(2, true, Some("loopback")).await.is_none());
+        assert!(state.queue.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -4372,8 +5476,14 @@ mod route_policy_tests {
         let state = pool.get_slot(slot).await;
         {
             let mut q = state.queue.lock().await;
-            q.push_back(PoolEntry { ws: old_ws, created: now_monotonic() });
-            q.push_back(PoolEntry { ws: cur_ws, created: now_monotonic() });
+            q.push_back(PoolEntry {
+                ws: old_ws,
+                created: now_monotonic(),
+            });
+            q.push_back(PoolEntry {
+                ws: cur_ws,
+                created: now_monotonic(),
+            });
         }
 
         pool.evict_stale_epoch(current_epoch).await;
@@ -4398,8 +5508,14 @@ mod route_policy_tests {
         let state = pool.get_slot(slot).await;
         {
             let mut q = state.queue.lock().await;
-            q.push_back(PoolEntry { ws: older_ws, created: now_monotonic() });
-            q.push_back(PoolEntry { ws: cur_ws, created: now_monotonic() });
+            q.push_back(PoolEntry {
+                ws: older_ws,
+                created: now_monotonic(),
+            });
+            q.push_back(PoolEntry {
+                ws: cur_ws,
+                created: now_monotonic(),
+            });
         }
         {
             let mut failures = pool.refill_failures.lock().await;
@@ -4447,12 +5563,19 @@ mod route_policy_tests {
         let (mut new_ws, _new_peer) = crate::ws::tests::loopback_ws().await;
         new_ws.network = epoch_n_plus_1;
         let mut q = lock_guard;
-        q.push_back(PoolEntry { ws: new_ws, created: now_monotonic() });
+        q.push_back(PoolEntry {
+            ws: new_ws,
+            created: now_monotonic(),
+        });
         drop(q);
 
         evict_task.await.unwrap();
         let q = state.queue.lock().await;
-        assert_eq!(q.len(), 1, "epoch N sweep waiting on lock must not delete epoch N+1 socket");
+        assert_eq!(
+            q.len(),
+            1,
+            "epoch N sweep waiting on lock must not delete epoch N+1 socket"
+        );
         assert_eq!(q[0].ws.network, epoch_n_plus_1);
     }
 
@@ -4478,9 +5601,18 @@ mod route_policy_tests {
         let state = pool.get_slot(slot).await;
         {
             let mut q = state.queue.lock().await;
-            q.push_back(PoolEntry { ws: ws1, created: now_monotonic() });
-            q.push_back(PoolEntry { ws: ws2, created: now_monotonic() });
-            q.push_back(PoolEntry { ws: ws3, created: now_monotonic() });
+            q.push_back(PoolEntry {
+                ws: ws1,
+                created: now_monotonic(),
+            });
+            q.push_back(PoolEntry {
+                ws: ws2,
+                created: now_monotonic(),
+            });
+            q.push_back(PoolEntry {
+                ws: ws3,
+                created: now_monotonic(),
+            });
         }
 
         let started = std::time::Instant::now();
@@ -4496,11 +5628,17 @@ mod route_policy_tests {
         live_ws.network = current_epoch;
         {
             let mut q = state.queue.lock().await;
-            q.push_back(PoolEntry { ws: live_ws, created: now_monotonic() });
+            q.push_back(PoolEntry {
+                ws: live_ws,
+                created: now_monotonic(),
+            });
         }
         let started = std::time::Instant::now();
         let hit = pool.get(2, true, Some("loopback")).await;
-        assert!(hit.is_some(), "healthy silent peer waiting for relay_init must hit pool");
+        assert!(
+            hit.is_some(),
+            "healthy silent peer waiting for relay_init must hit pool"
+        );
         assert!(
             started.elapsed() <= Duration::from_millis(250),
             "healthy pool hit must complete promptly: {:?}",
@@ -4515,7 +5653,9 @@ mod route_policy_tests {
         let prev_plain = crate::config::CFPROXY_PLAIN_WS80.swap(true, Ordering::Relaxed);
         let prev_cf = crate::config::CFPROXY_ENABLED.swap(true, Ordering::Relaxed);
         let prev_domains = crate::balancer::BALANCER.read().get_domains_for_dc(2);
-        crate::balancer::BALANCER.write().update_domains_list(&["cf.example".into()]);
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&["cf.example".into()]);
 
         let transitions: &[(u8, trace::NetworkKind, bool)] = &[
             (1, trace::NetworkKind::Wifi, true),      // 1: Wi-Fi -> TLS/443
@@ -4531,18 +5671,34 @@ mod route_policy_tests {
         ];
 
         let mut prev_gen = trace::NetworkKind::generation(trace::network());
-        for (idx, &(raw_kind, expected_kind, expected_cf_secure)) in transitions.iter().enumerate() {
+        for (idx, &(raw_kind, expected_kind, expected_cf_secure)) in transitions.iter().enumerate()
+        {
             let epoch = trace::change_network(raw_kind, (idx as u64) + 100, true);
             let gen = trace::NetworkKind::generation(epoch);
-            assert!(gen > prev_gen, "generation must strictly increase on transition {idx}");
+            assert!(
+                gen > prev_gen,
+                "generation must strictly increase on transition {idx}"
+            );
             prev_gen = gen;
             assert_eq!(trace::NetworkKind::from_epoch(epoch), expected_kind);
 
-            let scope = Scope { epoch, dc: DcKey::new(2, false, false) };
+            let scope = Scope {
+                epoch,
+                dc: DcKey::new(2, false, false),
+            };
             let candidates = route_candidates(scope);
-            let direct = candidates.iter().filter(|c| c.kind == Route::DirectWss).collect::<Vec<_>>();
-            assert!(direct.iter().all(|c| c.secure), "DirectWss must always stay TLS/443");
-            let cf = candidates.iter().filter(|c| c.kind == Route::CfWss).collect::<Vec<_>>();
+            let direct = candidates
+                .iter()
+                .filter(|c| c.kind == Route::DirectWss)
+                .collect::<Vec<_>>();
+            assert!(
+                direct.iter().all(|c| c.secure),
+                "DirectWss must always stay TLS/443"
+            );
+            let cf = candidates
+                .iter()
+                .filter(|c| c.kind == Route::CfWss)
+                .collect::<Vec<_>>();
             assert!(!cf.is_empty(), "expected CF candidates");
             assert!(
                 cf.iter().all(|c| c.secure == expected_cf_secure),
@@ -4553,10 +5709,18 @@ mod route_policy_tests {
         // With WS/80 consent disabled, cellular must also stay TLS/443.
         crate::config::CFPROXY_PLAIN_WS80.store(false, Ordering::Relaxed);
         let cell_epoch = trace::change_network(2, 999, true);
-        let cell_candidates = route_candidates(Scope { epoch: cell_epoch, dc: DcKey::new(2, false, false) });
-        assert!(cell_candidates.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
+        let cell_candidates = route_candidates(Scope {
+            epoch: cell_epoch,
+            dc: DcKey::new(2, false, false),
+        });
+        assert!(cell_candidates
+            .iter()
+            .filter(|c| c.kind == Route::CfWss)
+            .all(|c| c.secure));
 
-        crate::balancer::BALANCER.write().update_domains_list(&prev_domains);
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&prev_domains);
         crate::config::CFPROXY_PLAIN_WS80.store(prev_plain, Ordering::Relaxed);
         crate::config::CFPROXY_ENABLED.store(prev_cf, Ordering::Relaxed);
     }
@@ -4572,7 +5736,9 @@ mod route_policy_tests {
         let prev_cf = crate::config::CFPROXY_ENABLED.swap(true, Ordering::Relaxed);
         let prev_domains = crate::balancer::BALANCER.read().get_domains_for_dc(2);
         let prev_workers = crate::config::CF_WORKER_DOMAINS.read().clone();
-        crate::balancer::BALANCER.write().update_domains_list(&["cf.example".into()]);
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&["cf.example".into()]);
         *crate::config::CF_WORKER_DOMAINS.write() = vec!["worker-a.example".into()];
 
         let wifi_epoch = trace::change_network(1, 5001, true);
@@ -4584,18 +5750,39 @@ mod route_policy_tests {
         // Mode A: H2 OFF, Wi-Fi WS/80 OFF -> baseline TLS/443 everywhere on Wi-Fi
         assert!(!crate::cf_h2::h2_media_enabled());
         for (dc, media) in [(1, false), (2, false), (2, true)] {
-            let cands = route_candidates(Scope { epoch: wifi_epoch, dc: DcKey::new(dc, media, false) });
-            assert!(cands.iter().filter(|c| c.kind == Route::DirectWss).all(|c| c.secure));
-            assert!(cands.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
-            assert!(cands.iter().filter(|c| c.kind == Route::WorkerWss).all(|c| c.secure));
+            let cands = route_candidates(Scope {
+                epoch: wifi_epoch,
+                dc: DcKey::new(dc, media, false),
+            });
+            assert!(cands
+                .iter()
+                .filter(|c| c.kind == Route::DirectWss)
+                .all(|c| c.secure));
+            assert!(cands
+                .iter()
+                .filter(|c| c.kind == Route::CfWss)
+                .all(|c| c.secure));
+            assert!(cands
+                .iter()
+                .filter(|c| c.kind == Route::WorkerWss)
+                .all(|c| c.secure));
         }
 
         // Mode B: H2 ON, Wi-Fi WS/80 OFF -> H2 enabled for media, WS/80 still OFF on Wi-Fi
         crate::cf_h2::set_h2_media_enabled(true);
         assert!(crate::cf_h2::h2_media_enabled());
-        let cands_b = route_candidates(Scope { epoch: wifi_epoch, dc: DcKey::new(2, true, false) });
-        assert!(cands_b.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
-        assert!(cands_b.iter().filter(|c| c.kind == Route::WorkerWss).all(|c| c.secure));
+        let cands_b = route_candidates(Scope {
+            epoch: wifi_epoch,
+            dc: DcKey::new(2, true, false),
+        });
+        assert!(cands_b
+            .iter()
+            .filter(|c| c.kind == Route::CfWss)
+            .all(|c| c.secure));
+        assert!(cands_b
+            .iter()
+            .filter(|c| c.kind == Route::WorkerWss)
+            .all(|c| c.secure));
 
         // Mode C: H2 OFF, Wi-Fi WS/80 ON -> CF & Worker get TLS/443 + WS/80 fallback on Wi-Fi,
         // DirectWss stays strictly TLS/443, LTE stays strictly TLS/443 when cellular WS/80 is OFF.
@@ -4603,38 +5790,520 @@ mod route_policy_tests {
         crate::config::CF_WS80_WIFI.store(true, Ordering::Relaxed);
         assert!(!crate::cf_h2::h2_media_enabled());
         for (dc, media) in [(1, false), (2, false), (2, true)] {
-            let cands = route_candidates(Scope { epoch: wifi_epoch, dc: DcKey::new(dc, media, false) });
-            assert!(cands.iter().filter(|c| c.kind == Route::DirectWss).all(|c| c.secure), "DirectWss must stay TLS/443");
+            let cands = route_candidates(Scope {
+                epoch: wifi_epoch,
+                dc: DcKey::new(dc, media, false),
+            });
+            assert!(
+                cands
+                    .iter()
+                    .filter(|c| c.kind == Route::DirectWss)
+                    .all(|c| c.secure),
+                "DirectWss must stay TLS/443"
+            );
             let cf: Vec<_> = cands.iter().filter(|c| c.kind == Route::CfWss).collect();
-            assert!(cf.iter().any(|c| c.secure) && cf.iter().any(|c| !c.secure), "Wi-Fi CF must offer TLS/443 + WS/80 fallback");
-            let workers: Vec<_> = cands.iter().filter(|c| c.kind == Route::WorkerWss).collect();
-            assert!(workers.iter().any(|c| c.secure) && workers.iter().any(|c| !c.secure), "Wi-Fi Worker must offer TLS/443 + WS/80 fallback");
+            assert!(
+                cf.iter().any(|c| c.secure) && cf.iter().any(|c| !c.secure),
+                "Wi-Fi CF must offer TLS/443 + WS/80 fallback"
+            );
+            let workers: Vec<_> = cands
+                .iter()
+                .filter(|c| c.kind == Route::WorkerWss)
+                .collect();
+            assert!(
+                workers.iter().any(|c| c.secure) && workers.iter().any(|c| !c.secure),
+                "Wi-Fi Worker must offer TLS/443 + WS/80 fallback"
+            );
         }
         // LTE with cellular WS/80 OFF must NOT inherit Wi-Fi WS/80
-        let cands_lte_off = route_candidates(Scope { epoch: lte_epoch, dc: DcKey::new(2, false, false) });
-        assert!(cands_lte_off.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
+        let cands_lte_off = route_candidates(Scope {
+            epoch: lte_epoch,
+            dc: DcKey::new(2, false, false),
+        });
+        assert!(cands_lte_off
+            .iter()
+            .filter(|c| c.kind == Route::CfWss)
+            .all(|c| c.secure));
 
         // Mode D: H2 ON, Wi-Fi WS/80 ON -> both enabled independently, H2 still requires TLS/443 + ALPN h2
         crate::cf_h2::set_h2_media_enabled(true);
         assert!(crate::cf_h2::h2_media_enabled());
-        assert_eq!(crate::cf_h2::verifying_h2_tls_config().alpn_protocols, vec![b"h2".to_vec()]);
-        let cands_d = route_candidates(Scope { epoch: wifi_epoch_2, dc: DcKey::new(2, true, false) });
-        assert!(cands_d.iter().filter(|c| c.kind == Route::DirectWss).all(|c| c.secure));
-        assert!(cands_d.iter().filter(|c| c.kind == Route::CfWss).any(|c| !c.secure));
+        assert_eq!(
+            crate::cf_h2::verifying_h2_tls_config().alpn_protocols,
+            vec![b"h2".to_vec()]
+        );
+        let cands_d = route_candidates(Scope {
+            epoch: wifi_epoch_2,
+            dc: DcKey::new(2, true, false),
+        });
+        assert!(cands_d
+            .iter()
+            .filter(|c| c.kind == Route::DirectWss)
+            .all(|c| c.secure));
+        assert!(cands_d
+            .iter()
+            .filter(|c| c.kind == Route::CfWss)
+            .any(|c| !c.secure));
 
         // Disabling Wi-Fi WS/80 returns new sessions immediately to strict TLS/443.
         crate::config::CF_WS80_WIFI.store(false, Ordering::Relaxed);
-        let cands_after_off = route_candidates(Scope { epoch: wifi_epoch_2, dc: DcKey::new(2, false, false) });
-        assert!(cands_after_off.iter().filter(|c| c.kind == Route::CfWss).all(|c| c.secure));
-        assert!(cands_after_off.iter().filter(|c| c.kind == Route::WorkerWss).all(|c| c.secure));
+        let cands_after_off = route_candidates(Scope {
+            epoch: wifi_epoch_2,
+            dc: DcKey::new(2, false, false),
+        });
+        assert!(cands_after_off
+            .iter()
+            .filter(|c| c.kind == Route::CfWss)
+            .all(|c| c.secure));
+        assert!(cands_after_off
+            .iter()
+            .filter(|c| c.kind == Route::WorkerWss)
+            .all(|c| c.secure));
 
         // Restore global state
-        crate::balancer::BALANCER.write().update_domains_list(&prev_domains);
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&prev_domains);
         *crate::config::CF_WORKER_DOMAINS.write() = prev_workers;
         crate::config::CFPROXY_PLAIN_WS80.store(prev_cell, Ordering::Relaxed);
         crate::config::CF_WS80_WIFI.store(prev_wifi, Ordering::Relaxed);
         crate::cf_h2::CF_H2_MEDIA_ENABLED.store(prev_h2, Ordering::Relaxed);
         crate::config::CFPROXY_ENABLED.store(prev_cf, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn wifi_worker_limit_keeps_recovered_host_and_allows_background_rotation() {
+        let mut plan = vec![];
+        for secure in [true, false] {
+            for name in ["a.example", "b.example", "c.example"] {
+                plan.push(Candidate::new(
+                    Route::WorkerWss,
+                    name.into(),
+                    "192.0.2.1".into(),
+                    secure,
+                ));
+            }
+        }
+        // A confirmed third Worker was promoted by routing before the limit.
+        plan[..3].rotate_right(1);
+        let background = limit_workers(&mut plan).unwrap();
+        assert_eq!(background.len(), 6);
+        assert_eq!(plan.len(), 2 * CF_ATTEMPTS_PER_SESSION);
+        assert_eq!(plan[0].host, "c.example");
+        assert_eq!(plan.iter().filter(|c| c.host == "c.example").count(), 2);
+        assert!(!plan.iter().any(|c| c.host == "b.example"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_search_reserves_plain_and_tcp_time_and_stops_at_total_deadline() {
+        let _mode = TestRouteMode::new(RouteMode::Automatic);
+        let search = RouteSearch::new();
+        let tls = Candidate::new(Route::CfWss, "kws2.test".into(), "test".into(), true);
+        let plain = Candidate {
+            secure: false,
+            ..tls.clone()
+        };
+        let tcp = Candidate {
+            kind: Route::Tcp,
+            ..plain.clone()
+        };
+        let wait = |budget| limited_dial::<_, ()>(budget, std::future::pending());
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            wait(search.allowance(&tls, std::slice::from_ref(&plain))).await,
+            Err(WsError::Timeout)
+        ));
+        assert_eq!(
+            search.allowance(&tls, std::slice::from_ref(&plain)),
+            Some(Duration::ZERO)
+        );
+        assert!(matches!(
+            wait(search.allowance(&plain, std::slice::from_ref(&tcp))).await,
+            Err(WsError::Timeout)
+        ));
+        assert!(matches!(
+            wait(search.allowance(&tcp, &[])).await,
+            Err(WsError::Timeout)
+        ));
+        assert!(search.expired());
+        assert!(start.elapsed() <= SEARCH_BUDGET + Duration::from_millis(5));
+    }
+
+    #[tokio::test]
+    async fn adaptive_strict_blocks_every_plain_route_even_with_conflicting_legacy_settings() {
+        let _mode = TestRouteMode::new(RouteMode::TlsOnly);
+        struct Restore(bool, bool, bool, bool, bool, Vec<String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DISABLE_SECURE.store(self.0, Ordering::Relaxed);
+                CFPROXY_PLAIN_WS80.store(self.1, Ordering::Relaxed);
+                CF_WS80_WIFI.store(self.2, Ordering::Relaxed);
+                TCP_FALLBACK_ENABLED.store(self.3, Ordering::Relaxed);
+                CFPROXY_ENABLED.store(self.4, Ordering::Relaxed);
+                *CF_WORKER_DOMAINS.write() = std::mem::take(&mut self.5);
+            }
+        }
+        let _restore = Restore(
+            DISABLE_SECURE.swap(true, Ordering::Relaxed),
+            CFPROXY_PLAIN_WS80.swap(true, Ordering::Relaxed),
+            CF_WS80_WIFI.swap(true, Ordering::Relaxed),
+            TCP_FALLBACK_ENABLED.swap(true, Ordering::Relaxed),
+            CFPROXY_ENABLED.swap(true, Ordering::Relaxed),
+            std::mem::replace(
+                &mut *CF_WORKER_DOMAINS.write(),
+                vec!["worker.example".into()],
+            ),
+        );
+        for epoch in [9, 18, 24, 35] {
+            for (dc, media, test) in [
+                (1, false, false),
+                (2, true, false),
+                (203, true, false),
+                (6, true, false),
+                (2, true, true),
+            ] {
+                let scope = Scope {
+                    epoch,
+                    dc: DcKey::new(dc, media, test),
+                };
+                let plan = route_candidates(scope);
+                assert!(plan.iter().all(|c| c.secure && c.kind != Route::Tcp));
+                assert!(!offers_ws_reserve(epoch));
+                assert_eq!(
+                    compatible_h2(scope, PROTO_PADDED_INTERMEDIATE_INT),
+                    media && !test && dc != 6
+                );
+                assert!(!compatible_h2(scope, 0));
+            }
+        }
+        assert!(matches!(
+            connect_tcp_candidate("127.0.0.1").await,
+            Err(WsError::Canceled)
+        ));
+        assert!(matches!(
+            ws_connect_full_opts("127.0.0.1", "test.invalid", WS_PATH, 1., None, Some(false)).await,
+            Err(WsError::Canceled)
+        ));
+        crate::SetRouteMode(1);
+        for epoch in [9, 18] {
+            let plan = route_candidates(Scope {
+                epoch,
+                dc: DcKey::new(2, false, false),
+            });
+            assert!(plan.iter().any(|c| c.kind == Route::WorkerWss && !c.secure));
+            assert!(plan.iter().any(|c| c.kind == Route::WorkerWss && c.secure));
+            assert!(plan
+                .iter()
+                .filter(|c| c.kind == Route::DirectWss)
+                .all(|c| c.secure));
+            let first_plain = plan.iter().position(|c| !c.secure).unwrap();
+            assert!(plan[first_plain..].iter().all(|c| !c.secure));
+        }
+        crate::SetRouteMode(99);
+        assert_eq!(route_mode(), RouteMode::TlsOnly);
+    }
+
+    #[tokio::test]
+    async fn adaptive_stall_only_times_out_an_incomplete_reply_not_an_idle_connection() {
+        let _mode = TestRouteMode::new(RouteMode::Automatic);
+        let (ws, mut peer) = crate::ws::tests::loopback_ws().await;
+        let (mut client, proxy) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(proxy);
+        client.write_all(&[1; 16]).await.unwrap();
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let relay = tokio::spawn(
+            trace::SESSION.scope(trace::Session::new(77, 1), async move {
+                trace::set_protocol(PROTO_INTERMEDIATE_INT);
+                let mut events = vec![];
+                let end = bridge_ws_detailed(
+                    r,
+                    w,
+                    ws,
+                    "adaptive".into(),
+                    2,
+                    true,
+                    None,
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    CancellationToken::new(),
+                    Some(Duration::from_secs(1)),
+                    |event| events.push(event),
+                )
+                .await;
+                (end, events)
+            }),
+        );
+        let mut upstream = [0; 22];
+        peer.read_exact(&mut upstream).await.unwrap();
+        let mut enc = cipher();
+        let mut part = vec![0x44; 36];
+        part[..4].copy_from_slice(&32u32.to_le_bytes());
+        for len in [36, 20] {
+            let mut data = part[..len].to_vec();
+            enc.xor(&mut data);
+            peer.write_all(&build_frame(OP_BINARY, &data, false))
+                .await
+                .unwrap();
+            client.read_exact(&mut data).await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(PARTIAL_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            tokio::task::yield_now().await;
+            if len == 36 {
+                assert!(!relay.is_finished());
+            }
+        }
+        let (summary, events) = tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.close_reason, "partial_reply_timeout");
+        assert!(events.contains(&Evidence::ProtocolResponse));
+        assert_eq!(events.last(), Some(&Evidence::ResponseTimeout));
+    }
+
+    #[tokio::test]
+    async fn wifi_ws80_long_relay_rechecks_on_complete_frames_only() {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CF_WS80_WIFI.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore(CF_WS80_WIFI.swap(true, Ordering::Relaxed));
+        trace::change_network(1, 7704, true);
+        let (ws, mut peer) = crate::ws::tests::loopback_ws().await;
+        let (mut client, proxy) = tokio::io::duplex(2048);
+        client.write_all(b"client-req-bytes").await.unwrap();
+        let (read, write) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+        let peer_task = tokio::spawn(async move {
+            let mut request = [0; 22];
+            peer.read_exact(&mut request).await.unwrap();
+            let mut cipher = cipher();
+            let mut frame = [0x55; 32];
+            frame[..4].copy_from_slice(&28u32.to_le_bytes());
+            // The first complete response arms recovery, the next is early.
+            // After 121s only the final byte completes the third envelope.
+            for (seconds, bytes) in [
+                (0, &frame[..]),
+                (60, &frame[..]),
+                (61, &frame[..31]),
+                (0, &frame[31..]),
+            ] {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                tokio::time::resume();
+                let mut payload = bytes.to_vec();
+                cipher.xor(&mut payload);
+                peer.write_all(&build_frame(OP_BINARY, &payload, false))
+                    .await
+                    .unwrap();
+                client.read_exact(&mut payload).await.unwrap();
+            }
+            peer.write_all(&build_frame(OP_CLOSE, &[], false))
+                .await
+                .unwrap();
+        });
+        let mut events = Vec::new();
+        trace::SESSION
+            .scope(trace::Session::new(301, 3), async {
+                trace::set_protocol(PROTO_INTERMEDIATE_INT);
+                bridge_ws_detailed(
+                    read,
+                    write,
+                    ws,
+                    "wifi-relay".into(),
+                    2,
+                    false,
+                    None,
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    CancellationToken::new(),
+                    Some(Duration::from_secs(2)),
+                    |ev| events.push(ev),
+                )
+                .await
+            })
+            .await;
+        peer_task.await.unwrap();
+        assert_eq!(
+            events,
+            vec![Evidence::ProtocolResponse, Evidence::ProtocolResponse]
+        );
+    }
+
+    #[tokio::test]
+    async fn wifi_tls_recovery_uses_cf_res_pq_and_cancels_stalled_work_on_handover() {
+        verify_tls_recovery(1).await;
+    }
+
+    #[tokio::test]
+    async fn adaptive_wifi_and_lte_recover_tls_and_cancel_stalled_probes() {
+        let _mode = TestRouteMode::new(RouteMode::Automatic);
+        for net in [1, 2] {
+            verify_tls_recovery(net).await;
+        }
+    }
+
+    async fn verify_tls_recovery(net: u8) {
+        let _lock = LOOPBACK_TEST_LOCK.lock().await;
+        let epoch = trace::change_network(net, 7702, true);
+        let scope = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let direct = Candidate::new(
+            Route::DirectWss,
+            "kws2.web.telegram.org".into(),
+            "127.0.0.1".into(),
+            true,
+        );
+        let cf = Candidate::new(
+            Route::CfWss,
+            "kws2.edge.example".into(),
+            "edge.example".into(),
+            true,
+        );
+        let plain = Candidate {
+            secure: false,
+            ..cf.clone()
+        };
+        let plan = [direct.clone(), cf.clone(), plain.clone()];
+        let cert =
+            rcgen::generate_simple_self_signed(vec![cf.target.clone(), cf.host.clone()]).unwrap();
+        let key = rustls_pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        struct Restore(bool, Option<(u16, Arc<rustls::ClientConfig>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CF_WS80_WIFI.store(self.0, Ordering::Relaxed);
+                *LOOPBACK_FIXTURE.lock() = self.1.take();
+            }
+        }
+        let _restore = Restore(
+            CF_WS80_WIFI.swap(true, Ordering::Relaxed),
+            LOOPBACK_FIXTURE.lock().replace((port, Arc::new(client))),
+        );
+        crate::cfproxy::seed_dns_cache_for_test(epoch, &cf.host, "127.0.0.1");
+
+        let server_task = tokio::spawn(async move {
+            // The first TLS target, Direct, still closes on ClientHello.
+            let (mut failed, _) = listener.accept().await.unwrap();
+            assert_eq!(failed.read_u8().await.unwrap(), 0x16);
+            drop(failed);
+
+            // Only the second TLS target accepts Upgrade and returns a matching resPQ.
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(tcp)
+                .await
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 4096);
+                request.push(tls.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            let key = request
+                .lines()
+                .find_map(|s| s.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let accept = expected_ws_accept(key);
+            tls.write_all(format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            let mut frame = [0; 6 + 64 + 44];
+            tls.read_exact(&mut frame).await.unwrap();
+            assert_eq!(&frame[..2], &[0x82, 0x80 | 108]);
+            let (head, data) = frame.split_at_mut(6);
+            xor_mask_in_place(data, &head[2..]);
+            let mut reversed = data[8..56].to_vec();
+            reversed.reverse();
+            new_aes_ctr(&data[8..40], &data[40..56]).xor(data);
+            let mut reply = build_valid_res_pq_frame(data[92..108].try_into().unwrap());
+            new_aes_ctr(&reversed[..32], &reversed[32..]).xor(&mut reply);
+            tls.write_all(&build_frame(OP_BINARY, &reply, false))
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            listener
+        });
+
+        let cancel = CancellationToken::new();
+        let pools = Arc::new(ProxyPools::new(cancel.clone()));
+        let mut active = RouteUse::start(&pools.routes, scope, &plain).unwrap();
+        active.observe(Evidence::ProtocolResponse, None);
+        RouteUse::start(&pools.routes, scope, &direct)
+            .unwrap()
+            .observe_connect_failure(FailureClass::Timeout, true);
+        let start = Instant::now();
+        for (tick, expected) in [(0, &direct), (120, &cf)] {
+            let at = start + Duration::from_secs(tick);
+            let candidate = pools
+                .routes
+                .lock()
+                .take_tls_probe_candidate(scope, &plan, at)
+                .unwrap();
+            assert_eq!(&candidate, expected);
+            run_background_tls_probe(pools.clone(), scope, candidate, WS_PATH, cancel.clone())
+                .await;
+        }
+        let listener = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        active.observe(Evidence::Sustained, None);
+        let mut next = plan;
+        pools
+            .routes
+            .lock()
+            .order(scope, &mut next, Instant::now(), true);
+        assert_eq!(next[0], cf);
+
+        let pending = tokio::spawn(run_background_tls_probe(
+            pools.clone(),
+            scope,
+            cf,
+            WS_PATH,
+            cancel,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            assert_eq!(tcp.read_u8().await.unwrap(), 0x16);
+            let new_epoch = trace::change_network(3 - net, 7703, true);
+            pending.await.unwrap();
+            let mut tail = Vec::new();
+            if let Err(e) = tcp.read_to_end(&mut tail).await {
+                assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+            }
+            let routes = pools.routes.lock();
+            assert_eq!(
+                routes.diagnostics(epoch, Instant::now())["cloudflare"]["inFlight"],
+                0
+            );
+            assert_eq!(
+                routes.diagnostics(new_epoch, Instant::now())["workingRoutes"],
+                0
+            );
+        })
+        .await
+        .expect("handover must drop a stalled TLS socket and its permit");
     }
 
     #[tokio::test]
@@ -4643,7 +6312,10 @@ mod route_policy_tests {
 
         let prev_wifi = crate::config::CF_WS80_WIFI.swap(true, Ordering::Relaxed);
         let wifi_epoch = trace::change_network(1, 7701, true);
-        let scope = Scope { epoch: wifi_epoch, dc: DcKey::new(2, false, false) };
+        let scope = Scope {
+            epoch: wifi_epoch,
+            dc: DcKey::new(2, false, false),
+        };
 
         // Stub 1: stalling TLS/443 listener (simulates TLS timeout on Wi-Fi).
         let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4652,7 +6324,9 @@ mod route_policy_tests {
         let tls_attempts_srv = tls_attempts.clone();
         let tls_task = tokio::spawn(async move {
             loop {
-                let Ok((_sock, _)) = tls_listener.accept().await else { break };
+                let Ok((_sock, _)) = tls_listener.accept().await else {
+                    break;
+                };
                 tls_attempts_srv.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
@@ -4664,7 +6338,9 @@ mod route_policy_tests {
         let ws80_addr = ws80_listener.local_addr().unwrap();
         let ws80_task = tokio::spawn(async move {
             for _ in 0..2 {
-                let Ok((mut stream, _)) = ws80_listener.accept().await else { break };
+                let Ok((mut stream, _)) = ws80_listener.accept().await else {
+                    break;
+                };
                 tokio::spawn(async move {
                     let mut req_buf = vec![0u8; 2048];
                     let n = stream.read(&mut req_buf).await.unwrap_or(0);
@@ -4676,7 +6352,8 @@ mod route_policy_tests {
                         .lines()
                         .find_map(|l| {
                             let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("Sec-WebSocket-Key").then(|| v.trim().to_string())
+                            k.eq_ignore_ascii_case("Sec-WebSocket-Key")
+                                .then(|| v.trim().to_string())
                         })
                         .unwrap_or_default();
                     let accept = crate::ws::expected_ws_accept(&key);
@@ -4695,7 +6372,9 @@ mod route_policy_tests {
                     let len7 = (hdr[1] & 0x7f) as usize;
                     let payload_len = if len7 == 126 {
                         let mut b = [0u8; 2];
-                        if stream.read_exact(&mut b).await.is_err() { return; }
+                        if stream.read_exact(&mut b).await.is_err() {
+                            return;
+                        }
                         u16::from_be_bytes(b) as usize
                     } else {
                         len7
@@ -4749,8 +6428,18 @@ mod route_policy_tests {
         });
 
         let routes = parking_lot::Mutex::new(crate::routing::Manager::default());
-        let tls_cand = Candidate::new(Route::CfWss, "kws2.test.example".into(), "test.example".into(), true);
-        let ws80_cand = Candidate::new(Route::CfWss, "kws2.test.example".into(), "test.example".into(), false);
+        let tls_cand = Candidate::new(
+            Route::CfWss,
+            "kws2.test.example".into(),
+            "test.example".into(),
+            true,
+        );
+        let ws80_cand = Candidate::new(
+            Route::CfWss,
+            "kws2.test.example".into(),
+            "test.example".into(),
+            false,
+        );
 
         async fn run_one_session(
             routes: &parking_lot::Mutex<crate::routing::Manager>,
@@ -4761,7 +6450,9 @@ mod route_policy_tests {
         ) -> (bool, Duration) {
             let started = Instant::now();
             let mut candidates = base_candidates.to_vec();
-            routes.lock().order(scope, &mut candidates, Instant::now(), true);
+            routes
+                .lock()
+                .order(scope, &mut candidates, Instant::now(), true);
 
             for cand in &candidates {
                 let mut ru = match RouteUse::start(routes, scope, cand) {
@@ -4770,26 +6461,20 @@ mod route_policy_tests {
                 };
                 if cand.secure {
                     // Simulate TLS handshake timeout (250ms in deterministic unit test).
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        async {
-                            if let Ok(mut s) = TcpStream::connect(tls_addr).await {
-                                let mut b = [0u8; 1];
-                                let _ = s.read(&mut b).await;
-                            }
-                        },
-                    )
+                    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                        if let Ok(mut s) = TcpStream::connect(tls_addr).await {
+                            let mut b = [0u8; 1];
+                            let _ = s.read(&mut b).await;
+                        }
+                    })
                     .await;
                     ru.observe_connect_failure(crate::routing::FailureClass::Timeout, true);
                     continue;
                 } else {
-                    let ws = crate::ws::tests::connect_plain_loopback(
-                        ws80_addr,
-                        &cand.host,
-                        "/apiws",
-                    )
-                    .await
-                    .unwrap();
+                    let ws =
+                        crate::ws::tests::connect_plain_loopback(ws80_addr, &cand.host, "/apiws")
+                            .await
+                            .unwrap();
                     ru.observe(Evidence::Reachable, ws.peer);
 
                     let mut init = [0u8; 64];
@@ -4825,7 +6510,10 @@ mod route_policy_tests {
                     let mut plain = ws.recv().await.unwrap();
                     dec.xor(&mut plain);
                     let valid = reply_is_res_pq(&plain, &nonce);
-                    assert!(valid, "WS/80 must return a complete validated MTProto resPQ");
+                    assert!(
+                        valid,
+                        "WS/80 must return a complete validated MTProto resPQ"
+                    );
                     ru.observe(Evidence::ProtocolResponse, ws.peer);
                     return (cand.secure, started.elapsed());
                 }
@@ -4835,15 +6523,28 @@ mod route_policy_tests {
 
         let base = vec![tls_cand, ws80_cand];
         // Cold connection: tries TLS/443 (times out ~250ms) -> falls back to WS/80 -> valid resPQ.
-        let (cold_secure, cold_elapsed) = run_one_session(&routes, scope, &base, tls_addr, ws80_addr).await;
+        let (cold_secure, cold_elapsed) =
+            run_one_session(&routes, scope, &base, tls_addr, ws80_addr).await;
         assert!(!cold_secure);
-        assert_eq!(tls_attempts.load(Ordering::Relaxed), 1, "cold start should attempt TLS once before WS/80");
-        assert!(cold_elapsed >= Duration::from_millis(220), "cold elapsed={cold_elapsed:?}");
+        assert_eq!(
+            tls_attempts.load(Ordering::Relaxed),
+            1,
+            "cold start should attempt TLS once before WS/80"
+        );
+        assert!(
+            cold_elapsed >= Duration::from_millis(220),
+            "cold elapsed={cold_elapsed:?}"
+        );
 
         // Warm connection: prioritizes confirmed WS/80 immediately without repeating TLS timeout.
-        let (warm_secure, warm_elapsed) = run_one_session(&routes, scope, &base, tls_addr, ws80_addr).await;
+        let (warm_secure, warm_elapsed) =
+            run_one_session(&routes, scope, &base, tls_addr, ws80_addr).await;
         assert!(!warm_secure);
-        assert_eq!(tls_attempts.load(Ordering::Relaxed), 1, "warm start must skip failing TLS/443 and go straight to WS/80");
+        assert_eq!(
+            tls_attempts.load(Ordering::Relaxed),
+            1,
+            "warm start must skip failing TLS/443 and go straight to WS/80"
+        );
         assert!(
             warm_elapsed < Duration::from_millis(150),
             "warm WS/80 should be fast without TLS timeout: warm={warm_elapsed:?}, cold={cold_elapsed:?}"
@@ -5019,14 +6720,18 @@ mod route_policy_tests {
                 .with_no_client_auth(),
         );
 
-        let chunk_payload: Vec<u8> = (0..(4 * 64 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+        let chunk_payload: Vec<u8> = (0..(4 * 64 * 1024))
+            .map(|i| ((i * 31) % 251) as u8)
+            .collect();
         let ws_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let ws_addr = ws_listener.local_addr().unwrap();
         let srv_payload = Arc::new(chunk_payload.clone());
         let srv_cfg = server_cfg.clone();
         let ws_server = tokio::spawn(async move {
             for _ in 0..8 {
-                let Ok((tcp, _)) = ws_listener.accept().await else { break };
+                let Ok((tcp, _)) = ws_listener.accept().await else {
+                    break;
+                };
                 let cfg = srv_cfg.clone();
                 let body = srv_payload.clone();
                 tokio::spawn(async move {
@@ -5046,7 +6751,10 @@ mod route_policy_tests {
                     assert!(req.contains(&format!("Host: kws203.{base_domain}\r\n")));
                     let key = req
                         .lines()
-                        .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                        .find_map(|l| {
+                            l.strip_prefix("Sec-WebSocket-Key: ")
+                                .map(|v| v.trim().to_string())
+                        })
                         .unwrap();
                     let accept = crate::ws::expected_ws_accept(&key);
                     let resp = format!(
@@ -5190,12 +6898,22 @@ mod route_policy_tests {
                 while pos + 4 <= raw.len() {
                     let len = LittleEndian::read_u32(&raw[pos..pos + 4]) as usize;
                     pos += 4;
-                    assert!(pos + len <= raw.len(), "truncated frame on stream {ordinal}");
+                    assert!(
+                        pos + len <= raw.len(),
+                        "truncated frame on stream {ordinal}"
+                    );
                     assembled.extend_from_slice(&raw[pos..pos + len]);
                     pos += len;
                 }
-                assert_eq!(assembled.len(), expected_len, "stream {ordinal} byte count mismatch");
-                assert_eq!(assembled, expected_bytes, "stream {ordinal} payload mismatch");
+                assert_eq!(
+                    assembled.len(),
+                    expected_len,
+                    "stream {ordinal} byte count mismatch"
+                );
+                assert_eq!(
+                    assembled, expected_bytes,
+                    "stream {ordinal} payload mismatch"
+                );
             });
         }
 
@@ -5204,7 +6922,10 @@ mod route_policy_tests {
             res.unwrap();
             completed += 1;
         }
-        assert_eq!(completed, 8, "all 8 parallel CDN DC 203 streams must succeed");
+        assert_eq!(
+            completed, 8,
+            "all 8 parallel CDN DC 203 streams must succeed"
+        );
         ws_server.await.unwrap();
     }
 
@@ -5332,31 +7053,57 @@ mod route_policy_tests {
             let mut valid = [0x55; 32];
             valid[..4].copy_from_slice(&28u32.to_le_bytes());
             cipher.xor(&mut valid);
-            peer.write_all(&build_frame(OP_BINARY, &valid, false)).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), early_rx).await.unwrap().unwrap();
+            peer.write_all(&build_frame(OP_BINARY, &valid, false))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), early_rx)
+                .await
+                .unwrap()
+                .unwrap();
             let mut invalid = 7u32.to_le_bytes();
             cipher.xor(&mut invalid);
-            peer.write_all(&build_frame(OP_BINARY, &invalid, false)).await.unwrap();
-            peer.write_all(&build_frame(OP_CLOSE, &[], false)).await.unwrap();
+            peer.write_all(&build_frame(OP_BINARY, &invalid, false))
+                .await
+                .unwrap();
+            peer.write_all(&build_frame(OP_CLOSE, &[], false))
+                .await
+                .unwrap();
         });
 
         let mut events = Vec::new();
         let mut early_tx = Some(early_tx);
-        trace::SESSION.scope(trace::Session::new(301, 2), async {
-            trace::set_protocol(PROTO_INTERMEDIATE_INT);
-            bridge_ws_detailed(
-                read, write, ws, "late-invalid".into(), 203, false, None,
-                cipher(), cipher(), cipher(), cipher(), CancellationToken::new(),
-                Some(Duration::from_secs(2)), |evidence| {
-                    events.push(evidence);
-                    if evidence == Evidence::ProtocolResponse {
-                        early_tx.take().unwrap().send(()).unwrap();
-                    }
-                },
-            ).await
-        }).await;
+        trace::SESSION
+            .scope(trace::Session::new(301, 2), async {
+                trace::set_protocol(PROTO_INTERMEDIATE_INT);
+                bridge_ws_detailed(
+                    read,
+                    write,
+                    ws,
+                    "late-invalid".into(),
+                    203,
+                    false,
+                    None,
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    CancellationToken::new(),
+                    Some(Duration::from_secs(2)),
+                    |evidence| {
+                        events.push(evidence);
+                        if evidence == Evidence::ProtocolResponse {
+                            early_tx.take().unwrap().send(()).unwrap();
+                        }
+                    },
+                )
+                .await
+            })
+            .await;
         peer_task.await.unwrap();
-        assert_eq!(events, vec![Evidence::ProtocolResponse, Evidence::InvalidEnvelope]);
+        assert_eq!(
+            events,
+            vec![Evidence::ProtocolResponse, Evidence::InvalidEnvelope]
+        );
     }
 
     #[tokio::test]
@@ -5583,10 +7330,13 @@ mod route_policy_tests {
                     client.write_all(&req).await.unwrap();
 
                     let mut header = [0u8; 4];
-                    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut header[..1]))
-                        .await
-                        .expect("first byte timeout")
-                        .unwrap();
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        client.read_exact(&mut header[..1]),
+                    )
+                    .await
+                    .expect("first byte timeout")
+                    .unwrap();
                     let ttfb_ms = started.elapsed().as_millis() as u64;
                     let first_record = tokio::time::timeout(Duration::from_secs(10), async {
                         client.read_exact(&mut header[1..]).await.unwrap();
@@ -5598,7 +7348,9 @@ mod route_policy_tests {
                         down_dec.xor(&mut record);
                         assert_eq!(record, expected[..record_len]);
                         record
-                    }).await.expect("first complete record timeout");
+                    })
+                    .await
+                    .expect("first complete record timeout");
                     let first_record_ms = started.elapsed().as_millis() as u64;
                     let mut raw = Vec::with_capacity(expected.len() - first_record.len() + 12);
                     tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut raw))
@@ -5649,7 +7401,9 @@ mod route_policy_tests {
         }
         drop(_restore);
         let joined = tokio::time::timeout(Duration::from_secs(3), ws_server)
-            .await.expect("load fixture peer tasks did not finish").unwrap();
+            .await
+            .expect("load fixture peer tasks did not finish")
+            .unwrap();
         let sockets = accepted.load(Ordering::Relaxed);
         assert_eq!(joined, sockets);
         println!("load_fixture upstream_sockets={sockets} upstream_tasks_joined={joined}");
@@ -5752,8 +7506,18 @@ mod route_policy_tests {
             trace::SESSION.scope(session, async {
                 trace::set_protocol(PROTO_INTERMEDIATE_INT);
                 let _ = bridge_ws_detailed(
-                    r2, w2, fresh_ws, "wifi2-recover".into(), 2, false, None,
-                    cipher(), cipher(), cipher(), cipher(), CancellationToken::new(),
+                    r2,
+                    w2,
+                    fresh_ws,
+                    "wifi2-recover".into(),
+                    2,
+                    false,
+                    None,
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    cipher(),
+                    CancellationToken::new(),
                     Some(Duration::from_secs(2)),
                     |ev| {
                         if ev == Evidence::ProtocolResponse {
@@ -5768,8 +7532,14 @@ mod route_policy_tests {
         up_task.await.unwrap();
         read_res.unwrap();
         let recover_ms = recover_started.elapsed().as_millis();
-        println!("handover_bench teardown_ms={teardown_ms} recover_ms={recover_ms} bytes={}", received.len());
-        assert!(got_proto, "fresh post-handover epoch must verify ProtocolResponse");
+        println!(
+            "handover_bench teardown_ms={teardown_ms} recover_ms={recover_ms} bytes={}",
+            received.len()
+        );
+        assert!(
+            got_proto,
+            "fresh post-handover epoch must verify ProtocolResponse"
+        );
         assert_eq!(received.len(), 36);
 
         // 4. Fault-injection check: abrupt upstream drop must terminate promptly with zero
@@ -5782,8 +7552,18 @@ mod route_policy_tests {
         let mut drop_buf = Vec::new();
         let (drop_end, _) = tokio::join!(
             bridge_ws_detailed(
-                r3, w3, drop_ws, "wifi2-drop".into(), 2, false, None,
-                cipher(), cipher(), cipher(), cipher(), CancellationToken::new(),
+                r3,
+                w3,
+                drop_ws,
+                "wifi2-drop".into(),
+                2,
+                false,
+                None,
+                cipher(),
+                cipher(),
+                cipher(),
+                cipher(),
+                CancellationToken::new(),
                 Some(Duration::from_secs(2)),
                 |ev| {
                     if ev == Evidence::ProtocolResponse {
@@ -5793,7 +7573,10 @@ mod route_policy_tests {
             ),
             c3.read_to_end(&mut drop_buf),
         );
-        assert!(!drop_proto, "abrupt upstream drop must never count as ProtocolResponse");
+        assert!(
+            !drop_proto,
+            "abrupt upstream drop must never count as ProtocolResponse"
+        );
         assert!(
             matches!(drop_end.close_reason, "upstream_eof" | "upstream_read"),
             "unexpected abrupt drop end reason: {}",
@@ -5876,9 +7659,8 @@ mod route_policy_tests {
         let pools = Arc::new(ProxyPools::new(cancel.clone()));
         let (mut client, proxy) = tokio::io::duplex(16 * 1024);
         let (p_read, p_write) = tokio::io::split(proxy);
-        let serve = tokio::spawn(trace::SESSION.scope(
-            trace::Session::new(78001, 1),
-            async move {
+        let serve = tokio::spawn(
+            trace::SESSION.scope(trace::Session::new(78001, 1), async move {
                 serve_core(
                     &pools,
                     p_read,
@@ -5888,15 +7670,19 @@ mod route_policy_tests {
                     cancel,
                 )
                 .await;
-            },
-        ));
+            }),
+        );
 
         let init = client_init(&secret, -2);
         client.write_all(&init).await.unwrap();
         // Telegram typically buffers initial MTProto request bytes right after init before timing out.
         client.write_all(&[0xABu8; 2048]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(accepts.load(Ordering::Relaxed), 1, "dial should be in flight on stalled TLS");
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "dial should be in flight on stalled TLS"
+        );
 
         // Simulate Telegram timing out and closing the local TCP socket while dial is still hung.
         let closed_at = Instant::now();
@@ -5911,15 +7697,31 @@ mod route_policy_tests {
             "abort took too long: {:?}",
             closed_at.elapsed()
         );
-        assert_eq!(accepts.load(Ordering::Relaxed), 1, "must not open any follow-up zombie upstream");
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "must not open any follow-up zombie upstream"
+        );
         let _ = epoch;
         server_task.abort();
     }
 
     #[tokio::test]
     async fn cold_cf_tls_timeout_with_wifi_ws80_opt_in_falls_back_after_single_domain_timeout() {
+        cold_fallback(1, false).await;
+    }
+
+    #[tokio::test]
+    async fn adaptive_cold_wifi_and_mobile_fail_over_to_plain_within_shared_budget() {
+        let _mode = TestRouteMode::new(RouteMode::Automatic);
+        for net in [1, 2] {
+            cold_fallback(net, false).await;
+        }
+    }
+
+    pub(crate) async fn cold_fallback(net: u8, media: bool) {
         let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
-        let epoch = trace::change_network(1, 79002, true);
+        let epoch = trace::change_network(net, 79002, true);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let tls_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5990,8 +7792,12 @@ mod route_policy_tests {
                     reply.extend_from_slice(&32u32.to_le_bytes());
                     reply.extend_from_slice(&[0x5Au8; 32]);
                     tg_enc.xor(&mut reply);
-                    sock.write_all(&build_frame(OP_BINARY, &reply, false)).await.unwrap();
-                    sock.write_all(&build_frame(OP_CLOSE, &[], false)).await.unwrap();
+                    sock.write_all(&build_frame(OP_BINARY, &reply, false))
+                        .await
+                        .unwrap();
+                    sock.write_all(&build_frame(OP_CLOSE, &[], false))
+                        .await
+                        .unwrap();
                     let _ = sock.flush().await;
                     let _ = sock.shutdown().await;
                 });
@@ -6010,24 +7816,33 @@ mod route_policy_tests {
         CFPROXY_ENABLED.store(true, Ordering::Relaxed);
         TCP_FALLBACK_ENABLED.store(false, Ordering::Relaxed);
         CF_WORKER_DOMAINS.write().clear();
-        CF_WS80_WIFI.store(true, Ordering::Relaxed);
-        let test_domains = vec![
-            "cf-a.co.uk".to_string(),
-            "cf-b.co.uk".to_string(),
-            "cf-c.co.uk".to_string(),
-        ];
-        crate::balancer::BALANCER.write().update_domains_list(&test_domains);
+        CF_WS80_WIFI.store(route_mode() == RouteMode::Manual, Ordering::Relaxed);
+        let test_domains = if media {
+            vec!["test.local".into()]
+        } else {
+            vec![
+                "cf-a.co.uk".to_string(),
+                "cf-b.co.uk".to_string(),
+                "cf-c.co.uk".to_string(),
+            ]
+        };
+        crate::balancer::BALANCER
+            .write()
+            .update_domains_list(&test_domains);
         for d in &test_domains {
             let host = format!("kws203.{d}");
             crate::cfproxy::seed_dns_cache_for_test(epoch, &host, "127.0.0.1");
             let host1 = format!("kws1.{d}");
             crate::cfproxy::seed_dns_cache_for_test(epoch, &host1, "127.0.0.1");
         }
-        *crate::ws::LOOPBACK_FIXTURE.lock() = Some((port, Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-        )));
+        *crate::ws::LOOPBACK_FIXTURE.lock() = Some((
+            port,
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(rustls::RootCertStore::empty())
+                    .with_no_client_auth(),
+            ),
+        ));
 
         struct Restore {
             dc_opt: HashMap<i32, String>,
@@ -6046,7 +7861,9 @@ mod route_policy_tests {
                 TCP_FALLBACK_ENABLED.store(self.tcp, Ordering::Relaxed);
                 *CF_WORKER_DOMAINS.write() = std::mem::take(&mut self.workers);
                 CF_WS80_WIFI.store(self.ws80_wifi, Ordering::Relaxed);
-                crate::balancer::BALANCER.write().update_domains_list(&self.domains);
+                crate::balancer::BALANCER
+                    .write()
+                    .update_domains_list(&self.domains);
             }
         }
         let _restore = Restore {
@@ -6065,9 +7882,8 @@ mod route_policy_tests {
         let started = Instant::now();
         let (mut client, proxy) = tokio::io::duplex(16 * 1024);
         let (p_read, p_write) = tokio::io::split(proxy);
-        let serve = tokio::spawn(trace::SESSION.scope(
-            trace::Session::new(79002, 1),
-            async move {
+        let serve = tokio::spawn(
+            trace::SESSION.scope(trace::Session::new(79002, 1), async move {
                 serve_core(
                     &pools,
                     p_read,
@@ -6077,10 +7893,10 @@ mod route_policy_tests {
                     cancel,
                 )
                 .await;
-            },
-        ));
+            }),
+        );
 
-        let init = client_init(&secret, 203);
+        let init = client_init(&secret, if media { -203 } else { 203 });
         let (_, mut up_enc, _) = decode_client_init(&init, &secret, false).unwrap();
         client.write_all(&init).await.unwrap();
         let mut req = Vec::with_capacity(36);
@@ -6098,6 +7914,10 @@ mod route_policy_tests {
         let elapsed = started.elapsed();
 
         assert_eq!(received.len(), 36);
+        eprintln!(
+            "cold fallback network={net} media={media} elapsed_ms={}",
+            elapsed.as_millis()
+        );
         assert_eq!(ws80_accepts.load(Ordering::Relaxed), 1);
         // Only ONE CF TLS domain (base + 1 full-SNI retry = 2 TLS accepts) should be tried
         // before advancing to the opted-in CfWs80 fallback, NOT 2 CF TLS domains (4 TLS accepts).
@@ -6129,7 +7949,13 @@ mod route_policy_tests {
         let _busy_permit = crate::dial::try_preconnect(host).expect("hold preconnect slot");
 
         pool.clone()
-            .refill(slot, state, "127.0.0.1".to_string(), vec![host.to_string()], 1)
+            .refill(
+                slot,
+                state,
+                "127.0.0.1".to_string(),
+                vec![host.to_string()],
+                1,
+            )
             .await;
 
         let failures = pool.refill_failures.lock().await;
@@ -6141,9 +7967,7 @@ mod route_policy_tests {
 
     #[test]
     fn ws_pool_reuse_max_age_covers_40s_chat_pause_under_telegram_60s_close() {
-        const _: () = assert!(
-            WS_POOL_REUSE_MAX_AGE >= 45.0 && WS_POOL_REUSE_MAX_AGE <= 55.0
-        );
+        const _: () = assert!(WS_POOL_REUSE_MAX_AGE >= 45.0 && WS_POOL_REUSE_MAX_AGE <= 55.0);
         let pause_40s = std::hint::black_box(40.0_f64);
         let telegram_idle_close_60s = std::hint::black_box(60.0_f64);
         assert!(
@@ -6153,7 +7977,8 @@ mod route_policy_tests {
     }
 
     #[tokio::test]
-    async fn ws_pool_stale_pooled_relay_init_write_failure_retries_fresh_direct_wss_without_dropping_client() {
+    async fn ws_pool_stale_pooled_relay_init_write_failure_retries_fresh_direct_wss_without_dropping_client(
+    ) {
         use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
         let _lock = crate::ws::LOOPBACK_TEST_LOCK.lock().await;
@@ -6186,21 +8011,24 @@ mod route_policy_tests {
         let fresh_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fresh_accepts_srv = Arc::clone(&fresh_accepts);
         let server_task = tokio::spawn(async move {
-            let Ok((tcp, _)) = listener.accept().await else { return };
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
             fresh_accepts_srv.fetch_add(1, Ordering::Relaxed);
-            let start = tokio_rustls::LazyConfigAcceptor::new(
-                rustls::server::Acceptor::default(),
-                tcp,
-            )
-            .await
-            .unwrap();
+            let start =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
+                    .await
+                    .unwrap();
             let mut tls = start.into_stream(server_cfg).await.unwrap();
             let mut req_buf = [0u8; 2048];
             let n = tls.read(&mut req_buf).await.unwrap();
             let req = String::from_utf8_lossy(&req_buf[..n]);
             let key = req
                 .lines()
-                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                .find_map(|l| {
+                    l.strip_prefix("Sec-WebSocket-Key: ")
+                        .map(|v| v.trim().to_string())
+                })
                 .unwrap();
             let accept = crate::ws::expected_ws_accept(&key);
             let resp = format!(
@@ -6283,18 +8111,16 @@ mod route_policy_tests {
 
         let slot = DcSlot { dc: 2, is_media: 0 };
         let state = pools.ws.get_slot(slot).await;
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(PoolEntry { ws: stale_pooled, created: now_monotonic() });
+        state.queue.lock().await.push_back(PoolEntry {
+            ws: stale_pooled,
+            created: now_monotonic(),
+        });
 
         let secret = [0x66u8; 16];
         let (mut client, proxy) = tokio::io::duplex(16 * 1024);
         let (p_read, p_write) = tokio::io::split(proxy);
-        let serve = tokio::spawn(trace::SESSION.scope(
-            trace::Session::new(79102, 1),
-            async move {
+        let serve = tokio::spawn(
+            trace::SESSION.scope(trace::Session::new(79102, 1), async move {
                 serve_core(
                     &pools,
                     p_read,
@@ -6304,8 +8130,8 @@ mod route_policy_tests {
                     cancel,
                 )
                 .await;
-            },
-        ));
+            }),
+        );
 
         let init = client_init(&secret, 2);
         let (_, mut up_enc, _) = decode_client_init(&init, &secret, false).unwrap();
@@ -6383,7 +8209,8 @@ mod route_policy_tests {
 
         // 4. Stale network epoch stops replenishing immediately.
         assert_eq!(
-            pool.should_replenish_after_rotation(slot, now, epoch + 8).await,
+            pool.should_replenish_after_rotation(slot, now, epoch + 8)
+                .await,
             None,
             "slot from prior network epoch must not replenish in new epoch"
         );
@@ -6421,20 +8248,23 @@ mod route_policy_tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
-            let Ok((tcp, _)) = listener.accept().await else { return };
-            let start = tokio_rustls::LazyConfigAcceptor::new(
-                rustls::server::Acceptor::default(),
-                tcp,
-            )
-            .await
-            .unwrap();
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let start =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
+                    .await
+                    .unwrap();
             let mut tls = start.into_stream(server_cfg).await.unwrap();
             let mut req_buf = [0u8; 2048];
             let n = tls.read(&mut req_buf).await.unwrap();
             let req = String::from_utf8_lossy(&req_buf[..n]);
             let key = req
                 .lines()
-                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                .find_map(|l| {
+                    l.strip_prefix("Sec-WebSocket-Key: ")
+                        .map(|v| v.trim().to_string())
+                })
                 .unwrap();
             let accept = crate::ws::expected_ws_accept(&key);
             let resp = format!(
@@ -6507,11 +8337,22 @@ mod route_policy_tests {
 
         let cancel = CancellationToken::new();
         let pools = Arc::new(ProxyPools::new(cancel.clone()));
-        let scope = Scope { epoch, dc: DcKey::new(2, false, false) };
-        let direct_cand = Candidate::new(Route::DirectWss, host.to_string(), "127.0.0.1".to_string(), true);
+        let scope = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let direct_cand = Candidate::new(
+            Route::DirectWss,
+            host.to_string(),
+            "127.0.0.1".to_string(),
+            true,
+        );
 
         // Put DirectWss into active Probing via a genuine RouteUse probe slot.
-        pools.routes.lock().mark_probation_for_test(scope, &direct_cand);
+        pools
+            .routes
+            .lock()
+            .mark_probation_for_test(scope, &direct_cand);
         let pools_for_probe = Arc::clone(&pools);
         let probe_cand = direct_cand.clone();
         let (probe_started_tx, probe_started_rx) = tokio::sync::oneshot::channel();
@@ -6528,9 +8369,8 @@ mod route_policy_tests {
         let secret = [0x88u8; 16];
         let (mut client, proxy) = tokio::io::duplex(16 * 1024);
         let (p_read, p_write) = tokio::io::split(proxy);
-        let serve = tokio::spawn(trace::SESSION.scope(
-            trace::Session::new(79201, 2),
-            async move {
+        let serve = tokio::spawn(
+            trace::SESSION.scope(trace::Session::new(79201, 2), async move {
                 serve_core(
                     &pools,
                     p_read,
@@ -6540,8 +8380,8 @@ mod route_policy_tests {
                     cancel,
                 )
                 .await;
-            },
-        ));
+            }),
+        );
 
         let init = client_init(&secret, 2);
         let (_, mut up_enc, _) = decode_client_init(&init, &secret, false).unwrap();
@@ -6575,9 +8415,14 @@ pub fn parse_cidr_pool(cidrs_str: &str) -> HashMap<i32, String> {
         return result;
     }
     for pair in cidrs_str.split(',') {
-        let Some((dc, ip)) = pair.split_once(':') else { continue };
+        let Some((dc, ip)) = pair.split_once(':') else {
+            continue;
+        };
         let ip = ip.trim();
-        let ip = ip.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(ip);
+        let ip = ip
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(ip);
         if let (Ok(dc), Ok(ip)) = (dc.trim().parse::<i32>(), ip.parse::<std::net::IpAddr>()) {
             result.insert(dc, ip.to_string());
         }

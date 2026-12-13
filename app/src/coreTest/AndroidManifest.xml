@@ -1,0 +1,36 @@
+<manifest xmlns:tools="http://schemas.android.com/tools" xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Calls require API 26. The manifest disables each entry point on API 21–25
+             using the false default and the sole true override in values-v26. -->
+        <activity android:name="com.amurcanov.tgwsproxy.CallGuideActivity" android:exported="false" />
+        <activity
+            android:name="com.amurcanov.tgwsproxy.ui.PersonalCallsActivity"
+            tools:targetApi="26"
+            android:enabled="@bool/turn_probe_available"
+            android:exported="false"
+            android:theme="@style/Theme.TGWSPROXY.Calls"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name="dev.wendercurent.tgws.turndiag.TurnProbeActivity"
+            tools:targetApi="26"
+            android:enabled="@bool/turn_probe_available"
+            android:exported="false" />
+        <activity
+            android:name="dev.wendercurent.tgws.turndiag.CallTrialActivity"
+            tools:targetApi="26"
+            android:enabled="@bool/turn_probe_available"
+            android:exported="false" />
+        <service
+            android:name="dev.wendercurent.tgws.turndiag.CallRouteService"
+            tools:targetApi="26"
+            android:enabled="@bool/turn_probe_available"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled Telegram call profiles for selected IPv4 UDP routes" />
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,12 @@
+<resources>
+    <string name="route_mode">Connection mode</string>
+    <string name="route_auto">Automatic</string>
+    <string name="route_auto_desc">TLS first. If the connection is unstable, a fallback without outer TLS, including WS/80, is allowed. MTProto stays encrypted.</string>
+    <string name="route_tls_only">TLS only</string>
+    <string name="route_tls_desc">Only connections with a verified certificate and server name. No WS/80 or plain TCP.</string>
+    <string name="route_manual">Manual</string>
+    <string name="route_manual_desc">Individual Cloudflare, WS/80, HTTP/2 and server options. Plain TCP fallback is available.</string>
+    <string name="route_stop_to_change">Stop the main proxy to change mode.</string>
+    <string name="local_address_label">Local address</string>
+    <string name="autostart_details">After the first unlock. Only the main proxy.</string>
+</resources>

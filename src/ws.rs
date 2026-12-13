@@ -1,6 +1,5 @@
 use crate::config::*;
 use crate::crypto::xor_mask_in_place;
-use crate::{ldebug};
 use base64::Engine;
 use byteorder::{BigEndian, ByteOrder};
 use rand::RngCore;
@@ -52,9 +51,11 @@ static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| Arc::new(verified_tls_
 #[cfg(test)]
 static TLS_CONFIG_12: Lazy<Arc<ClientConfig>> = Lazy::new(|| {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Arc::new(ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    Arc::new(
+        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
 });
 
 #[derive(Clone, Copy, Debug)]
@@ -332,7 +333,8 @@ impl RawWebSocket {
                 write_all_match(writer, &frame).await?;
             }
             flush_match(writer).await
-        }).await
+        })
+        .await
     }
 
     pub async fn send_ping(&self) -> Result<(), WsError> {
@@ -375,7 +377,8 @@ impl RawWebSocket {
         self.write_with_timeout(timeout, async |writer| {
             write_all_match(writer, frame).await?;
             flush_match(writer).await
-        }).await
+        })
+        .await
     }
 
     async fn write_with_timeout(
@@ -386,7 +389,8 @@ impl RawWebSocket {
         let result = tokio::time::timeout(timeout, async {
             let mut writer = self.writer.lock().await;
             write(&mut writer).await
-        }).await;
+        })
+        .await;
         match result {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
@@ -451,7 +455,9 @@ impl RawWebSocket {
                 OP_BINARY => {
                     let mut fragment = self.frag.lock().await;
                     if fragment.is_some() {
-                        return Err(WsError::Other("new WS message before final continuation".into()));
+                        return Err(WsError::Other(
+                            "new WS message before final continuation".into(),
+                        ));
                     }
                     if fin {
                         return Ok(payload);
@@ -470,14 +476,17 @@ impl RawWebSocket {
         // Best-effort close frame + shutdown транспорта.
         let frame = build_frame(OP_CLOSE, &[], true);
         let _ = self.write_frame(&frame, WS_CONTROL_TIMEOUT).await;
-        let _ = self.write_with_timeout(WS_CONTROL_TIMEOUT, async |writer| {
-            shutdown_match(writer).await
-        }).await;
+        let _ = self
+            .write_with_timeout(WS_CONTROL_TIMEOUT, async |writer| {
+                shutdown_match(writer).await
+            })
+            .await;
     }
 
     async fn read_frame(&self) -> Result<(u8, Vec<u8>, bool), WsError> {
         let mut reader = self.reader.lock().await;
-        read_frame_match(&mut reader).await
+        let continuation = route_mode() != RouteMode::Manual && self.frag.lock().await.is_some();
+        read_frame_match(&mut reader, continuation).await
     }
 }
 
@@ -502,20 +511,53 @@ async fn shutdown_match(writer: &mut WsWriter) -> std::io::Result<()> {
     }
 }
 
-async fn read_frame_match(reader: &mut WsReader) -> Result<(u8, Vec<u8>, bool), WsError> {
+async fn read_frame_match(
+    reader: &mut WsReader,
+    continuation: bool,
+) -> Result<(u8, Vec<u8>, bool), WsError> {
     match reader {
-        WsReader::Tls(r) => read_frame_generic(r).await,
-        WsReader::Plain(r) => read_frame_generic(r).await,
+        WsReader::Tls(r) => read_frame_generic(r, continuation).await,
+        WsReader::Plain(r) => read_frame_generic(r, continuation).await,
     }
 }
 
+/// Called only after a frame starts or a continuation becomes mandatory.
+/// Time waiting for the client to consume a previous frame is excluded.
+async fn read_progress<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    mut dst: &mut [u8],
+) -> Result<(), WsError> {
+    if route_mode() == RouteMode::Manual {
+        reader.read_exact(dst).await?;
+        return Ok(());
+    }
+    while !dst.is_empty() {
+        let n = tokio::time::timeout(PARTIAL_REPLY_TIMEOUT, reader.read(dst))
+            .await
+            .map_err(|_| WsError::Timeout)??;
+        if n == 0 {
+            return Err(WsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
 // Чтение одного фрейма (generic над TLS/plain reader).
-async fn read_frame_generic<R>(reader: &mut BufReader<R>) -> Result<(u8, Vec<u8>, bool), WsError>
+async fn read_frame_generic<R>(
+    reader: &mut BufReader<R>,
+    continuation: bool,
+) -> Result<(u8, Vec<u8>, bool), WsError>
 where
     R: AsyncReadExt + Unpin,
 {
     let mut hdr = [0u8; 2];
-    reader.read_exact(&mut hdr).await?;
+    if continuation {
+        read_progress(reader, &mut hdr).await?;
+    } else {
+        reader.read_exact(&mut hdr[..1]).await?;
+        read_progress(reader, &mut hdr[1..]).await?;
+    }
 
     let fin = (hdr[0] & 0x80) != 0;
     let opcode = hdr[0] & 0x0F;
@@ -526,11 +568,11 @@ where
 
     if length == 126 {
         let mut buf = [0u8; 2];
-        reader.read_exact(&mut buf).await?;
+        read_progress(reader, &mut buf).await?;
         length = BigEndian::read_u16(&buf) as u64;
     } else if length == 127 {
         let mut buf = [0u8; 8];
-        reader.read_exact(&mut buf).await?;
+        read_progress(reader, &mut buf).await?;
         length = BigEndian::read_u64(&buf);
     }
 
@@ -539,7 +581,7 @@ where
     }
     let mut payload = vec![0u8; length as usize];
     if length > 0 {
-        reader.read_exact(&mut payload).await?;
+        read_progress(reader, &mut payload).await?;
     }
     Ok((opcode, payload, fin))
 }
@@ -714,13 +756,20 @@ where
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
     );
-    tokio::time::timeout(timeout, async {
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::time::timeout_at(deadline, async {
         write.write_all(request.as_bytes()).await?;
         write.flush().await
-    }).await.map_err(|_| WsError::Timeout)??;
+    })
+    .await
+    .map_err(|_| WsError::Timeout)??;
 
     let mut reader = BufReader::with_capacity(4096, read);
-    let (status, status_line, raw_headers) = read_http_response(&mut reader, timeout).await?;
+    let (status, status_line, raw_headers) = read_http_response(
+        &mut reader,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await?;
     if status != 101 {
         crate::trace::event("ws_upgrade", format_args!("http={status} verified=false"));
         let location = raw_headers
@@ -732,7 +781,12 @@ where
             .into_iter()
             .map(|(k, v)| (k, v.join(", ")))
             .collect();
-        return Err(WsError::Handshake(WsHandshakeError { status_code: status, status_line, headers, location }));
+        return Err(WsError::Handshake(WsHandshakeError {
+            status_code: status,
+            status_line,
+            headers,
+            location,
+        }));
     }
 
     let matches_token = |header: &str, token: &str| {
@@ -743,9 +797,9 @@ where
                 .any(|word| word.trim().eq_ignore_ascii_case(token))
         })
     };
-    let accept_ok = raw_headers.get("sec-websocket-accept").is_some_and(|values| {
-        values.len() == 1 && values[0] == expected_ws_accept(&key)
-    });
+    let accept_ok = raw_headers
+        .get("sec-websocket-accept")
+        .is_some_and(|values| values.len() == 1 && values[0] == expected_ws_accept(&key));
     let protocol_values = raw_headers.get("sec-websocket-protocol");
     let protocol_ok = match protocol_values {
         None => true,
@@ -768,12 +822,19 @@ where
         .and_then(|values| values.first())
         .map(String::as_str)
         .unwrap_or("none");
-    crate::trace::event("ws_upgrade", format_args!("http=101 verified=true protocol={protocol}"));
+    crate::trace::event(
+        "ws_upgrade",
+        format_args!("http=101 verified=true protocol={protocol}"),
+    );
     Ok(reader)
 }
 
 fn upgrade_error(error: WsError) -> WsError {
-    if matches!(error, WsError::Handshake(_)) { error } else { WsError::Upgrade(Box::new(error)) }
+    if matches!(error, WsError::Handshake(_)) {
+        error
+    } else {
+        WsError::Upgrade(Box::new(error))
+    }
 }
 
 async fn handshake_tls(
@@ -783,8 +844,15 @@ async fn handshake_tls(
     path: &str,
     timeout: Duration,
 ) -> Result<RawWebSocket, WsError> {
-    let reader = upgrade(read, &mut write, host, path, timeout).await.map_err(upgrade_error)?;
-    Ok(RawWebSocket::new(WsReader::Tls(reader), WsWriter::Tls(write), host, true))
+    let reader = upgrade(read, &mut write, host, path, timeout)
+        .await
+        .map_err(upgrade_error)?;
+    Ok(RawWebSocket::new(
+        WsReader::Tls(reader),
+        WsWriter::Tls(write),
+        host,
+        true,
+    ))
 }
 
 async fn handshake_plain(
@@ -794,8 +862,15 @@ async fn handshake_plain(
     path: &str,
     timeout: Duration,
 ) -> Result<RawWebSocket, WsError> {
-    let reader = upgrade(read, &mut write, host, path, timeout).await.map_err(upgrade_error)?;
-    Ok(RawWebSocket::new(WsReader::Plain(reader), WsWriter::Plain(write), host, false))
+    let reader = upgrade(read, &mut write, host, path, timeout)
+        .await
+        .map_err(upgrade_error)?;
+    Ok(RawWebSocket::new(
+        WsReader::Plain(reader),
+        WsWriter::Plain(write),
+        host,
+        false,
+    ))
 }
 
 async fn read_http_response<R: AsyncReadExt + Unpin>(
@@ -935,8 +1010,8 @@ pub async fn ws_connect_once_with_sni(
     .await
 }
 
-/// Reuse the initial peer for one verified full-name attempt on a base-name TLS timeout or name mismatch,
-/// returning any canonicalized peer IPs whose TCP connect failed so DoH fallback excludes them.
+/// Return canonical failed addresses for bounded DoH fallback. Certificate
+/// errors never trigger an address retry.
 pub(crate) async fn ws_connect_cf_with_failed_ips(
     dial_addr: &str,
     domain: &str,
@@ -972,7 +1047,7 @@ pub(crate) async fn ws_connect_cf_with_failed_ips(
     (result, failed_ips)
 }
 
-/// Reuse the initial peer for one verified full-name attempt on a base-name TLS timeout or name mismatch.
+/// Dial CF with bounded, strictly verified retries inside the supplied budget.
 pub(crate) async fn ws_connect_cf(
     dial_addr: &str,
     domain: &str,
@@ -1010,6 +1085,26 @@ pub(crate) async fn ws_connect_profile(
     .await
 }
 
+async fn retry_verified_tls(
+    connector: &TlsConnector,
+    peer: SocketAddr,
+    identity: &str,
+    deadline: tokio::time::Instant,
+) -> Result<TlsStream<TcpStream>, WsError> {
+    let name = ServerName::try_from(identity.to_owned())
+        .map_err(|_| WsError::Other("invalid TLS server name".into()))?;
+    crate::trace::attempt();
+    let socket = tokio::time::timeout_at(deadline, TcpStream::connect(peer))
+        .await
+        .map_err(|_| WsError::Tcp(std::io::ErrorKind::TimedOut.into()))?
+        .map_err(WsError::Tcp)?;
+    set_sock_opts(&socket);
+    tokio::time::timeout_at(deadline, connector.connect(name, socket))
+        .await
+        .map_err(|_| WsError::Tls(std::io::ErrorKind::TimedOut.into()))?
+        .map_err(WsError::Tls)
+}
+
 async fn ws_connect_once_full(
     req: DialRequest<'_>,
     mut failed_ips: Option<&mut Vec<std::net::IpAddr>>,
@@ -1023,78 +1118,128 @@ async fn ws_connect_once_full(
         secure,
         profile,
     } = req;
+    if !secure && route_mode() == RouteMode::TlsOnly {
+        return Err(WsError::Canceled);
+    }
     if dial_addr.is_empty() {
         return Err(WsError::Other("empty dial address".to_string()));
     }
     let path = if path.is_empty() { WS_PATH } else { path };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
     let network = crate::trace::network();
     crate::trace::attempt();
     let literal_ip = dial_addr.parse::<std::net::IpAddr>().is_ok();
     let target_kind = if literal_ip { "literal_ip" } else { "hostname" };
-    crate::trace::event("ws_dial", format_args!("target={target_kind} host={} sni={} secure={secure}",
-        crate::trace::allowlisted_host(domain), crate::trace::allowlisted_host(sni.unwrap_or(domain))));
+    crate::trace::event(
+        "ws_dial",
+        format_args!(
+            "target={target_kind} host={} sni={} secure={secure} port={}",
+            crate::trace::allowlisted_host(domain),
+            crate::trace::allowlisted_host(sni.unwrap_or(domain)),
+            upstream_ws_port(secure)
+        ),
+    );
     let _permit = if matches!(profile, WsDialProfile::Preconnect) {
         crate::dial::try_preconnect(domain).ok_or(WsError::Busy)?
     } else {
-        crate::dial::acquire(domain, 8).await.map_err(|_| WsError::Busy)?
+        tokio::time::timeout_at(deadline, crate::dial::acquire(domain, 8))
+            .await
+            .map_err(|_| WsError::Busy)?
+            .map_err(|_| WsError::Busy)?
     };
     #[cfg(test)]
-    let fixture = if dial_addr == "127.0.0.1" { LOOPBACK_FIXTURE.lock().clone() } else { None };
+    let fixture = if dial_addr == "127.0.0.1" {
+        LOOPBACK_FIXTURE.lock().clone()
+    } else {
+        None
+    };
     #[cfg(not(test))]
     let port = upstream_ws_port(secure);
     #[cfg(test)]
-    let port = fixture.as_ref().map_or(upstream_ws_port(secure), |(port, _)| *port);
+    let port = fixture
+        .as_ref()
+        .map_or(upstream_ws_port(secure), |(port, _)| *port);
     let target_addr = (dial_addr, port);
 
-    let addresses = match tokio::time::timeout(timeout, tokio::net::lookup_host(target_addr)).await {
-        Ok(Ok(addresses)) => addresses
-            .filter(|address| literal_ip || crate::cfproxy::public_fallback_ip(address.ip()))
-            .collect::<Vec<_>>(),
-        Ok(Err(error)) => {
-            crate::trace::event("dns", format_args!("outcome=error kind={} errno={:?}", error.kind(), error.raw_os_error()));
-            return Err(WsError::Dns(error));
-        }
-        Err(_) => {
-            crate::trace::event("dns", format_args!("outcome=timeout"));
-            return Err(WsError::Dns(std::io::ErrorKind::TimedOut.into()));
-        }
-    };
+    let addresses =
+        match tokio::time::timeout_at(deadline, tokio::net::lookup_host(target_addr)).await {
+            Ok(Ok(addresses)) => addresses
+                .filter(|address| literal_ip || crate::cfproxy::public_fallback_ip(address.ip()))
+                .collect::<Vec<_>>(),
+            Ok(Err(error)) => {
+                crate::trace::event(
+                    "dns",
+                    format_args!(
+                        "outcome=error kind={} errno={:?}",
+                        error.kind(),
+                        error.raw_os_error()
+                    ),
+                );
+                return Err(WsError::Dns(error));
+            }
+            Err(_) => {
+                crate::trace::event("dns", format_args!("outcome=timeout"));
+                return Err(WsError::Dns(std::io::ErrorKind::TimedOut.into()));
+            }
+        };
+    #[cfg(test)]
+    let addresses = tests::RESOLVED_ADDRESSES
+        .try_with(Clone::clone)
+        .unwrap_or(addresses);
     if addresses.is_empty() {
         crate::trace::event("dns", format_args!("outcome=no_usable_address"));
         return Err(WsError::Dns(std::io::ErrorKind::NotFound.into()));
     }
     let ipv4 = addresses.iter().filter(|address| address.is_ipv4()).count();
-    crate::trace::event("dns", format_args!("outcome=resolved candidates={} ipv4={ipv4} ipv6={}",
-        addresses.len(), addresses.len() - ipv4));
-    let raw_conn = match tokio::time::timeout(timeout, crate::dial::connect_addresses(&addresses)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            for address in &addresses {
-                record_failed_ip(&mut failed_ips, address.ip());
+    crate::trace::event(
+        "dns",
+        format_args!(
+            "outcome=resolved candidates={} ipv4={ipv4} ipv6={}",
+            addresses.len(),
+            addresses.len() - ipv4
+        ),
+    );
+    let raw_conn =
+        match tokio::time::timeout_at(deadline, crate::dial::connect_addresses(&addresses)).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                for address in &addresses {
+                    record_failed_ip(&mut failed_ips, address.ip());
+                }
+                crate::trace::event(
+                    "tcp_connect",
+                    format_args!(
+                        "outcome=error kind={} errno={:?}",
+                        e.kind(),
+                        e.raw_os_error()
+                    ),
+                );
+                return Err(WsError::Tcp(e));
             }
-            crate::trace::event("tcp_connect", format_args!("outcome=error kind={} errno={:?}", e.kind(), e.raw_os_error()));
-            return Err(WsError::Tcp(e));
-        }
-        Err(_) => {
-            for address in &addresses {
-                record_failed_ip(&mut failed_ips, address.ip());
+            Err(_) => {
+                for address in &addresses {
+                    record_failed_ip(&mut failed_ips, address.ip());
+                }
+                crate::trace::event("tcp_connect", format_args!("outcome=timeout"));
+                return Err(WsError::Tcp(std::io::ErrorKind::TimedOut.into()));
             }
-            crate::trace::event("tcp_connect", format_args!("outcome=timeout"));
-            return Err(WsError::Tcp(std::io::ErrorKind::TimedOut.into()));
-        }
-    };
-    let peer = raw_conn.peer_addr().ok();
+        };
+    let mut peer = raw_conn.peer_addr().ok();
     let family = match peer {
         Some(std::net::SocketAddr::V4(_)) => "ipv4",
         Some(std::net::SocketAddr::V6(_)) => "ipv6",
         None => "unknown",
     };
-    crate::trace::event("tcp_connect", format_args!("outcome=connected family={family}"));
+    crate::trace::event(
+        "tcp_connect",
+        format_args!("outcome=connected family={family}"),
+    );
     set_sock_opts(&raw_conn);
 
     if !secure {
         let (read_half, write_half) = tokio::io::split(raw_conn);
-        let mut ws = match handshake_plain(read_half, write_half, domain, path, timeout).await {
+        let mut ws = match handshake_plain(read_half, write_half, domain, path, remaining()).await {
             Ok(ws) => ws,
             Err(e) => {
                 if matches!(e, WsError::Upgrade(_)) {
@@ -1129,106 +1274,163 @@ async fn ws_connect_once_full(
         TLS_CONFIG.clone()
     };
     #[cfg(test)]
-    let cfg = if matches!(profile, WsDialProfile::Tls12) { TLS_CONFIG_12.clone() } else { cfg };
+    let cfg = if matches!(profile, WsDialProfile::Tls12) {
+        TLS_CONFIG_12.clone()
+    } else {
+        cfg
+    };
     #[cfg(test)]
     let cfg = fixture.map_or(cfg, |(_, config)| config);
     let connector = TlsConnector::from(cfg);
     let sni_server = ServerName::try_from(sni_name.to_owned())
         .map_err(|_| WsError::Other("invalid TLS server name".into()))?;
 
-    let handshake_timeout = ws_handshake_timeout(timeout);
+    let alternate = peer.and_then(|selected| {
+        addresses
+            .iter()
+            .filter(|addr| addr.ip().to_canonical() != selected.ip().to_canonical())
+            .min_by_key(|addr| addr.is_ipv4() == selected.is_ipv4())
+            .copied()
+    });
+    let can_retry_name = matches!(profile, WsDialProfile::CfTlsFallback) && sni_name != domain;
+    // Keep the 3s cap. Reserve one third only when there is a concrete retry.
+    let left = remaining();
+    let handshake_timeout = if can_retry_name || alternate.is_some() {
+        ws_handshake_timeout(timeout).min(left - left / 3)
+    } else {
+        ws_handshake_timeout(timeout).min(left)
+    };
     let negotiate = async {
         #[cfg(test)]
         if matches!(profile, WsDialProfile::SplitClientHello) {
             crate::trace::event("tls_profile", format_args!("client_hello=split"));
-            return crate::tls_hello::connect_fragmented(&connector, sni_server, sni_name, raw_conn).await;
+            return crate::tls_hello::connect_fragmented(
+                &connector, sni_server, sni_name, raw_conn,
+            )
+            .await;
         }
         connector.connect(sni_server, raw_conn).await
     };
-    let initial = tokio::time::timeout(handshake_timeout, negotiate).await;
-    let mut _full_sni_flight_guard = None;
-    let retry_reason = if matches!(profile, WsDialProfile::CfTlsFallback) && sni_name != domain {
-        match &initial {
-            Err(_) => {
-                if let Some(retry_peer) = peer {
-                    if let Some(guard) = try_begin_cf_full_sni_timeout_retry(network, sni_name, retry_peer) {
-                        _full_sni_flight_guard = Some(guard);
-                        Some("tls_timeout")
-                    } else {
-                        crate::trace::event("cf_sni_retry_skipped", format_args!("reason=recent_full_tls_timeout"));
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            Ok(Err(error)) if matches!(
-                error.get_ref().and_then(|error| error.downcast_ref::<rustls::Error>()),
-                Some(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::NotValidForName
-                    | rustls::CertificateError::NotValidForNameContext { .. }
-                ))
-            ) => Some("base_name_mismatch"),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let tls_conn = if let (Some(reason), Some(retry_peer)) = (retry_reason, peer) {
-        let full_name = ServerName::try_from(domain.to_owned())
-            .map_err(|_| WsError::Other("invalid TLS server name".into()))?;
-        crate::trace::attempt();
-        crate::trace::event("cf_sni_retry", format_args!("reason={reason} same_peer=true"));
-        let deadline = tokio::time::Instant::now() + handshake_timeout.min(Duration::from_secs(2));
-        let socket = match tokio::time::timeout_at(deadline, TcpStream::connect(retry_peer)).await {
-            Ok(Ok(socket)) => socket,
-            Ok(Err(err)) => {
-                record_failed_ip(&mut failed_ips, retry_peer.ip());
-                return Err(WsError::Tcp(err));
-            }
-            Err(_) => {
-                record_failed_ip(&mut failed_ips, retry_peer.ip());
-                return Err(WsError::Tcp(std::io::ErrorKind::TimedOut.into()));
-            }
+    let mut tls = tokio::time::timeout_at(
+        deadline.min(tokio::time::Instant::now() + handshake_timeout),
+        negotiate,
+    )
+    .await
+    .map_err(|_| WsError::Tls(std::io::ErrorKind::TimedOut.into()))
+    .and_then(|result| result.map_err(WsError::Tls));
+
+    let timed_out = |result: &Result<_, WsError>| matches!(result, Err(WsError::Tls(e)) if e.kind() == std::io::ErrorKind::TimedOut);
+    if let (Some(first), Some(addr)) = (peer, alternate.filter(|_| timed_out(&tls))) {
+        // TCP accepted A, but the ClientHello stalled. Drop A before trying B
+        // with the same identity. Keep time for full SNI on a CF endpoint.
+        record_failed_ip(&mut failed_ips, first.ip());
+        let next_deadline = if can_retry_name {
+            deadline - remaining() / 2
+        } else {
+            deadline
         };
-        set_sock_opts(&socket);
-        match tokio::time::timeout_at(deadline, connector.connect(full_name, socket)).await {
-            Ok(result) => result.map_err(WsError::Tls)?,
-            Err(_) => {
-                if initial.is_err() {
-                    record_cf_full_sni_timeout(network, sni_name, retry_peer);
-                }
-                return Err(WsError::Tls(std::io::ErrorKind::TimedOut.into()));
+        if next_deadline > tokio::time::Instant::now() {
+            crate::trace::event(
+                "tls_address_retry",
+                format_args!(
+                    "family={} same_sni=true",
+                    if addr.is_ipv4() { "ipv4" } else { "ipv6" }
+                ),
+            );
+            let second = retry_verified_tls(&connector, addr, sni_name, next_deadline).await;
+            if matches!(second, Err(WsError::Tcp(_))) || timed_out(&second) {
+                // Both addresses have been tried. Keep the primary TLS error
+                // for the breaker and any verified full-name retry on A.
+                record_failed_ip(&mut failed_ips, addr.ip());
+            } else {
+                peer = Some(addr);
+                tls = second;
             }
         }
-    } else {
-        match initial {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                let classified = match e.get_ref().and_then(|error| error.downcast_ref::<rustls::Error>()) {
-                    Some(rustls::Error::InvalidCertificate(_)) => "certificate_rejected",
-                    Some(_) => "tls_protocol_error",
-                    None => "io_error",
+    }
+
+    if let Some(selected) = peer {
+        let stalled = timed_out(&tls);
+        if stalled {
+            record_failed_ip(&mut failed_ips, selected.ip());
+        }
+        let name_mismatch = matches!(&tls, Err(WsError::Tls(e)) if matches!(
+            e.get_ref().and_then(|err| err.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                | rustls::CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
+        if can_retry_name && (stalled || name_mismatch) && !remaining().is_zero() {
+            let flight =
+                stalled.then(|| try_begin_cf_full_sni_timeout_retry(network, sni_name, selected));
+            if matches!(flight, Some(None)) {
+                crate::trace::event(
+                    "cf_sni_retry_skipped",
+                    format_args!("reason=recent_full_tls_timeout"),
+                );
+            } else {
+                let reason = if stalled {
+                    "tls_timeout"
+                } else {
+                    "base_name_mismatch"
                 };
-                crate::trace::event("tls", format_args!("outcome={classified} kind={} errno={:?}", e.kind(), e.raw_os_error()));
-                if e.kind() != std::io::ErrorKind::ConnectionReset {
-                    ldebug!(" ws tls fail {} via {}: {}", domain, dial_addr, e);
+                crate::trace::event(
+                    "cf_sni_retry",
+                    format_args!("reason={reason} same_peer=true"),
+                );
+                let until = deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+                let full = retry_verified_tls(&connector, selected, domain, until).await;
+                if stalled && timed_out(&full) {
+                    record_cf_full_sni_timeout(network, sni_name, selected);
                 }
-                return Err(WsError::Tls(e));
-            }
-            Err(_) => {
-                crate::trace::event("tls", format_args!("outcome=timeout"));
-                ldebug!(" ws tls fail {} via {}: timeout", domain, dial_addr);
-                return Err(WsError::Tls(std::io::ErrorKind::TimedOut.into()));
+                if matches!(full, Err(WsError::Tcp(_))) {
+                    record_failed_ip(&mut failed_ips, selected.ip());
+                }
+                // Do not turn a failed third handshake into a fresh IP search.
+                if !stalled || !matches!(full, Err(WsError::Tcp(_))) {
+                    tls = full;
+                }
             }
         }
-    };
+    }
+    let tls_conn = tls.inspect_err(|error| {
+        if let WsError::Tls(e) = error {
+            let outcome = match e
+                .get_ref()
+                .and_then(|err| err.downcast_ref::<rustls::Error>())
+            {
+                Some(rustls::Error::InvalidCertificate(_)) => "certificate_rejected",
+                Some(_) => "tls_protocol_error",
+                None if e.kind() == std::io::ErrorKind::TimedOut => "timeout",
+                None => "io_error",
+            };
+            crate::trace::event(
+                "tls",
+                format_args!(
+                    "outcome={outcome} kind={} errno={:?}",
+                    e.kind(),
+                    e.raw_os_error()
+                ),
+            );
+        }
+    })?;
 
     let tls_state = tls_conn.get_ref().1;
-    crate::trace::event("tls", format_args!("outcome=verified version={:?} alpn={}",
-        tls_state.protocol_version(), if tls_state.alpn_protocol().is_some() { "negotiated" } else { "none" }));
+    crate::trace::event(
+        "tls",
+        format_args!(
+            "outcome=verified version={:?} alpn={}",
+            tls_state.protocol_version(),
+            if tls_state.alpn_protocol().is_some() {
+                "negotiated"
+            } else {
+                "none"
+            }
+        ),
+    );
     let (read_half, write_half) = tokio::io::split(tls_conn);
-    let mut ws = match handshake_tls(read_half, write_half, domain, path, timeout).await {
+    let mut ws = match handshake_tls(read_half, write_half, domain, path, remaining()).await {
         Ok(ws) => ws,
         Err(e) => {
             if matches!(e, WsError::Upgrade(_)) {
@@ -1238,8 +1440,15 @@ async fn ws_connect_once_full(
         }
     };
     let established = crate::trace::network();
-    crate::trace::event("ws_established", format_args!("dial_epoch={} established_epoch={} peer={}",
-        network >> 3, established >> 3, crate::trace::allowlisted_peer(peer)));
+    crate::trace::event(
+        "ws_established",
+        format_args!(
+            "dial_epoch={} established_epoch={} peer={}",
+            network >> 3,
+            established >> 3,
+            crate::trace::allowlisted_peer(peer)
+        ),
+    );
     if network != established {
         return Err(WsError::NetworkChanged);
     }
@@ -1268,7 +1477,9 @@ pub async fn ws_connect_full_opts(
 ) -> Result<RawWebSocket, WsError> {
     let path = if path.is_empty() { WS_PATH } else { path };
     let attempt_timeout = ws_connect_timeout(timeout);
-    let secure = secure_opt.unwrap_or(!DISABLE_SECURE.load(Ordering::Relaxed));
+    let deadline = tokio::time::Instant::now() + attempt_timeout;
+    let network = crate::trace::network();
+    let secure = secure_opt.unwrap_or_else(secure_transport_enabled);
 
     let primary_addr = if ip.trim().is_empty() {
         domain.to_string()
@@ -1290,13 +1501,22 @@ pub async fn ws_connect_full_opts(
     )
     .await;
     if matches!(result, Err(WsError::Dns(_))) && primary_addr == domain {
-        if let Some(resolved) = crate::cfproxy::resolve_doh(domain).await {
+        if let Ok(Some(resolved)) =
+            tokio::time::timeout_at(deadline, crate::cfproxy::resolve_doh(domain)).await
+        {
+            if network != crate::trace::network() {
+                return Err(WsError::NetworkChanged);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return result;
+            }
             return ws_connect_once_full(
                 DialRequest {
                     dial_addr: &resolved,
                     domain,
                     path,
-                    timeout: attempt_timeout,
+                    timeout: left,
                     sni,
                     secure,
                     profile: WsDialProfile::Standard,
@@ -1373,37 +1593,96 @@ pub(crate) mod tests {
             let host = format!("kws{dc}.{}", domains[domain_index]);
             let started = std::time::Instant::now();
             let result = async {
-                let addresses = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), 443)))
-                    .await.map_err(|_| "dns_timeout")?.map_err(|_| "dns_error")?.collect::<Vec<_>>();
-                let socket = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(addresses.as_slice()))
-                    .await.map_err(|_| "tcp_timeout")?.map_err(|_| "tcp_error")?;
+                let addresses = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    tokio::net::lookup_host((host.as_str(), 443)),
+                )
+                .await
+                .map_err(|_| "dns_timeout")?
+                .map_err(|_| "dns_error")?
+                .collect::<Vec<_>>();
+                let socket = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    TcpStream::connect(addresses.as_slice()),
+                )
+                .await
+                .map_err(|_| "tcp_timeout")?
+                .map_err(|_| "tcp_error")?;
                 let sni = ServerName::try_from(host).map_err(|_| "invalid_sni")?;
-                let tls = tokio::time::timeout(Duration::from_secs(4), connector.connect(sni, socket))
-                    .await.map_err(|_| "tls_timeout")?.map_err(|error| {
-                        match error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
-                            Some(rustls::Error::InvalidCertificate(_)) => "certificate_rejected",
-                            _ => "tls_error",
-                        }
-                    })?;
-                if tls.get_ref().1.alpn_protocol() == Some(b"h2") { Ok(()) } else { Err("h2_not_negotiated") }
-            }.await;
+                let tls =
+                    tokio::time::timeout(Duration::from_secs(4), connector.connect(sni, socket))
+                        .await
+                        .map_err(|_| "tls_timeout")?
+                        .map_err(|error| {
+                            match error
+                                .get_ref()
+                                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                            {
+                                Some(rustls::Error::InvalidCertificate(_)) => {
+                                    "certificate_rejected"
+                                }
+                                _ => "tls_error",
+                            }
+                        })?;
+                if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                    Ok(())
+                } else {
+                    Err("h2_not_negotiated")
+                }
+            }
+            .await;
             println!("cf_h2_preflight logical_dc={dc} domain_slot={domain_index} elapsed_ms={} outcome={result:?}", started.elapsed().as_millis());
             negotiated += usize::from(result.is_ok());
         }
-        assert!(negotiated > 0, "no allowed candidate completed verified TLS with h2 ALPN");
+        assert!(
+            negotiated > 0,
+            "no allowed candidate completed verified TLS with h2 ALPN"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adaptive_started_frame_requires_progress_but_slow_chunks_reset_the_deadline() {
+        let _mode = TestRouteMode::new(RouteMode::Automatic);
+        let (mut client, socket) = tokio::io::duplex(128);
+        let mut reader = BufReader::new(socket);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(PARTIAL_REPLY_TIMEOUT * 2).await;
+            client.write_all(&[0x82, 3, 7]).await.unwrap();
+            for byte in [8, 9] {
+                tokio::time::sleep(PARTIAL_REPLY_TIMEOUT - Duration::from_secs(1)).await;
+                client.write_all(&[byte]).await.unwrap();
+            }
+            client.write_all(&[0x82, 3, 9]).await.unwrap();
+            tokio::time::sleep(PARTIAL_REPLY_TIMEOUT * 2).await;
+        });
+        assert_eq!(
+            read_frame_generic(&mut reader, false).await.unwrap().1,
+            [7, 8, 9]
+        );
+        assert!(matches!(
+            read_frame_generic(&mut reader, false).await,
+            Err(WsError::Timeout)
+        ));
+        writer.abort();
     }
 
     #[tokio::test]
     async fn rejects_fragmented_control_frame() {
         let wire = [OP_PING, 1, 0];
         let mut reader = BufReader::new(wire.as_slice());
-        assert!(matches!(read_frame_generic(&mut reader).await, Err(WsError::Other(_))));
+        assert!(matches!(
+            read_frame_generic(&mut reader, false).await,
+            Err(WsError::Other(_))
+        ));
     }
 
     #[tokio::test]
     async fn upgrade_rejects_a_101_with_an_invalid_accept() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
         let (read, write) = tokio::io::split(client.unwrap());
         let mut server = BufReader::new(server.unwrap().0);
         let fake_upgrade = async {
@@ -1414,7 +1693,10 @@ pub(crate) mod tests {
             handshake_plain(read, write, "localhost", "/apiws", Duration::from_secs(1)),
             fake_upgrade
         );
-        assert!(result.is_err(), "a status code alone must not establish a WebSocket");
+        assert!(
+            result.is_err(),
+            "a status code alone must not establish a WebSocket"
+        );
     }
 
     pub(crate) async fn connect_plain_loopback(
@@ -1440,7 +1722,10 @@ pub(crate) mod tests {
 
     pub(crate) async fn loopback_ws() -> (RawWebSocket, TcpStream) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
         let (reader, writer) = tokio::io::split(client.unwrap());
         let ws = RawWebSocket {
             reader: tokio::sync::Mutex::new(WsReader::Plain(BufReader::new(reader))),
@@ -1466,18 +1751,26 @@ pub(crate) mod tests {
             for chunk in first.chunks(8191) {
                 server.write_all(chunk).await.unwrap();
             }
-            server.write_all(&build_frame(OP_PING, b"probe", false)).await.unwrap();
+            server
+                .write_all(&build_frame(OP_PING, b"probe", false))
+                .await
+                .unwrap();
             let mut reply = [0; 11];
             server.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply[..2], &[0x8a, 0x85]);
             for (i, expected) in b"probe".iter().enumerate() {
                 assert_eq!(reply[i + 6] ^ reply[2 + i % 4], *expected);
             }
-            server.write_all(&build_frame(OP_CONT, &payload[700_000..], false)).await.unwrap();
+            server
+                .write_all(&build_frame(OP_CONT, &payload[700_000..], false))
+                .await
+                .unwrap();
         };
         let (received, ()) = tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(ws.recv(), server_exchange)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let received = received.unwrap();
         assert_eq!(received.len(), payload.len());
         assert!(received == payload);
@@ -1524,7 +1817,10 @@ pub(crate) mod tests {
             "check_idle must return promptly without waiting for a network RTT"
         );
         ws.send(b"relay-init-64b").await.unwrap();
-        let first_payload = server_task.await.unwrap().expect("server must receive OP_BINARY first, never OP_PING");
+        let first_payload = server_task
+            .await
+            .unwrap()
+            .expect("server must receive OP_BINARY first, never OP_PING");
         assert_eq!(first_payload, b"relay-init-64b");
     }
 
@@ -1536,13 +1832,17 @@ pub(crate) mod tests {
             .await
             .unwrap();
         server.flush().await.unwrap();
-        assert!(!ws.check_idle().await, "peer OP_CLOSE frame must invalidate idle socket");
+        assert!(
+            !ws.check_idle().await,
+            "peer OP_CLOSE frame must invalidate idle socket"
+        );
         assert!(ws.is_closed(), "rejected idle socket must be marked closed");
     }
 
     #[tokio::test]
     async fn idle_tls_socket_passes_check_idle_without_sending_ping() {
-        let cert = rcgen::generate_simple_self_signed(vec!["kws2.example.test".to_string()]).unwrap();
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["kws2.example.test".to_string()]).unwrap();
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
         let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -1574,7 +1874,11 @@ pub(crate) mod tests {
             tls.flush().await.unwrap();
             let mut hdr = [0u8; 2];
             tls.read_exact(&mut hdr).await.unwrap();
-            assert_eq!(hdr[0] & 0x0F, OP_BINARY, "TLS idle check must not send OP_PING");
+            assert_eq!(
+                hdr[0] & 0x0F,
+                OP_BINARY,
+                "TLS idle check must not send OP_PING"
+            );
             let len = (hdr[1] & 0x7F) as usize;
             let mut mask = [0u8; 4];
             tls.read_exact(&mut mask).await.unwrap();
@@ -1583,19 +1887,32 @@ pub(crate) mod tests {
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i % 4];
             }
-            tls.write_all(&build_frame(OP_BINARY, &payload, false)).await.unwrap();
+            tls.write_all(&build_frame(OP_BINARY, &payload, false))
+                .await
+                .unwrap();
             tls.flush().await.unwrap();
         });
 
         let tcp = TcpStream::connect(addr).await.unwrap();
         let sni = ServerName::try_from("kws2.example.test").unwrap();
-        let tls = TlsConnector::from(client_cfg).connect(sni, tcp).await.unwrap();
+        let tls = TlsConnector::from(client_cfg)
+            .connect(sni, tcp)
+            .await
+            .unwrap();
         let (r, w) = tokio::io::split(tls);
-        let ws = RawWebSocket::new(WsReader::Tls(BufReader::new(r)), WsWriter::Tls(w), "kws2.example.test", true);
+        let ws = RawWebSocket::new(
+            WsReader::Tls(BufReader::new(r)),
+            WsWriter::Tls(w),
+            "kws2.example.test",
+            true,
+        );
 
         // Give server a moment to deliver TLS 1.3 NewSessionTicket records into TCP recv buffer.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(ws.check_idle().await, "idle TLS 1.3 socket with NewSessionTicket must stay valid");
+        assert!(
+            ws.check_idle().await,
+            "idle TLS 1.3 socket with NewSessionTicket must stay valid"
+        );
         ws.send(b"tls-relay-init").await.unwrap();
         assert_eq!(ws.recv().await.unwrap(), b"tls-relay-init");
         server_task.await.unwrap();
@@ -1632,7 +1949,9 @@ pub(crate) mod tests {
         );
     }
 
-    async fn run_upgrade_with_response(build_resp: impl FnOnce(&str) -> String + Send + 'static) -> Result<(), WsError> {
+    async fn run_upgrade_with_response(
+        build_resp: impl FnOnce(&str) -> String + Send + 'static,
+    ) -> Result<(), WsError> {
         let (client, mut server) = tokio::io::duplex(4096);
         let (client_r, mut client_w) = tokio::io::split(client);
         let server_task = tokio::spawn(async move {
@@ -1650,7 +1969,15 @@ pub(crate) mod tests {
             server.write_all(resp.as_bytes()).await.unwrap();
             server.flush().await.unwrap();
         });
-        let result = upgrade(client_r, &mut client_w, "kws2.example.org", "/apiws", Duration::from_secs(2)).await.map(|_| ());
+        let result = upgrade(
+            client_r,
+            &mut client_w,
+            "kws2.example.org",
+            "/apiws",
+            Duration::from_secs(2),
+        )
+        .await
+        .map(|_| ());
         server_task.await.unwrap();
         result
     }
@@ -1666,8 +1993,12 @@ pub(crate) mod tests {
                  Sec-WebSocket-Accept: {accept}\r\n\
                  Sec-WebSocket-Protocol: binary\r\n\r\n"
             )
-        }).await;
-        assert!(result.is_ok(), "duplicate Connection list headers should be accepted per RFC 9110");
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "duplicate Connection list headers should be accepted per RFC 9110"
+        );
     }
 
     #[tokio::test]
@@ -1681,8 +2012,12 @@ pub(crate) mod tests {
                  Sec-WebSocket-Accept: {accept}\r\n\
                  Sec-WebSocket-Protocol: binary\r\n\r\n"
             )
-        }).await;
-        assert!(result.is_err(), "repeated Sec-WebSocket-Accept must be rejected per RFC 6455");
+        })
+        .await;
+        assert!(
+            result.is_err(),
+            "repeated Sec-WebSocket-Accept must be rejected per RFC 6455"
+        );
     }
 
     #[tokio::test]
@@ -1696,8 +2031,12 @@ pub(crate) mod tests {
                  Sec-WebSocket-Protocol: binary\r\n\
                  Sec-WebSocket-Protocol: binary\r\n\r\n"
             )
-        }).await;
-        assert!(repeated.is_err(), "repeated Sec-WebSocket-Protocol must be rejected per RFC 6455");
+        })
+        .await;
+        assert!(
+            repeated.is_err(),
+            "repeated Sec-WebSocket-Protocol must be rejected per RFC 6455"
+        );
 
         let wrong_case = run_upgrade_with_response(|accept| {
             format!(
@@ -1707,8 +2046,12 @@ pub(crate) mod tests {
                  Sec-WebSocket-Accept: {accept}\r\n\
                  Sec-WebSocket-Protocol: Binary\r\n\r\n"
             )
-        }).await;
-        assert!(wrong_case.is_err(), "Sec-WebSocket-Protocol must match exact case 'binary'");
+        })
+        .await;
+        assert!(
+            wrong_case.is_err(),
+            "Sec-WebSocket-Protocol must match exact case 'binary'"
+        );
     }
 
     #[tokio::test]
@@ -1722,8 +2065,143 @@ pub(crate) mod tests {
                  Sec-WebSocket-Protocol: binary\r\n\
                  Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
             )
-        }).await;
-        assert!(result.is_err(), "non-empty Sec-WebSocket-Extensions must be rejected");
+        })
+        .await;
+        assert!(
+            result.is_err(),
+            "non-empty Sec-WebSocket-Extensions must be rejected"
+        );
+    }
+
+    tokio::task_local! {
+        pub(super) static RESOLVED_ADDRESSES: Vec<SocketAddr>;
+    }
+
+    struct LocalTls;
+    impl Drop for LocalTls {
+        fn drop(&mut self) {
+            *LOOPBACK_FIXTURE.lock() = None;
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_budget_covers_base_and_full_sni_stalls() {
+        let _lock = LOOPBACK_TEST_LOCK.lock().await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let _fixture = LocalTls;
+        *LOOPBACK_FIXTURE.lock() =
+            Some((listener.local_addr().unwrap().port(), TLS_CONFIG.clone()));
+        let start = Instant::now();
+        let budget = Duration::from_millis(600);
+        let result = ws_connect_cf(
+            "127.0.0.1",
+            "kws2.dual.example",
+            WS_PATH,
+            budget,
+            Some("dual.example"),
+            true,
+            crate::trace::network(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+        eprintln!("two silent handshakes: {elapsed:?}");
+        assert!(matches!(result, Err(WsError::Tls(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+        assert!(elapsed <= budget + Duration::from_millis(100));
+        for _ in 0..2 {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut hello = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut hello))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!hello.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_budget_reaches_second_address_after_silent_client_hello() {
+        let _lock = LOOPBACK_TEST_LOCK.lock().await;
+        let _fixture = LocalTls;
+        let a = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let b = TcpListener::bind(("127.0.0.2", 0)).await.unwrap();
+        let peers = vec![a.local_addr().unwrap(), b.local_addr().unwrap()];
+        let host = "kws2.alternate.example";
+        let zone = "alternate.example";
+        let cert = rcgen::generate_simple_self_signed(vec![zone.to_owned()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        *LOOPBACK_FIXTURE.lock() = Some((peers[0].port(), Arc::new(client)));
+        let good_peer = peers[1];
+        let responder = tokio::spawn(async move {
+            let (socket, _) = b.accept().await.unwrap();
+            let mut tls = TlsAcceptor::from(Arc::new(server))
+                .accept(socket)
+                .await
+                .unwrap();
+            assert_eq!(tls.get_ref().1.server_name(), Some(zone));
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(tls.read_u8().await.unwrap());
+                assert!(request.len() < 2048);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.contains("Host: kws2.alternate.example\r\n"));
+            let key = request
+                .lines()
+                .find_map(|s| s.strip_prefix("Sec-WebSocket-Key: "))
+                .unwrap();
+            let accept = expected_ws_accept(key);
+            tls.write_all(format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+        });
+        let start = Instant::now();
+        let result = RESOLVED_ADDRESSES
+            .scope(
+                peers,
+                ws_connect_cf(
+                    "127.0.0.1",
+                    host,
+                    WS_PATH,
+                    Duration::from_secs(1),
+                    Some(zone),
+                    true,
+                    crate::trace::network(),
+                ),
+            )
+            .await;
+        eprintln!(
+            "silent A + verified B: {:?}, error={:?}",
+            start.elapsed(),
+            result.as_ref().err()
+        );
+        assert_eq!(result.unwrap().peer, Some(good_peer));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        responder.await.unwrap();
+        let (mut socket, _) = a.accept().await.unwrap();
+        let mut hello = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut hello))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hello.first(), Some(&22));
+        assert!(tokio::time::timeout(Duration::from_millis(50), a.accept())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -1740,16 +2218,31 @@ pub(crate) mod tests {
         let _guard = FixtureGuard;
         *LOOPBACK_FIXTURE.lock() = Some((port, TLS_CONFIG.clone()));
         let epoch = crate::trace::network();
-        for base in ["timeout-zone.example", "timeout-zone.example", "other-timeout-zone.example"] {
+        for base in [
+            "timeout-zone.example",
+            "timeout-zone.example",
+            "other-timeout-zone.example",
+        ] {
             let host = format!("kws203.{base}");
             let result = ws_connect_cf(
-                "127.0.0.1", &host, "/apiws",
-                Duration::from_millis(60), Some(base), true, epoch,
-            ).await;
-            assert!(matches!(result, Err(WsError::Tls(error)) if error.kind() == std::io::ErrorKind::TimedOut));
+                "127.0.0.1",
+                &host,
+                "/apiws",
+                Duration::from_millis(60),
+                Some(base),
+                true,
+                epoch,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(WsError::Tls(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+            );
         }
         for _ in 0..5 {
-            tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
         }
         assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err(),
             "the same peer returned no TLS handshake in either mode and must skip the second full-name retry");
@@ -1774,13 +2267,24 @@ pub(crate) mod tests {
         //    the full-SNI timeout cooldown: kws203 does base+full (2), kws1 does base only (1) => 3.
         for host in ["kws203.shared-zone.example", "kws1.shared-zone.example"] {
             let result = ws_connect_cf(
-                "127.0.0.1", host, "/apiws",
-                Duration::from_millis(60), Some("shared-zone.example"), true, epoch,
-            ).await;
-            assert!(matches!(result, Err(WsError::Tls(error)) if error.kind() == std::io::ErrorKind::TimedOut));
+                "127.0.0.1",
+                host,
+                "/apiws",
+                Duration::from_millis(60),
+                Some("shared-zone.example"),
+                true,
+                epoch,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(WsError::Tls(error)) if error.kind() == std::io::ErrorKind::TimedOut)
+            );
         }
         for _ in 0..3 {
-            tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err(),
@@ -1790,15 +2294,41 @@ pub(crate) mod tests {
         // 2. Three concurrent base-SNI timeouts on the same base zone + peer must run at most
         //    ONE in-flight full-SNI retry (3 base + 1 full = 4 accepts, not 6).
         let (r1, r2, r3) = tokio::join!(
-            ws_connect_cf("127.0.0.1", "kws2.burst-zone.example", "/apiws", Duration::from_millis(80), Some("burst-zone.example"), true, epoch),
-            ws_connect_cf("127.0.0.1", "kws2.burst-zone.example", "/apiws", Duration::from_millis(80), Some("burst-zone.example"), true, epoch),
-            ws_connect_cf("127.0.0.1", "kws2.burst-zone.example", "/apiws", Duration::from_millis(80), Some("burst-zone.example"), true, epoch),
+            ws_connect_cf(
+                "127.0.0.1",
+                "kws2.burst-zone.example",
+                "/apiws",
+                Duration::from_millis(80),
+                Some("burst-zone.example"),
+                true,
+                epoch
+            ),
+            ws_connect_cf(
+                "127.0.0.1",
+                "kws2.burst-zone.example",
+                "/apiws",
+                Duration::from_millis(80),
+                Some("burst-zone.example"),
+                true,
+                epoch
+            ),
+            ws_connect_cf(
+                "127.0.0.1",
+                "kws2.burst-zone.example",
+                "/apiws",
+                Duration::from_millis(80),
+                Some("burst-zone.example"),
+                true,
+                epoch
+            ),
         );
         assert!(matches!(r1, Err(WsError::Tls(_))));
         assert!(matches!(r2, Err(WsError::Tls(_))));
         assert!(matches!(r3, Err(WsError::Tls(_))));
         let mut accepted = 0usize;
-        while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(80), listener.accept()).await {
+        while let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
+        {
             accepted += 1;
         }
         assert_eq!(
@@ -1810,8 +2340,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn cf_sni_split_sends_base_domain_sni_verifies_cert_and_preserves_kws_http_host() {
         let _loopback_lock = LOOPBACK_TEST_LOCK.lock().await;
-        let cert = rcgen::generate_simple_self_signed(vec!["cf-zone.example".to_string(), "kws203.cf-zone.example".to_string()]).unwrap();
-        let full_only_cert = rcgen::generate_simple_self_signed(vec!["kws203.cf-zone.example".to_string()]).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "cf-zone.example".to_string(),
+            "kws203.cf-zone.example".to_string(),
+        ])
+        .unwrap();
+        let full_only_cert =
+            rcgen::generate_simple_self_signed(vec!["kws203.cf-zone.example".to_string()]).unwrap();
         let full_only_der = CertificateDer::from(full_only_cert.cert.der().to_vec());
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
         let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
@@ -1841,12 +2376,10 @@ pub(crate) mod tests {
         let srv_cfg = server_cfg.clone();
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
-            let start = tokio_rustls::LazyConfigAcceptor::new(
-                rustls::server::Acceptor::default(),
-                tcp,
-            )
-            .await
-            .unwrap();
+            let start =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
+                    .await
+                    .unwrap();
             let observed_sni = start.client_hello().server_name().map(str::to_owned);
             let mut tls = start.into_stream(srv_cfg).await.unwrap();
             let mut buf = [0u8; 2048];
@@ -1858,7 +2391,10 @@ pub(crate) mod tests {
                 .unwrap_or_default();
             let key = req
                 .lines()
-                .find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ").map(|v| v.trim().to_string()))
+                .find_map(|l| {
+                    l.strip_prefix("Sec-WebSocket-Key: ")
+                        .map(|v| v.trim().to_string())
+                })
                 .unwrap();
             let accept = expected_ws_accept(&key);
             let resp = format!(
@@ -1922,23 +2458,31 @@ pub(crate) mod tests {
 
         let fallback_cfg = Arc::new(
             ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions().unwrap()
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![full_only_der],
                     PrivateKeyDer::try_from(full_only_cert.key_pair.serialize_der()).unwrap(),
-                ).unwrap(),
+                )
+                .unwrap(),
         );
-        for reject_base_name in [false, true] {
+        for (reject_base_name, silent_alternate) in [(false, false), (true, false), (false, true)] {
             let fallback_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let fallback_port = fallback_listener.local_addr().unwrap().port();
             let fallback_cfg = fallback_cfg.clone();
             let fallback_server = tokio::spawn(async move {
                 let (initial, _) = fallback_listener.accept().await.unwrap();
                 let initial = tokio_rustls::LazyConfigAcceptor::new(
-                    rustls::server::Acceptor::default(), initial,
-                ).await.unwrap();
-                assert_eq!(initial.client_hello().server_name(), Some("cf-zone.example"));
+                    rustls::server::Acceptor::default(),
+                    initial,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    initial.client_hello().server_name(),
+                    Some("cf-zone.example")
+                );
                 let _pending = if reject_base_name {
                     assert!(initial.into_stream(fallback_cfg.clone()).await.is_err());
                     None
@@ -1948,9 +2492,15 @@ pub(crate) mod tests {
                 };
                 let (retry, _) = fallback_listener.accept().await.unwrap();
                 let retry = tokio_rustls::LazyConfigAcceptor::new(
-                    rustls::server::Acceptor::default(), retry,
-                ).await.unwrap();
-                assert_eq!(retry.client_hello().server_name(), Some("kws203.cf-zone.example"));
+                    rustls::server::Acceptor::default(),
+                    retry,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    retry.client_hello().server_name(),
+                    Some("kws203.cf-zone.example")
+                );
                 let mut tls = retry.into_stream(fallback_cfg).await.unwrap();
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") {
@@ -1960,7 +2510,8 @@ pub(crate) mod tests {
                 let request = String::from_utf8(request).unwrap();
                 assert!(request.starts_with("GET /apiws HTTP/1.1\r\n"));
                 assert!(request.contains("Host: kws203.cf-zone.example\r\n"));
-                let key = request.lines()
+                let key = request
+                    .lines()
                     .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
                     .unwrap();
                 let accept = expected_ws_accept(key);
@@ -1973,12 +2524,33 @@ pub(crate) mod tests {
                 "127.0.0.1",
                 "kws203.cf-zone.example",
                 "/apiws",
-                Duration::from_millis(250),
+                Duration::from_millis(if silent_alternate { 900 } else { 250 }),
                 Some("cf-zone.example"),
                 true,
                 crate::trace::network(),
-            ).await;
-            assert!(fallback.is_ok(), "an otherwise reachable CF peer must retry the full TLS name: {:?}", fallback.err());
+            );
+            let fallback = if silent_alternate {
+                // Both IPs stall on the base SNI. A still works with its full name.
+                let second = TcpListener::bind(("127.0.0.2", 0)).await.unwrap();
+                let peers = vec![
+                    SocketAddr::from(([127, 0, 0, 1], fallback_port)),
+                    second.local_addr().unwrap(),
+                ];
+                let result = RESOLVED_ADDRESSES.scope(peers, fallback).await;
+                let (mut socket, _) = tokio::time::timeout(Duration::from_secs(1), second.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(socket.read_u8().await.unwrap(), 22);
+                result
+            } else {
+                fallback.await
+            };
+            assert!(
+                fallback.is_ok(),
+                "an otherwise reachable CF peer must retry the full TLS name: {:?}",
+                fallback.err()
+            );
             fallback_server.await.unwrap();
         }
 
@@ -1989,7 +2561,11 @@ pub(crate) mod tests {
         let server2 = tokio::spawn(async move {
             let (tcp, _) = listener2.accept().await.unwrap();
             let _ = TlsAcceptor::from(srv_cfg2).accept(tcp).await;
-            assert!(tokio::time::timeout(Duration::from_millis(300), listener2.accept()).await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), listener2.accept())
+                    .await
+                    .is_err()
+            );
         });
         *LOOPBACK_FIXTURE.lock() = Some((addr2.port(), TLS_CONFIG.clone()));
         let err = ws_connect_cf(

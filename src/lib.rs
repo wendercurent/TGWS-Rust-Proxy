@@ -1,16 +1,17 @@
+pub mod balancer;
 pub mod cf_h2;
 pub mod cfproxy;
 pub mod config;
 pub mod crypto;
+mod diagnostics;
 mod dial;
-mod trace;
 pub mod faketls;
 pub mod proxy;
 mod routing;
-pub mod ws;
 #[cfg(test)]
 mod tls_hello;
-pub mod balancer;
+mod trace;
+pub mod ws;
 
 use config::*;
 use once_cell::sync::OnceCell;
@@ -75,8 +76,23 @@ mod lifecycle_tests {
     use std::time::Duration;
 
     #[test]
+    fn start_proxy_rejects_unshareable_ports_before_initialization() {
+        let null = std::ptr::null();
+        for port in [-1, 0, 65536] {
+            assert_eq!(
+                unsafe { StartProxy(null, port, null, null, 0) },
+                -3,
+                "port {port}"
+            );
+        }
+    }
+
+    #[test]
     fn stop_releases_listener_and_pending_init_for_repeated_rebinds() {
-        let addr = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        let addr = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let host = CString::new("127.0.0.1").unwrap();
         let secret = CString::new("42424242424242424242424242424242").unwrap();
         let pool_size = POOL_SIZE.swap(0, Ordering::Relaxed);
@@ -92,15 +108,30 @@ mod lifecycle_tests {
                 CFPROXY_ENABLED.store(self.cf_enabled, Ordering::Relaxed);
             }
         }
-        let _reset = Reset { pool_size, cf_enabled };
+        let _reset = Reset {
+            pool_size,
+            cf_enabled,
+        };
 
         for _ in 0..3 {
             let result = unsafe {
-                StartProxy(host.as_ptr(), i32::from(addr.port()), std::ptr::null(), secret.as_ptr(), 0)
+                StartProxy(
+                    host.as_ptr(),
+                    i32::from(addr.port()),
+                    std::ptr::null(),
+                    secret.as_ptr(),
+                    0,
+                )
             };
             assert_eq!(result, 0);
+            assert_eq!(
+                unsafe { StartProxy(host.as_ptr(), 0, std::ptr::null(), secret.as_ptr(), 0) },
+                -3
+            );
             let mut socket = TcpStream::connect(addr).unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
             socket.write_all(&[0x42]).unwrap();
             assert_eq!(StopProxy(), 0);
             let mut byte = [0];
@@ -114,17 +145,36 @@ mod lifecycle_tests {
 
     #[test]
     fn start_proxy_rejects_invalid_secret_without_binding_or_overwriting() {
-        let addr = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        let addr = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let host = CString::new("127.0.0.1").unwrap();
         let previous = PROXY_SECRET.read().clone();
         *PROXY_SECRET.write() = "11111111111111111111111111111111".to_string();
 
-        for bad in ["", "short", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "4242424242424242424242424242424200"] {
+        for bad in [
+            "",
+            "short",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "4242424242424242424242424242424200",
+        ] {
             let secret = CString::new(bad).unwrap();
             let result = unsafe {
-                StartProxy(host.as_ptr(), i32::from(addr.port()), std::ptr::null(), secret.as_ptr(), 0)
+                StartProxy(
+                    host.as_ptr(),
+                    i32::from(addr.port()),
+                    std::ptr::null(),
+                    secret.as_ptr(),
+                    0,
+                )
             };
-            assert_eq!(result, -5, "expected invalid secret rejection for len={}", bad.len());
+            assert_eq!(
+                result,
+                -5,
+                "expected invalid secret rejection for len={}",
+                bad.len()
+            );
             assert_eq!(*PROXY_SECRET.read(), "11111111111111111111111111111111");
             assert!(
                 TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err(),
@@ -165,7 +215,10 @@ mod lifecycle_tests {
 
     #[test]
     fn network_change_during_start_stop_churn_stays_nonblocking() {
-        let addr = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap();
+        let addr = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let host = CString::new("127.0.0.1").unwrap();
         let secret = CString::new("42424242424242424242424242424242").unwrap();
         let pool_size = POOL_SIZE.swap(0, Ordering::Relaxed);
@@ -181,10 +234,19 @@ mod lifecycle_tests {
                 CFPROXY_ENABLED.store(self.cf_enabled, Ordering::Relaxed);
             }
         }
-        let _reset = Reset { pool_size, cf_enabled };
+        let _reset = Reset {
+            pool_size,
+            cf_enabled,
+        };
 
         let result = unsafe {
-            StartProxy(host.as_ptr(), i32::from(addr.port()), std::ptr::null(), secret.as_ptr(), 0)
+            StartProxy(
+                host.as_ptr(),
+                i32::from(addr.port()),
+                std::ptr::null(),
+                secret.as_ptr(),
+                0,
+            )
         };
         assert_eq!(result, 0);
 
@@ -241,6 +303,9 @@ pub unsafe extern "C" fn StartProxy(
     c_secret: *const c_char,
     verbose: c_int,
 ) -> c_int {
+    let Ok(go_port @ 1..) = u16::try_from(port) else {
+        return -3;
+    };
     let _lifecycle = lifecycle_lock().lock();
 
     if state_cell().lock().is_some() {
@@ -248,7 +313,6 @@ pub unsafe extern "C" fn StartProxy(
     }
 
     let host = cstr_to_string(c_host);
-    let Ok(go_port) = u16::try_from(port) else { return -3 };
     let dc_ips_str = cstr_to_string(c_dc_ips);
     let secret_str = cstr_to_string(c_secret);
     let is_verbose = verbose != 0;
@@ -288,8 +352,15 @@ pub unsafe extern "C" fn StartProxy(
                 if tx.send(Ok(())).is_err() {
                     return;
                 }
-                if let Err(e) =
-                    run_proxy(pools_task, host_task, go_port, map_task, cancel_root, listener).await
+                if let Err(e) = run_proxy(
+                    pools_task,
+                    host_task,
+                    go_port,
+                    map_task,
+                    cancel_root,
+                    listener,
+                )
+                .await
                 {
                     lerror!("listen on {}: {}", addr, e);
                 }
@@ -356,6 +427,27 @@ pub extern "C" fn NotifyDefaultNetworkState(kind: c_int, identity: i64, replaced
     let _ = network_epoch_tx().send(epoch);
 }
 
+/// 0 = legacy manual controls, 1 = automatic TLS first, 2 = verified TLS only.
+/// Android sets this before starting the listener, along with per-service options.
+#[unsafe(no_mangle)]
+pub extern "C" fn SetRouteMode(mode: c_int) {
+    // All mode-sensitive tasks and pools belong to a single service run.
+    // Avoid changing policy under an in-flight handshake or a checked-out socket.
+    let _lifecycle = lifecycle_lock().lock();
+    if state_cell().lock().is_some() {
+        return;
+    }
+    set_route_mode(mode);
+    linfo!(
+        "stage=route_mode mode={}",
+        match route_mode() {
+            RouteMode::Automatic => "automatic",
+            RouteMode::Manual => "manual",
+            RouteMode::TlsOnly => "tls_only",
+        }
+    );
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn SetStickyRouting(enabled: c_int) {
     AUTO_STICKY_ROUTING.store(enabled != 0, Ordering::Relaxed);
@@ -364,21 +456,36 @@ pub extern "C" fn SetStickyRouting(enabled: c_int) {
 #[unsafe(no_mangle)]
 pub extern "C" fn RetryFailedRoutes() -> c_int {
     let guard = state_cell().lock();
-    i32::from(guard.as_ref().is_some_and(|state| state.pools.routes.lock()
-        .retry_cooled_routes(trace::network(), std::time::Instant::now())))
+    i32::from(guard.as_ref().is_some_and(|state| {
+        state
+            .pools
+            .routes
+            .lock()
+            .retry_cooled_routes(trace::network(), std::time::Instant::now())
+    }))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn GetRouteDiagnostics() -> *mut c_char {
     let guard = state_cell().lock();
-    let Some(state) = guard.as_ref() else { return std::ptr::null_mut() };
-    let data = state.pools.routes.lock().diagnostics(trace::network(), std::time::Instant::now());
+    let Some(state) = guard.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    let data = state
+        .pools
+        .routes
+        .lock()
+        .diagnostics(trace::network(), std::time::Instant::now());
     CString::new(data.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn GetProxyStatus() -> c_int {
-    if state_cell().lock().as_ref().is_none_or(|state| state.handle.is_finished()) {
+    if state_cell()
+        .lock()
+        .as_ref()
+        .is_none_or(|state| state.handle.is_finished())
+    {
         return 0;
     }
     trace::current_status(STATS.connections_validated_active.load(Ordering::Relaxed) > 0)
@@ -402,7 +509,10 @@ pub extern "C" fn StopProxy() -> c_int {
     let mut handle = state.handle;
     rt.block_on(async move {
         linfo!("StopProxy: waiting for proxy tasks to finish (max 2s)");
-        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle).await.is_err() {
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle)
+            .await
+            .is_err()
+        {
             handle.abort();
             let _ = handle.await;
         }
@@ -580,7 +690,14 @@ pub extern "C" fn GetSecretWithPrefix() -> *mut c_char {
     let full = if ftls.is_empty() {
         format!("dd{}", sec)
     } else {
-        format!("ee{}{}", sec, ftls.as_bytes().iter().map(|b| format!("{:02x}", b)).collect::<String>())
+        format!(
+            "ee{}{}",
+            sec,
+            ftls.as_bytes()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<String>()
+        )
     };
     CString::new(full).unwrap_or_default().into_raw()
 }

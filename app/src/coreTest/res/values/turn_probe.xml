@@ -1,0 +1,4 @@
+<resources>
+    <string name="settings_check_turn">Check TURN</string>
+    <bool name="turn_probe_available">false</bool>
+</resources>

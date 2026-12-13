@@ -1,0 +1,12 @@
+<resources>
+    <string name="route_mode">Режим подключения</string>
+    <string name="route_auto">Автоматически</string>
+    <string name="route_auto_desc">Сначала TLS. Если связь нестабильна, возможен резерв без внешнего TLS, включая WS/80. Шифрование MTProto сохраняется.</string>
+    <string name="route_tls_only">Только TLS</string>
+    <string name="route_tls_desc">Только соединения с проверкой сертификата и имени сервера. WS/80 и обычный TCP исключены.</string>
+    <string name="route_manual">Вручную</string>
+    <string name="route_manual_desc">Отдельные параметры Cloudflare, WS/80, HTTP/2 и серверов. Доступен резерв через обычный TCP.</string>
+    <string name="route_stop_to_change">Для смены режима остановите основной прокси.</string>
+    <string name="local_address_label">Локальный адрес</string>
+    <string name="autostart_details">После первой разблокировки. Только основной прокси.</string>
+</resources>

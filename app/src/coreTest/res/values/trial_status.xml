@@ -1,0 +1,21 @@
+<resources>
+    <string name="turn_trial_explainer">The trial is for the official Telegram app. It ends after 105 seconds or 3 MiB. Disconnect other VPNs first.</string>
+    <string name="turn_picker_unavailable">The system file picker is unavailable.</string>
+    <string name="turn_picker_document">Choose a document in the system file picker.</string>
+    <string name="turn_reading_profile">Reading profile…</string>
+    <string name="turn_file_timeout">Could not read the file within 10 seconds.</string>
+    <string name="turn_disconnect_vpn">Disconnect the active VPN before running the trial.</string>
+    <string name="turn_missing_telegram">The official Telegram app is missing.</string>
+    <string name="turn_vpn_denied">Android denied the VPN request.</string>
+    <string name="turn_pick_again">Select the temporary JSON again.</string>
+    <string name="turn_other_vpn">Disconnect the other VPN before starting the trial.</string>
+    <string name="turn_profile_sent">The service received the profile for a single trial.</string>
+    <string name="turn_start_failed">The route did not start. See details below.</string>
+    <string name="turn_open_home">Open Telegram from the home screen.</string>
+    <string name="turn_vpn_permission">VPN permission was not granted.</string>
+    <string name="turn_choose_profile">Choose a JSON profile</string>
+    <string name="turn_stun_request">Testing one STUN request over TURN/TLS.</string>
+    <string name="turn_profile_deadline">%1$s\n%2$s</string>
+    <string name="turn_stun_ok">STUN response received. TURN allocation closed.</string>
+    <string name="turn_stun_failure">Test failed at %1$s (%2$s)</string>
+</resources>

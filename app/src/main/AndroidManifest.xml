@@ -34,6 +34,8 @@
 
     <application
         android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/private_storage"
         android:icon="@mipmap/ic_launcher_relay"
         android:roundIcon="@mipmap/ic_launcher_relay"
         android:label="@string/app_name"
@@ -101,7 +103,7 @@
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="specialUse">
-            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Proxy Server" />
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-controlled local Telegram proxy. Keeps the listening socket and active data transfers available while Telegram is in the foreground." />
         </service>
 
         <service
@@ -115,14 +117,13 @@
             </intent-filter>
         </service>
 
-        <!-- Restart proxy after device reboot if it was running -->
+        <!-- Opt-in, after unlock. No direct boot or TURN/VPN startup. -->
         <receiver
             android:name="com.amurcanov.tgwsproxy.BootReceiver"
-            android:exported="true"
+            android:exported="false"
             android:enabled="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
     </application>

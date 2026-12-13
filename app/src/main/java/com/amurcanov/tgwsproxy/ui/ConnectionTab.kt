@@ -3,7 +3,7 @@ package com.amurcanov.tgwsproxy.ui
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
+import androidx.core.net.toUri
 import android.text.format.Formatter
 import android.view.HapticFeedbackConstants
 import android.widget.Toast
@@ -41,7 +41,10 @@ import com.amurcanov.tgwsproxy.NativeProxy
 import com.amurcanov.tgwsproxy.ProxyController
 import com.amurcanov.tgwsproxy.ProxyConnectionState
 import com.amurcanov.tgwsproxy.ProxyService
+import com.amurcanov.tgwsproxy.RouteMode
 import com.amurcanov.tgwsproxy.SettingsStore
+import com.amurcanov.tgwsproxy.parseProxyPort
+import com.amurcanov.tgwsproxy.telegramProxyLink
 import com.amurcanov.tgwsproxy.Ws80SuggestionTarget
 import com.amurcanov.tgwsproxy.R
 import kotlinx.coroutines.CancellationException
@@ -53,6 +56,18 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
+internal fun connectionLabel(state: ProxyConnectionState): Int = when (state) {
+    // The native state also covers idle client sockets with no recent traffic.
+    ProxyConnectionState.CONNECTING -> R.string.status_upstream_connecting
+    ProxyConnectionState.DEGRADED -> R.string.status_degraded
+    ProxyConnectionState.NO_AVAILABLE_ROUTE -> R.string.status_user_failed
+    ProxyConnectionState.LISTENING -> R.string.notification_waiting_telegram
+    ProxyConnectionState.UPSTREAM_VERIFIED -> R.string.status_upstream_verified
+    ProxyConnectionState.RELAYING_BYTES -> R.string.status_user_connected
+    ProxyConnectionState.STOPPED -> R.string.status_user_disconnected
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConnectionTab(
     settingsStore: SettingsStore,
@@ -63,7 +78,8 @@ fun ConnectionTab(
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val isRunning by ProxyService.isRunning.collectAsStateWithLifecycle()
-    val ready by ProxyService.isVerifiedRunning.collectAsStateWithLifecycle()
+    val activeProxyLink by ProxyService.activeProxyLink.collectAsStateWithLifecycle()
+    val ready = activeProxyLink != null
     val starting by ProxyService.startupInProgress.collectAsStateWithLifecycle()
     val startupError by ProxyService.startupError.collectAsStateWithLifecycle()
     val connectionState by ProxyService.connectionState.collectAsStateWithLifecycle()
@@ -73,25 +89,19 @@ fun ConnectionTab(
     val savedCfPlainWs80 by settingsStore.cfPlainWs80.collectAsStateWithLifecycle(initialValue = false)
     val savedCfWs80Wifi by settingsStore.cfWs80Wifi.collectAsStateWithLifecycle(initialValue = false)
     val isSettingsReady by settingsStore.isReady.collectAsStateWithLifecycle(initialValue = false)
-    val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = "1443")
+    val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = BuildConfig.DEFAULT_PROXY_PORT.toString())
     val savedBindIp by settingsStore.bindIp.collectAsStateWithLifecycle(initialValue = "127.0.0.1")
     val cfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
+    val mode by settingsStore.routeMode.collectAsStateWithLifecycle(initialValue = null)
     val pool by settingsStore.poolSize.collectAsStateWithLifecycle(initialValue = 4)
-    val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
+    val savedSecretKey by settingsStore.secrets.saved.collectAsStateWithLifecycle(initialValue = "")
 
-    if (!isSettingsReady || savedSecretKey == "LOADING") {
+    val routeMode = mode
+    if (!isSettingsReady || routeMode == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
         }
         return
-    }
-
-    LaunchedEffect(savedSecretKey) {
-        if (savedSecretKey.isEmpty()) {
-            val bytes = ByteArray(16)
-            java.security.SecureRandom().nextBytes(bytes)
-            settingsStore.saveSecretKey(bytes.joinToString("") { "%02x".format(it) })
-        }
     }
 
     var dispatching by remember { mutableStateOf(false) }
@@ -109,15 +119,7 @@ fun ConnectionTab(
         !active && error != null -> stringResource(R.string.status_user_failed)
         !active -> stringResource(R.string.status_user_disconnected)
         !networkAvailable -> stringResource(R.string.status_user_no_network)
-        else -> when (connectionState) {
-            ProxyConnectionState.CONNECTING -> stringResource(R.string.status_user_connecting)
-            ProxyConnectionState.DEGRADED -> stringResource(R.string.status_user_reconnecting)
-            ProxyConnectionState.NO_AVAILABLE_ROUTE -> stringResource(R.string.status_user_failed)
-            ProxyConnectionState.LISTENING,
-            ProxyConnectionState.UPSTREAM_VERIFIED,
-            ProxyConnectionState.RELAYING_BYTES -> stringResource(R.string.status_user_connected)
-            ProxyConnectionState.STOPPED -> stringResource(R.string.status_user_disconnected)
-        }
+        else -> stringResource(connectionLabel(connectionState))
     }
     val colors = MaterialTheme.colorScheme
     val statusColor = when {
@@ -129,17 +131,14 @@ fun ConnectionTab(
         else -> colors.onSurface
     }
     val statusDetail = when {
-        !active && error != null -> stringResource(R.string.status_user_failed_hint)
+        !active && error != null -> error.ifBlank { stringResource(R.string.status_user_failed_hint) }
         ready && !stopping && !networkAvailable -> stringResource(R.string.status_user_no_network_hint)
         ready && !stopping && connectionState == ProxyConnectionState.NO_AVAILABLE_ROUTE ->
             stringResource(R.string.info_routes_unavailable_hint)
         else -> null
     }
 
-    val port = savedPort.toIntOrNull() ?: 1443
-    val bindIp = savedBindIp.trim().ifEmpty { "127.0.0.1" }
-    val secretForUrl = savedSecretKey.trim().ifEmpty { "00000000000000000000000000000000" }
-    val proxyUrl = "https://t.me/proxy?server=$bindIp&port=$port&secret=dd$secretForUrl"
+    val proxyUrl = activeProxyLink ?: telegramProxyLink(savedBindIp, parseProxyPort(savedPort), savedSecretKey)
     val fallbackError = stringResource(R.string.notification_start_failed)
 
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -180,7 +179,9 @@ fun ConnectionTab(
                             try {
                                 val dispatched = ProxyController.startFromSavedSettings(context, showInvalidPortToast = true)
                                 if (!dispatched) {
-                                    dispatchError = context.getString(R.string.invalid_port)
+                                    dispatchError = context.getString(
+                                        if (parseProxyPort(savedPort) == null) R.string.invalid_port else R.string.preference_write_failed
+                                    )
                                 } else if (withTimeoutOrNull(7000) {
                                         combine(ProxyService.startupInProgress, ProxyService.isRunning, ProxyService.startupError) {
                                             busy, running, failure -> busy || running || (failure != null && failure != previousError)
@@ -206,8 +207,9 @@ fun ConnectionTab(
             ) {
                 Button(
                     onClick = {
-                        if (applyMode == "packages") applyToTelegramPackages(context, proxyUrl)
-                        else openTelegram(context, proxyUrl)
+                        val url = activeProxyLink ?: return@Button
+                        if (applyMode == "packages") applyToTelegramPackages(context, url)
+                        else openTelegram(context, url)
                     },
                     enabled = ready,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -235,9 +237,11 @@ fun ConnectionTab(
                     ) { applyMode = "link" }
                     IconButton(
                         modifier = Modifier.size(48.dp),
+                        enabled = proxyUrl != null,
                         onClick = {
+                            val url = proxyUrl ?: return@IconButton
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                            val clip = android.content.ClipData.newPlainText("Proxy", proxyUrl)
+                            val clip = android.content.ClipData.newPlainText("Proxy", url)
                             if (android.os.Build.VERSION.SDK_INT >= 24) {
                                 clip.description.extras = android.os.PersistableBundle().apply {
                                     putBoolean("android.content.extra.IS_SENSITIVE", true)
@@ -251,14 +255,16 @@ fun ConnectionTab(
                             tint = MaterialTheme.colorScheme.primary)
                     }
                 }
-                ProxyFacts(cfEnabled, pool, savedPort, sessionTraffic?.total)
+                ProxyFacts(routeMode != RouteMode.MANUAL || cfEnabled, pool, savedPort, sessionTraffic?.total)
             }
+            BuildCallsCard(visible)
+
             val ws80RelevantAlreadyEnabled = when (ws80SuggestionTarget) {
                 Ws80SuggestionTarget.CELLULAR -> savedCfPlainWs80
                 Ws80SuggestionTarget.WIFI -> savedCfWs80Wifi
                 Ws80SuggestionTarget.NONE -> true
             }
-            if (ws80SuggestionTarget != Ws80SuggestionTarget.NONE && !ws80RelevantAlreadyEnabled && !ws80Never && System.currentTimeMillis() >= ws80DismissedUntil) {
+            if (routeMode == RouteMode.MANUAL && ws80SuggestionTarget != Ws80SuggestionTarget.NONE && !ws80RelevantAlreadyEnabled && !ws80Never && System.currentTimeMillis() >= ws80DismissedUntil) {
                 val suggestTitleRes = if (ws80SuggestionTarget == Ws80SuggestionTarget.WIFI) {
                     R.string.ws80_suggest_wifi_title
                 } else {
@@ -284,10 +290,10 @@ fun ConnectionTab(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Button(
                             onClick = {
@@ -329,13 +335,21 @@ fun ConnectionTab(
                     }
                 }
             }
-            RouteSettingsPanel(settingsStore, ready, connectionState == ProxyConnectionState.DEGRADED)
+            RouteSettingsPanel(
+                settingsStore, routeMode, ready, connectionState == ProxyConnectionState.DEGRADED
+            )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RouteSettingsPanel(settings: SettingsStore, running: Boolean, limitedRoutes: Boolean) {
+private fun RouteSettingsPanel(
+    settings: SettingsStore,
+    mode: RouteMode,
+    running: Boolean,
+    limitedRoutes: Boolean,
+) {
     val sticky by settings.stickyRouting.collectAsStateWithLifecycle(initialValue = true)
     var expanded by rememberSaveable { mutableStateOf(false) }
     var snapshot by remember { mutableStateOf<JSONObject?>(null) }
@@ -356,14 +370,14 @@ private fun RouteSettingsPanel(settings: SettingsStore, running: Boolean, limite
     AppSectionCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             TextButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Text(stringResource(R.string.route_panel_title))
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    stringResource(if (sticky) R.string.route_automatic else R.string.route_configured_order),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelMedium
-                )
-                Spacer(Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    Text(stringResource(R.string.route_panel_title))
+                    Text(
+                        stringResource(mode.label),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
                 Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
             }
             if (expanded) {
@@ -374,17 +388,29 @@ private fun RouteSettingsPanel(settings: SettingsStore, running: Boolean, limite
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(stringResource(R.string.route_automatic), style = MaterialTheme.typography.titleSmall)
-                        Text(stringResource(R.string.route_policy_help), style = MaterialTheme.typography.bodySmall)
-                    }
-                    Switch(checked = sticky, onCheckedChange = { enabled ->
-                        scope.launch {
-                            settings.saveStickyRouting(enabled)
-                            withContext(Dispatchers.IO) { NativeProxy.setStickyRouting(enabled) }
+                if (mode == RouteMode.MANUAL) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                stringResource(if (sticky) R.string.route_automatic else R.string.route_configured_order),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(stringResource(R.string.route_policy_help), style = MaterialTheme.typography.bodySmall)
                         }
-                    }, modifier = Modifier.padding(start = 12.dp))
+                        Switch(
+                            checked = sticky,
+                            onCheckedChange = { enabled ->
+                                scope.launch { settings.saveStickyRouting(enabled) }
+                            },
+                            enabled = !running,
+                            modifier = Modifier.padding(start = 12.dp)
+                        )
+                    }
+                } else {
+                    Text(
+                        stringResource(mode.description),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 }
                 snapshot?.let { details ->
                     val network = when (details.optInt("network")) {
@@ -395,8 +421,8 @@ private fun RouteSettingsPanel(settings: SettingsStore, running: Boolean, limite
                     }
                     Text(stringResource(R.string.route_sessions, network, details.optInt("active")),
                         style = MaterialTheme.typography.bodySmall)
-                    FallbackLine(details.optJSONObject("cloudflare"), R.string.route_cf_wss)
-                    FallbackLine(details.optJSONObject("worker"), R.string.route_worker_wss)
+                    FallbackLine(details.optJSONObject("cloudflare"), R.string.route_cf_family)
+                    FallbackLine(details.optJSONObject("worker"), R.string.route_worker_family)
                     if (!details.isNull("lastPayloadSeconds")) {
                         Text(stringResource(R.string.route_last_payload, details.optLong("lastPayloadSeconds")),
                             style = MaterialTheme.typography.bodySmall)
@@ -405,12 +431,16 @@ private fun RouteSettingsPanel(settings: SettingsStore, running: Boolean, limite
                         val reason = when (change.optString("reason")) {
                             "previous_unhealthy" -> R.string.route_reason_previous_unhealthy
                             "sustained" -> R.string.route_reason_sustained
+                            "tls_recovered" -> R.string.route_reason_tls_recovered
+                            "slow_replies" -> R.string.route_reason_slow
+                            "tls_unavailable" -> R.string.route_reason_tls_failed
                             else -> R.string.route_reason_first_response
                         }
                         Text(stringResource(R.string.route_last_change, change.optInt("dc"),
-                            routeKind(change.optString("kind")), stringResource(reason)),
+                            routeKind(change), stringResource(reason)),
                             style = MaterialTheme.typography.bodySmall)
                     }
+                    RecentMediaRoutes(details)
                     val routes = details.optJSONArray("routes")
                     if (routes == null || routes.length() == 0) {
                         Text(stringResource(R.string.route_waiting_for_data), style = MaterialTheme.typography.bodySmall)
@@ -418,7 +448,7 @@ private fun RouteSettingsPanel(settings: SettingsStore, running: Boolean, limite
                         repeat(routes.length()) { index ->
                             val entry = routes.optJSONObject(index) ?: return@repeat
                             val dc = if (entry.optBoolean("media")) -entry.optInt("dc") else entry.optInt("dc")
-                            val kind = routeKind(entry.optString("kind"))
+                            val kind = routeKind(entry)
                             val status = when (entry.optString("state")) {
                                 "Healthy" -> stringResource(R.string.route_state_healthy)
                                 "Degraded" -> stringResource(R.string.status_degraded)
@@ -430,10 +460,10 @@ private fun RouteSettingsPanel(settings: SettingsStore, running: Boolean, limite
                         }
                     }
                 }
-                if (snapshot == null) {
+                if (running && snapshot == null) {
                     Text(stringResource(R.string.route_waiting_for_data), style = MaterialTheme.typography.bodySmall)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(enabled = running, onClick = { scope.launch { readSnapshot() } }) {
                         Text(stringResource(R.string.route_refresh))
                     }
@@ -448,6 +478,37 @@ private fun RouteSettingsPanel(settings: SettingsStore, running: Boolean, limite
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RecentMediaRoutes(details: JSONObject) {
+    val sessions = details.optJSONArray("mediaSessions") ?: return
+    // Only completed media sessions, never endpoint strings or user-controlled domains.
+    repeat(minOf(3, sessions.length())) { index ->
+        val session = sessions.optJSONObject(index) ?: return@repeat
+        val transport = stringResource(mediaRouteLabel(session))
+        val dc = session.optInt("dc")
+        val metric = if (session.optBoolean("hasMtprotoResponse") && !session.isNull("firstResponseMs")) {
+            stringResource(R.string.route_media_reply, session.optLong("firstResponseMs"))
+        } else {
+            stringResource(R.string.route_media_no_reply)
+        }
+        Text(stringResource(R.string.route_media_result, dc, transport, metric), style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+internal fun mediaRouteLabel(entry: JSONObject): Int {
+    val secure = entry.opt("secure") as? Boolean ?: return R.string.route_transport_unknown
+    return when (entry.optString("transport")) {
+        "DirectWss" -> if (secure) R.string.route_direct_wss else R.string.route_direct_ws
+        "CfWss443" -> if (secure) R.string.route_cf_wss else R.string.route_transport_unknown
+        "CfWs80" -> if (!secure) R.string.route_cf_ws else R.string.route_transport_unknown
+        "WorkerWss443" -> if (secure) R.string.route_worker_wss else R.string.route_transport_unknown
+        "WorkerWs80" -> if (!secure) R.string.route_worker_ws else R.string.route_transport_unknown
+        "CfH2Media" -> if (secure) R.string.route_h2_media else R.string.route_transport_unknown
+        "TcpFallback" -> R.string.route_mtproto_tcp
+        else -> R.string.route_transport_unknown
     }
 }
 
@@ -480,11 +541,19 @@ private fun FallbackLine(entry: JSONObject?, title: Int) {
 }
 
 @Composable
-private fun routeKind(kind: String): String = when (kind) {
-    "DirectWss" -> stringResource(R.string.route_direct_wss)
-    "CfWss" -> stringResource(R.string.route_cf_wss)
-    "WorkerWss" -> stringResource(R.string.route_worker_wss)
-    else -> "TCP"
+private fun routeKind(entry: JSONObject): String = stringResource(routeLabel(entry))
+
+// The native route name identifies a family. Only the candidate records its actual transport.
+internal fun routeLabel(entry: JSONObject): Int {
+    val kind = entry.optString("kind")
+    if (kind == "Tcp") return R.string.route_mtproto_tcp
+    val secure = entry.opt("secure") as? Boolean ?: return R.string.route_transport_unknown
+    return when (kind) {
+        "DirectWss" -> if (secure) R.string.route_direct_wss else R.string.route_direct_ws
+        "CfWss" -> if (secure) R.string.route_cf_wss else R.string.route_cf_ws
+        "WorkerWss" -> if (secure) R.string.route_worker_wss else R.string.route_worker_ws
+        else -> R.string.route_transport_unknown
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -573,7 +642,7 @@ private fun applyToTelegramPackages(context: Context, url: String) {
     }
 
     val targetedIntents = availablePackages.map { pkg ->
-        Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        Intent(Intent.ACTION_VIEW, url.toUri()).apply {
             setPackage(pkg)
         }
     }

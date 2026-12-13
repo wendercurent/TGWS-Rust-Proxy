@@ -70,6 +70,7 @@ class ProxyService : Service() {
     private var lastNotificationContent: String = ""
     private var lastNotificationDetails: String? = null
     private var inForeground = false
+    private var bootAttempt = false
     private var sessionStartedAtMs: Long = 0L
     @Volatile
     private var stopInProgress = false
@@ -97,7 +98,7 @@ class ProxyService : Service() {
 
     // Saved intent extras for restart on kill / onTaskRemoved
     private var lastBindIp: String = "127.0.0.1"
-    private var lastPort: Int = 1443
+    private var lastPort: Int = BuildConfig.DEFAULT_PROXY_PORT
     private var lastIps: String = ""
     private var lastPoolSize: Int = 4
     private var lastBufferKb: Int = 256
@@ -114,6 +115,7 @@ class ProxyService : Service() {
         const val ACTION_START = "com.amurcanov.tgwsproxy.START"
         const val ACTION_STOP = "com.amurcanov.tgwsproxy.STOP"
         const val ACTION_RESTART = "com.amurcanov.tgwsproxy.RESTART"
+        const val EXTRA_FROM_BOOT = "EXTRA_FROM_BOOT"
         const val EXTRA_BIND_IP = "EXTRA_BIND_IP"
         const val EXTRA_PORT = "EXTRA_PORT"
         const val EXTRA_IPS = "EXTRA_IPS"
@@ -151,8 +153,8 @@ class ProxyService : Service() {
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning
-        private val _isVerifiedRunning = MutableStateFlow(false)
-        val isVerifiedRunning: StateFlow<Boolean> = _isVerifiedRunning
+        private val _activeProxyLink = MutableStateFlow<String?>(null)
+        internal val activeProxyLink: StateFlow<String?> = _activeProxyLink
         private val _connectionState = MutableStateFlow(ProxyConnectionState.STOPPED)
         val connectionState: StateFlow<ProxyConnectionState> = _connectionState
         private val _startupInProgress = MutableStateFlow(false)
@@ -185,6 +187,7 @@ class ProxyService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        LogManager.attach(applicationContext)
         createNotificationChannel()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
@@ -211,7 +214,6 @@ class ProxyService : Service() {
                 Log.w(TAG, "Network property observer unavailable", e)
             }
         }
-        reportDefaultNetwork()
     }
 
     private fun scheduleNetworkSnapshot() {
@@ -228,7 +230,7 @@ class ProxyService : Service() {
 
     @Suppress("DEPRECATION")
     private fun reportDefaultNetwork(observedDefault: Long? = null) {
-        if (destroyed) return
+        if (destroyed || !inForeground) return
         val modernNetworkHandle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
         val legacyInfo = if (modernNetworkHandle) null else connectivity.activeNetworkInfo?.takeIf { it.isConnected }
         val active = if (modernNetworkHandle) {
@@ -281,16 +283,35 @@ class ProxyService : Service() {
             ) {
                 active.networkHandle xor (bootCount.toLong() shl 17)
             } else 0L
-            NativeProxy.notifyDefaultNetwork(transition.transport, identity, transition.replaced)
+            try {
+                NativeProxy.notifyDefaultNetwork(transition.transport, identity, transition.replaced)
+            } catch (_: LinkageError) {
+                // startProxy reports the missing library through the startup error path.
+                Log.w(TAG, "Network notification unavailable")
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                if (BuildConfig.DEBUG) LogManager.clearLogs()
+                val fromBoot = intent.getBooleanExtra(EXTRA_FROM_BOOT, false)
+                if (fromBoot) {
+                    if (_isRunning.value || _startupInProgress.value || stopInProgress) {
+                        BootHistory.complete(this, BootOutcome.ALREADY_RUNNING)
+                        return if (stopInProgress) START_NOT_STICKY else START_REDELIVER_INTENT
+                    }
+                    val result = BootHistory.status(this)
+                    if (result == BootOutcome.USER_STOPPED ||
+                        (flags and START_FLAG_REDELIVERY == 0 && result != BootOutcome.REQUESTED)
+                    ) {
+                        stopSelfResult(startId)
+                        return START_NOT_STICKY
+                    }
+                    bootAttempt = result == BootOutcome.REQUESTED
+                }
                 val bindIp = intent.getStringExtra(EXTRA_BIND_IP) ?: "127.0.0.1"
-                val port = intent.getIntExtra(EXTRA_PORT, 1443)
+                val port = intent.getIntExtra(EXTRA_PORT, BuildConfig.DEFAULT_PROXY_PORT)
                 val ips = intent.getStringExtra(EXTRA_IPS) ?: ""
                 val poolSize = intent.getIntExtra(EXTRA_POOL_SIZE, 4)
                 val bufferKb = intent.getIntExtra(EXTRA_BUFFER_KB, 256)
@@ -305,25 +326,21 @@ class ProxyService : Service() {
                 startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey, bufferKb, workerDomains, cfPlainWs80, cfWs80Wifi, cfH2Media)
             }
             ACTION_STOP -> {
+                BootHistory.stopped(this)
+                bootAttempt = false
                 stopProxy()
+                return START_NOT_STICKY
             }
             ACTION_RESTART -> {
                 restartProxy()
             }
-            null -> {
-                // Service restarted by system after being killed (START_REDELIVER_INTENT)
-                // If we had saved params, try to restart
-                if (lastPort > 0 && lastSecretKey.isNotEmpty()) {
-                    Log.w(TAG, "Service restarted by system, re-starting proxy")
-                    startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey, lastBufferKb, lastWorkerDomains, lastCfPlainWs80, lastCfWs80Wifi, lastCfH2Media)
-                } else {
-                    stopSelf()
-                }
+            else -> {
+                if (!_isRunning.value && !_startupInProgress.value) stopSelfResult(startId)
+                return START_NOT_STICKY
             }
         }
-        // START_REDELIVER_INTENT: if the system kills the service, it will restart it
-        // and re-deliver the last intent, so we don't lose the config.
-        return START_REDELIVER_INTENT
+        // Process death can redeliver the configuration. Explicit stop is not sticky.
+        return if (inForeground) START_REDELIVER_INTENT else START_NOT_STICKY
     }
 
     private fun startProxy(bindIp: String, port: Int, ips: String, poolSize: Int = 4,
@@ -336,7 +353,7 @@ class ProxyService : Service() {
         if (destroyed || _isRunning.value || _startupInProgress.value ||
             stopInProgress || restartJob?.isActive == true) return
         val generation = ++lifecycleGeneration
-        _isVerifiedRunning.value = false
+        _activeProxyLink.value = null
         _sessionTraffic.value = null
         _startupError.value = null
         _startupInProgress.value = true
@@ -359,17 +376,29 @@ class ProxyService : Service() {
         lastNotificationDetails = null
         lastNotificationContent = getString(R.string.notification_starting)
 
-        val notification = createNotification(lastNotificationContent)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            val notification = createNotification(lastNotificationContent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: RuntimeException) {
+            finishBoot(BootOutcome.SYSTEM_DENIED)
+            _startupError.value = getString(R.string.foreground_start_denied)
+            _startupInProgress.value = false
+            LogManager.record(ServiceEvent.FOREGROUND_FAILED)
+            stopSelf()
+            return
         }
         inForeground = true
+        // Do not load JNA or sample the network before the foreground deadline.
+        reportDefaultNetwork()
+        LogManager.record(if (bootAttempt) ServiceEvent.BOOT_START else ServiceEvent.START)
 
         acquireWakeLock()
         stopInProgress = false
@@ -380,20 +409,30 @@ class ProxyService : Service() {
             try {
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setBufferSizeKb(bufferKb)
-                NativeProxy.setCfPlainWs80(cfPlainWs80)
-                NativeProxy.setCfWs80Wifi(cfWs80Wifi)
-                NativeProxy.setCfH2MediaEnabled(cfH2Media)
-                NativeProxy.setCfWorkerDomains(workerDomains)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 NativeProxy.setRouteCacheDir(noBackupFilesDir.absolutePath)
-                NativeProxy.setStickyRouting(runBlocking { SettingsStore(applicationContext).stickyRouting.first() })
-                NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
-                val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, if (BuildConfig.DEBUG) 1 else 0)
+                val routes = runBlocking {
+                    // A tile/boot start can already be in flight when the user
+                    // selects TLS only. Recheck after the UI startup guard is set.
+                    check(LifecyclePreferences.awaitPending())
+                    val store = SettingsStore(applicationContext)
+                    store.routeMode.first().transportSettings(
+                        store.stickyRouting.first(), cfEnabled, cfPriority, cfPlainWs80, cfWs80Wifi, cfH2Media
+                    )
+                }
+                val manual = routes.mode == RouteMode.MANUAL
+                NativeProxy.setCfWorkerDomains(if (manual) workerDomains else "")
+                NativeProxy.configureTransport(routes, cfDomain)
+                val result = NativeProxy.startProxy(
+                    bindIp, port, if (manual) ips else "", secretKey, if (BuildConfig.DEBUG) 1 else 0
+                )
                 if (result == 0) {
                     serviceScope.launch(Dispatchers.Main) {
                         if (generation == lifecycleGeneration && !destroyed) {
                             updateRunningState(true)
-                            _isVerifiedRunning.value = true
+                            finishBoot(BootOutcome.LISTENING)
+                            LogManager.record(ServiceEvent.LISTENING)
+                            _activeProxyLink.value = telegramProxyLink(bindIp, port, secretKey)
                             _connectionState.value = ProxyConnectionState.LISTENING
                             _startupInProgress.value = false
                             updateNotification(getString(R.string.status_listening), force = true)
@@ -405,6 +444,8 @@ class ProxyService : Service() {
                     Log.e(TAG, "StartProxy returned error code: $result")
                     serviceScope.launch(Dispatchers.Main) {
                         if (generation != lifecycleGeneration || destroyed) return@launch
+                        finishBoot(if (result == -4) BootOutcome.PORT_IN_USE else BootOutcome.START_FAILED)
+                        LogManager.record(ServiceEvent.START_FAILED)
                         val message = if (result == -4) {
                             getString(R.string.port_is_not_available, port).also {
                                 Toast.makeText(this@ProxyService, it, Toast.LENGTH_SHORT).show()
@@ -423,6 +464,8 @@ class ProxyService : Service() {
                 Log.e(TAG, "Failed to start proxy via JNA", e)
                 serviceScope.launch(Dispatchers.Main) {
                     if (generation != lifecycleGeneration || destroyed) return@launch
+                    finishBoot(BootOutcome.START_FAILED)
+                    LogManager.record(ServiceEvent.START_FAILED)
                     val message = getString(R.string.notification_start_failed)
                     _startupError.value = message
                     _startupInProgress.value = false
@@ -479,7 +522,7 @@ class ProxyService : Service() {
                         val dismissedUntil = store.ws80SuggestionDismissedUntil.first()
                         val neverSuggest = store.ws80SuggestionNever.first()
                         val suggestTarget = Ws80SuggestionPolicy.suggestTarget(
-                            isRunning = _isRunning.value && !stopInProgress,
+                            isRunning = _isRunning.value && !stopInProgress && store.routeMode.first() == RouteMode.MANUAL,
                             snapshot = suggestionSnapshot,
                             savedCfPlainWs80 = savedWs80,
                             savedCfWs80Wifi = savedWs80Wifi,
@@ -508,8 +551,8 @@ class ProxyService : Service() {
         val traffic = _sessionTraffic.value
         val status = getString(when (state) {
             ProxyConnectionState.LISTENING -> R.string.notification_waiting_telegram
-            ProxyConnectionState.CONNECTING, ProxyConnectionState.NO_AVAILABLE_ROUTE -> state.label
-            else -> R.string.notification_running
+            ProxyConnectionState.RELAYING_BYTES -> R.string.status_user_connected
+            else -> state.label
         })
         val total = traffic?.let { Formatter.formatFileSize(this, it.total) }
         val content = if (total == null) status else getString(R.string.notification_session, status, total)
@@ -593,6 +636,13 @@ class ProxyService : Service() {
         }
     }
 
+    private fun finishBoot(result: BootOutcome) {
+        if (bootAttempt) {
+            BootHistory.complete(this, result)
+            bootAttempt = false
+        }
+    }
+
     private fun stopProxy() {
         if (stopInProgress) return
         stopInProgress = true
@@ -610,6 +660,7 @@ class ProxyService : Service() {
                         releaseWakeLock()
                         updateRunningState(false)
                         inForeground = false
+                        LogManager.record(ServiceEvent.STOPPED)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                         } else {
@@ -706,7 +757,7 @@ class ProxyService : Service() {
         if (!isRunning) {
             _sessionTraffic.value = null
             _startupInProgress.value = false
-            _isVerifiedRunning.value = false
+            _activeProxyLink.value = null
             _connectionState.value = ProxyConnectionState.STOPPED
             clearWs80Suggestion(this, acknowledgeCurrentOutage = false)
             ws80AcknowledgedGeneration = 0L

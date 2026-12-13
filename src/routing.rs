@@ -1,4 +1,5 @@
 use crate::config::DcKey;
+use crate::config::{automatic_order, offers_ws_reserve, route_mode, RouteMode};
 use crate::trace::Route;
 use parking_lot::Mutex;
 use rand::Rng;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const CACHE_TTL: u64 = 12 * 60 * 60;
 const MAX_HINTS: usize = 64;
 const MAX_ROUTES: usize = 256;
+pub(crate) const TLS_PROBE_INTERVAL: Duration = Duration::from_secs(120);
 const MAX_BREAKERS: usize = 256;
 /// Maximum breaker entries a single `(epoch, dc, is_media, is_test)` scope may occupy,
 /// preventing any single failing DC/role from monopolizing the global `MAX_BREAKERS` table.
@@ -77,6 +79,7 @@ pub(crate) enum Evidence {
     Reachable,
     TransportVerified,
     ProtocolResponse,
+    ReplyLatency(u32),
     // Delivered-byte threshold. This does not certify session duration.
     Sustained,
     InvalidEnvelope,
@@ -97,7 +100,58 @@ enum State {
     Unavailable,
 }
 
+/// Only comparable responses count. A single slow request or a different
+/// address cannot demote a healthy route. A hold changes ordering only.
+const SLOW_REPLY_MS: u32 = 3000;
+const SLOW_WINDOW: Duration = Duration::from_secs(90);
+const SLOW_COUNT: u8 = 3;
+#[derive(Default)]
+pub(crate) struct ResponseQuality {
+    peer: Option<SocketAddr>,
+    last: Option<Instant>,
+    slow: u8,
+    hold: Option<Instant>,
+    latency_ms: Option<u32>,
+}
+impl ResponseQuality {
+    fn degraded(&self, now: Instant) -> bool {
+        self.hold.is_some_and(|until| now < until) || self.slow >= SLOW_COUNT
+    }
+    pub(crate) fn observe(
+        &mut self,
+        peer: Option<SocketAddr>,
+        ms: u32,
+        now: Instant,
+        tenure: Duration,
+    ) -> bool {
+        let before = self.degraded(now);
+        if self.peer != peer
+            || self
+                .last
+                .is_none_or(|t| now.saturating_duration_since(t) > SLOW_WINDOW)
+        {
+            self.slow = 0;
+            self.hold = None;
+        }
+        self.peer = peer;
+        self.last = Some(now);
+        self.latency_ms = Some(ms);
+        self.slow = if ms >= SLOW_REPLY_MS {
+            self.slow.saturating_add(1)
+        } else {
+            0
+        };
+        if self.slow == SLOW_COUNT {
+            self.hold = Some(now + tenure);
+        }
+        !before && self.degraded(now)
+    }
+}
+
 struct Health {
+    quality: ResponseQuality,
+    cf_timeout: Option<Instant>,
+
     failures: u8,
     last_failure: Option<Instant>,
     direct_dial_failures: Option<(Instant, u8)>,
@@ -117,6 +171,8 @@ impl Health {
     fn new(now: Instant) -> Self {
         Self {
             failures: 0,
+            quality: ResponseQuality::default(),
+            cf_timeout: None,
             last_failure: None,
             direct_dial_failures: None,
             cooldown: None,
@@ -135,6 +191,7 @@ impl Health {
     fn has_fresh_protocol_response(&self, now: Instant, ttl: Duration) -> bool {
         self.response
             && !self.probation
+            && !self.quality.degraded(now)
             && self
                 .last_protocol_response_at
                 .is_some_and(|at| now.saturating_duration_since(at) <= ttl)
@@ -145,7 +202,9 @@ impl Health {
             Some(until) if until > now && self.failures >= 5 => State::Unavailable,
             Some(until) if until > now => State::Cooldown,
             _ if self.probing => State::Probing,
-            _ if self.failures > 0 || self.probation => State::Degraded,
+            _ if self.failures > 0 || self.probation || self.quality.degraded(now) => {
+                State::Degraded
+            }
             _ if self.response => State::Healthy,
             _ => State::Unknown,
         }
@@ -237,7 +296,9 @@ fn read_hints(path: &std::path::Path, now: u64) -> Vec<Hint> {
 
 fn flush_hint_snapshot(path: PathBuf, pending: &Mutex<Option<Vec<Hint>>>) {
     let _guard = CACHE_IO.lock();
-    let Some(hints) = pending.lock().take() else { return };
+    let Some(hints) = pending.lock().take() else {
+        return;
+    };
     let tmp = path.with_extension("tmp");
     if let Ok(data) = serde_json::to_vec(&StoredHints { version: 1, hints }) {
         if std::fs::write(&tmp, data).is_ok() {
@@ -371,7 +432,7 @@ pub(crate) struct Manager {
     cooldown_tombstones: HashMap<BreakerKey, CooldownTombstone>,
     next_breaker_generation: u64,
     exhausted: HashMap<Scope, ExhaustedEntry>,
-    wifi_tls_probe_at: HashMap<Scope, Instant>,
+    tls_probe_at: HashMap<Scope, (Instant, Candidate)>,
     cf_tls_timeout_epoch: u64,
     cf_tls_timeout_domains: HashMap<String, Instant>,
     cf_tls_cooldown_until: Option<Instant>,
@@ -396,7 +457,7 @@ impl Default for Manager {
             cooldown_tombstones: HashMap::new(),
             next_breaker_generation: 1,
             exhausted: HashMap::new(),
-            wifi_tls_probe_at: HashMap::new(),
+            tls_probe_at: HashMap::new(),
             cf_tls_timeout_epoch: 0,
             cf_tls_timeout_domains: HashMap::new(),
             cf_tls_cooldown_until: None,
@@ -423,7 +484,7 @@ impl Manager {
             cooldown_tombstones: HashMap::new(),
             next_breaker_generation: 1,
             exhausted: HashMap::new(),
-            wifi_tls_probe_at: HashMap::new(),
+            tls_probe_at: HashMap::new(),
             cf_tls_timeout_epoch: 0,
             cf_tls_timeout_domains: HashMap::new(),
             cf_tls_cooldown_until: None,
@@ -458,11 +519,48 @@ impl Manager {
         if !automatic {
             return;
         }
+
+        if route_mode() != RouteMode::Manual {
+            let tls_unavailable = self.scope_tls_failing(scope, candidates, now);
+            let preferred = self.preferred.get(&scope).map(|p| &p.candidate);
+            // Stable sorting preserves configured order within each tier. Never
+            // compare handshake times across transports. An available verified
+            // TLS route outranks WS/80 even when that route had a faster dial.
+            candidates.sort_by_cached_key(|c| {
+                let h = self.health.get(&(scope, c.clone()));
+                let proven = h.is_some_and(|h| {
+                    h.has_fresh_protocol_response(now, self.policy.preference_ttl)
+                });
+                let slow = h.is_some_and(|h| h.quality.degraded(now));
+                let failed = h.is_some_and(|h| h.failures > 0 || h.probation);
+                let rank = match (c.secure, proven) {
+                    (true, true) => 0,
+                    (false, true) if tls_unavailable => 1,
+                    (true, _) if slow => 5,
+                    (true, _) if failed => 3,
+                    (true, _) => 2,
+                    (false, _) if c.kind == Route::Tcp => 6,
+                    _ => 4,
+                };
+                (
+                    rank,
+                    c.kind == Route::Tcp,
+                    preferred != Some(c),
+                    failed,
+                    slow,
+                )
+            });
+            return;
+        }
         let net_kind = crate::trace::NetworkKind::from_epoch(scope.epoch);
         let wifi_ws80_opt_in = net_kind == crate::trace::NetworkKind::Wifi
             && crate::config::CF_WS80_WIFI.load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(first) = candidates.iter().position(|candidate| candidate.kind == Route::CfWss) {
-            let count = candidates[first..].iter()
+        if let Some(first) = candidates
+            .iter()
+            .position(|candidate| candidate.kind == Route::CfWss)
+        {
+            let count = candidates[first..]
+                .iter()
                 .take_while(|candidate| candidate.kind == Route::CfWss)
                 .count();
             candidates[first..first + count].sort_by_cached_key(|candidate| {
@@ -489,7 +587,8 @@ impl Manager {
                                 && !state.probation
                                 && now.saturating_duration_since(state.updated)
                                     <= self.policy.preference_ttl)
-                                || state.has_fresh_protocol_response(now, self.policy.preference_ttl)
+                                || state
+                                    .has_fresh_protocol_response(now, self.policy.preference_ttl)
                         } else {
                             state.has_fresh_protocol_response(now, self.policy.preference_ttl)
                         };
@@ -501,7 +600,9 @@ impl Manager {
                         } else if state.failures > 0 || state.probation {
                             degraded = true;
                         }
-                        last_attempt = Some(last_attempt.map_or(state.updated, |prev| prev.max(state.updated)));
+                        last_attempt = Some(
+                            last_attempt.map_or(state.updated, |prev| prev.max(state.updated)),
+                        );
                     }
                 }
                 (
@@ -521,11 +622,26 @@ impl Manager {
         // connections avoid repeating ~5-6s TLS timeouts.
         // Never sums across different DCs, never carries across network epochs, and
         // never disables TLS for DirectWss or HTTP/2.
-        if wifi_ws80_opt_in && self.scope_tls_failing(scope, candidates, now) {
-            if let Some(ws80_idx) = candidates
-                .iter()
-                .position(|candidate| self.has_fresh_scope_ws80_proof(scope, candidate, now))
-            {
+        if let Some(ws80_idx) = candidates
+            .iter()
+            .position(|c| wifi_ws80_opt_in && self.has_fresh_fallback_proof(scope, c, now))
+        {
+            // A verified recovery outranks both the old plaintext preference
+            // and an earlier, still broken Direct route on the next connection.
+            if let Some(tls_idx) = candidates.iter().position(|candidate| {
+                candidate.secure
+                    && candidate.kind != Route::Tcp
+                    && self
+                        .health
+                        .get(&(scope, candidate.clone()))
+                        .is_some_and(|state| {
+                            state.has_fresh_protocol_response(now, self.policy.preference_ttl)
+                        })
+            }) {
+                candidates[..=tls_idx].rotate_right(1);
+                return;
+            }
+            if self.scope_tls_failing(scope, candidates, now) {
                 candidates[..=ws80_idx].rotate_right(1);
                 return;
             }
@@ -545,17 +661,26 @@ impl Manager {
             })
             .map(|hint| hint.host.as_str());
         let preferred = self.preferred.get(&scope).map(|pref| &pref.candidate);
-        let mut direct = candidates.iter().filter(|candidate| candidate.kind == Route::DirectWss);
-        let direct_cooling = direct.next().is_some_and(|candidate| self.direct_dial_cooling(scope, candidate, now))
+        let mut direct = candidates
+            .iter()
+            .filter(|candidate| candidate.kind == Route::DirectWss);
+        let direct_cooling = direct
+            .next()
+            .is_some_and(|candidate| self.direct_dial_cooling(scope, candidate, now))
             && direct.all(|candidate| self.direct_dial_cooling(scope, candidate, now));
         if direct_cooling {
             let eligible = |candidate: &Candidate| {
                 matches!(candidate.kind, Route::CfWss | Route::WorkerWss)
-                    && self.health.get(&(scope, candidate.clone())).is_some_and(|state| {
-                        state.has_fresh_protocol_response(now, self.policy.preference_ttl)
-                    })
+                    && self
+                        .health
+                        .get(&(scope, candidate.clone()))
+                        .is_some_and(|state| {
+                            state.has_fresh_protocol_response(now, self.policy.preference_ttl)
+                        })
             };
-            let index = candidates.iter().position(|candidate| preferred == Some(candidate) && eligible(candidate))
+            let index = candidates
+                .iter()
+                .position(|candidate| preferred == Some(candidate) && eligible(candidate))
                 .or_else(|| candidates.iter().position(eligible));
             if let Some(index) = index {
                 candidates[..=index].rotate_right(1);
@@ -581,6 +706,32 @@ impl Manager {
         }
     }
 
+    /// Direct and known-good WSS go first for media. Try a protocol-verified
+    /// HTTP/2 lane before unknown CF edges and plaintext fallback. Failed or
+    /// persistently slow Direct paths cannot keep displacing a working lane.
+    pub(crate) fn h2_position(
+        &self,
+        scope: Scope,
+        candidates: &[Candidate],
+        now: Instant,
+    ) -> usize {
+        if route_mode() == RouteMode::Manual {
+            return 0;
+        }
+        candidates
+            .iter()
+            .take_while(|c| {
+                if !c.secure {
+                    return false;
+                }
+                let h = self.health.get(&(scope, (*c).clone()));
+                h.is_some_and(|h| h.has_fresh_protocol_response(now, self.policy.preference_ttl))
+                    || (c.kind == Route::DirectWss
+                        && h.is_none_or(|h| h.failures == 0 && !h.quality.degraded(now)))
+            })
+            .count()
+    }
+
     /// True when TLS/443 routes (`DirectWss` or secure `CfWss`/`WorkerWss`) for this
     /// exact `(epoch, signed DC, role, test)` have failed and no TLS/443 route for this
     /// scope is currently confirmed healthy.
@@ -594,6 +745,7 @@ impl Manager {
                 return false;
             }
             if state.failures > 0
+                || state.quality.degraded(now)
                 || state.probation
                 || state.cooldown.is_some_and(|until| until > now)
             {
@@ -605,8 +757,10 @@ impl Manager {
 
     /// True when this exact `(scope, candidate)` is an unencrypted WS/80 route with a
     /// fresh confirmed MTProto `ProtocolResponse` (never TCP connect or HTTP 101 alone).
-    fn has_fresh_scope_ws80_proof(&self, scope: Scope, candidate: &Candidate, now: Instant) -> bool {
-        if candidate.secure || !matches!(candidate.kind, Route::CfWss | Route::WorkerWss) {
+    fn has_fresh_fallback_proof(&self, scope: Scope, candidate: &Candidate, now: Instant) -> bool {
+        if candidate.secure
+            || (candidate.kind == Route::Tcp && route_mode() != RouteMode::Automatic)
+        {
             return false;
         }
         self.health
@@ -614,44 +768,68 @@ impl Manager {
             .is_some_and(|state| state.has_fresh_protocol_response(now, self.policy.preference_ttl))
     }
 
-    /// Periodically selects one bounded TLS/443 candidate for a background safe probe
-    /// when Wi-Fi WS/80 opt-in is actively bypassing failing TLS/443 for this scope.
-    /// Returns `None` if probing is not due, not on Wi-Fi opt-in, or TLS is already healthy.
-    pub(crate) fn take_wifi_tls_probe_candidate(
+    /// An actual response on an allowed reserve path can schedule one verified
+    /// TLS recovery probe for this exact scope after the quiet period.
+    pub(crate) fn take_tls_probe_candidate(
         &mut self,
         scope: Scope,
         candidates: &[Candidate],
         now: Instant,
     ) -> Option<Candidate> {
-        const WIFI_TLS_PROBE_INTERVAL: Duration = Duration::from_secs(120);
-        if crate::trace::NetworkKind::from_epoch(scope.epoch) != crate::trace::NetworkKind::Wifi
-            || !crate::config::CF_WS80_WIFI.load(std::sync::atomic::Ordering::Relaxed)
+        if !offers_ws_reserve(scope.epoch) {
+            return None;
+        }
+        self.tls_probe_at.retain(|k, (at, _)| {
+            k.epoch >= scope.epoch
+                && now.saturating_duration_since(*at) <= self.policy.preference_ttl
+        });
+        let last = self.tls_probe_at.get(&scope);
+        if last.is_some_and(|(at, _)| now.saturating_duration_since(*at) < TLS_PROBE_INTERVAL)
+            || !self.scope_tls_failing(scope, candidates, now)
+            || !candidates
+                .iter()
+                .any(|c| self.has_fresh_fallback_proof(scope, c, now))
         {
             return None;
         }
-        self.wifi_tls_probe_at.retain(|k, _| k.epoch == scope.epoch);
-        if !self.scope_tls_failing(scope, candidates, now) {
-            return None;
-        }
-        if self
-            .wifi_tls_probe_at
-            .get(&scope)
-            .is_some_and(|last| now.saturating_duration_since(*last) < WIFI_TLS_PROBE_INTERVAL)
-        {
-            return None;
+        // CF and Worker lists are shuffled per session. Advance by exact identity
+        // instead of an index, wrapping to the first eligible identity as needed.
+        fn key(c: &Candidate) -> (u8, &str, &str) {
+            (c.kind as u8, &c.host, &c.target)
         }
         let tls_candidate = candidates
             .iter()
-            .find(|c| {
-                c.secure
-                    && matches!(c.kind, Route::DirectWss | Route::CfWss)
-                    && self
-                        .health
-                        .get(&(scope, (*c).clone()))
-                        .is_none_or(|h| !h.probing)
-            })?
+            .filter(|c| {
+                if !c.secure
+                    || c.kind == Route::Tcp
+                    || self.health.get(&(scope, (*c).clone())).is_some_and(|h| {
+                        h.probing
+                            || h.quality.hold.is_some_and(|until| now < until)
+                            || h.cooldown.is_some_and(|until| now < until)
+                    })
+                {
+                    return false;
+                }
+                if c.kind == Route::CfWss
+                    && self.cf_gate_applies(scope, now)
+                    && self.cf_tls_timeout_epoch == scope.epoch
+                    && (self.cf_tls_probing
+                        || self.cf_tls_cooldown_until.is_some_and(|until| now < until))
+                {
+                    return false;
+                }
+                let family = Self::breaker_key(scope, c);
+                self.family.get(&family).is_none_or(|f| {
+                    f.in_flight == 0 && f.open_until.is_none_or(|until| now >= until)
+                }) && self
+                    .cooldown_tombstones
+                    .get(&family)
+                    .is_none_or(|t| now >= t.open_until)
+            })
+            .min_by_key(|c| (last.is_some_and(|(_, prev)| key(c) <= key(prev)), key(c)))?
             .clone();
-        self.wifi_tls_probe_at.insert(scope, now);
+        self.tls_probe_at
+            .insert(scope, (now, tls_candidate.clone()));
         Some(tls_candidate)
     }
 
@@ -666,10 +844,7 @@ impl Manager {
 
     fn has_healthy_route(&self, epoch: u64, kind: Route) -> bool {
         self.health.iter().any(|((scope, candidate), state)| {
-            scope.epoch == epoch
-                && candidate.kind == kind
-                && state.response
-                && !state.probation
+            scope.epoch == epoch && candidate.kind == kind && state.response && !state.probation
         })
     }
 
@@ -716,6 +891,35 @@ impl Manager {
         self.cf_tls_cooldown_until = None;
         self.cf_tls_probing = false;
         self.cf_tls_cooldown_steps = 0;
+    }
+
+    /// The two-domain timeout breaker is still useful against dropped SYNs.
+    /// In managed modes require actual TCP/TLS timeout evidence for this
+    /// signed DC as well. A media outage cannot pre-empt an untried main DC.
+    fn cf_gate_applies(&self, scope: Scope, now: Instant) -> bool {
+        route_mode() == RouteMode::Manual
+            || self.health.iter().any(|((key, c), h)| {
+                *key == scope
+                    && c.kind == Route::CfWss
+                    && c.secure
+                    && h.cf_timeout.is_some_and(|t| {
+                        now.saturating_duration_since(t) <= CF_TLS_EPOCH_COOLDOWN_MAX
+                    })
+            })
+    }
+
+    pub(crate) fn scoped_cf_gate(&mut self, scope: Scope, now: Instant) -> CfTlsEpochGate {
+        if !self.cf_gate_applies(scope, now) {
+            return CfTlsEpochGate::Allow;
+        }
+        self.check_cf_tls_epoch_gate(scope.epoch, now)
+    }
+
+    pub(crate) fn record_cf_path_timeout(&mut self, scope: Scope, c: &Candidate, now: Instant) {
+        if let Some(health) = self.health.get_mut(&(scope, c.clone())) {
+            health.cf_timeout = Some(now);
+        }
+        self.record_cf_tls_connect_failure(scope.epoch, c, FailureClass::Timeout, now);
     }
 
     pub(crate) fn record_cf_tls_connect_failure(
@@ -818,13 +1022,16 @@ impl Manager {
     fn direct_dial_cooling(&self, scope: Scope, candidate: &Candidate, now: Instant) -> bool {
         crate::trace::NetworkKind::from_epoch(scope.epoch) == crate::trace::NetworkKind::Cellular
             && candidate.kind == Route::DirectWss
-            && self.health.get(&(scope, candidate.clone())).is_some_and(|state| {
-                state.cooldown.is_some_and(|until| now < until)
-                    && state.direct_dial_failures.is_some_and(|(at, failures)| {
-                        failures >= self.policy.failures_before_cooldown
-                            && now.saturating_duration_since(at) <= self.policy.failure_window
-                    })
-            })
+            && self
+                .health
+                .get(&(scope, candidate.clone()))
+                .is_some_and(|state| {
+                    state.cooldown.is_some_and(|until| now < until)
+                        && state.direct_dial_failures.is_some_and(|(at, failures)| {
+                            failures >= self.policy.failures_before_cooldown
+                                && now.saturating_duration_since(at) <= self.policy.failure_window
+                        })
+                })
     }
 
     fn breaker_key(scope: Scope, candidate: &Candidate) -> BreakerKey {
@@ -967,9 +1174,11 @@ impl Manager {
     ) -> Result<(bool, Option<(FamilyAttempt, u64)>), SkipReason> {
         let family_key = Self::breaker_key(scope, candidate);
         let attempt = if matches!(candidate.kind, Route::CfWss | Route::WorkerWss) {
-            let expired_restore = self.cooldown_tombstones.get(&family_key).copied().filter(|tomb| {
-                now >= tomb.open_until && !self.family.contains_key(&family_key)
-            });
+            let expired_restore = self
+                .cooldown_tombstones
+                .get(&family_key)
+                .copied()
+                .filter(|tomb| now >= tomb.open_until && !self.family.contains_key(&family_key));
             self.prune_cooldown_tombstones(scope.epoch, now);
             if !self.family.contains_key(&family_key)
                 && self
@@ -981,11 +1190,7 @@ impl Manager {
             }
             if !self.family.contains_key(&family_key) {
                 self.prune_breakers(scope.epoch, now);
-                let scope_count = self
-                    .family
-                    .keys()
-                    .filter(|k| k.scope == scope)
-                    .count();
+                let scope_count = self.family.keys().filter(|k| k.scope == scope).count();
                 if scope_count >= MAX_BREAKERS_PER_SCOPE {
                     // Single scope reached its fair quota: only evict an inactive entry
                     // from this same scope; never spill into other DCs' capacity.
@@ -1217,7 +1422,12 @@ impl Manager {
         })
     }
 
-    fn start_route(&mut self, scope: Scope, candidate: &Candidate, now: Instant) -> Result<bool, SkipReason> {
+    fn start_route(
+        &mut self,
+        scope: Scope,
+        candidate: &Candidate,
+        now: Instant,
+    ) -> Result<bool, SkipReason> {
         if !self.health.contains_key(&(scope, candidate.clone())) && self.health.len() >= MAX_ROUTES
         {
             let oldest = self
@@ -1273,6 +1483,30 @@ impl Manager {
             }
             state.endpoints.insert(peer, evidence);
         }
+        if let Evidence::ReplyLatency(ms) = evidence {
+            let changed = state.quality.observe(peer, ms, now, self.policy.min_tenure);
+            crate::trace::event(
+                "quality_sample",
+                format_args!(
+                    "kind={:?} secure={} dc={} media={} ms={ms} slow={}",
+                    candidate.kind,
+                    candidate.secure,
+                    scope.dc.dc,
+                    scope.dc.is_media,
+                    state.quality.slow
+                ),
+            );
+            if changed {
+                crate::trace::event(
+                    "quality_degraded",
+                    format_args!(
+                        "kind={:?} secure={} dc={} media={} reason=slow_replies",
+                        candidate.kind, candidate.secure, scope.dc.dc, scope.dc.is_media
+                    ),
+                );
+            }
+            return None;
+        }
         let previous_state = state.state(now);
         let mut removed_hint = false;
         if evidence == Evidence::InvalidEnvelope {
@@ -1280,23 +1514,32 @@ impl Manager {
             state.last_protocol_response_at = None;
             state.sustained = 0;
             state.probation = true;
-            if self.preferred.get(&scope).is_some_and(|entry| entry.candidate == *candidate) {
+            if self
+                .preferred
+                .get(&scope)
+                .is_some_and(|entry| entry.candidate == *candidate)
+            {
                 self.preferred.remove(&scope);
             }
             if scope.dc.is_test == 0 && candidate.cacheable() {
                 let identity = network_identity(scope.epoch);
                 let previous_len = self.hints.len();
                 self.hints.retain(|hint| {
-                    hint.network != identity || hint.dc != scope.dc.dc
-                        || hint.media != (scope.dc.is_media != 0) || hint.host != candidate.host
+                    hint.network != identity
+                        || hint.dc != scope.dc.dc
+                        || hint.media != (scope.dc.is_media != 0)
+                        || hint.host != candidate.host
                 });
                 removed_hint = self.hints.len() < previous_len;
             }
         }
         if candidate.kind == Route::DirectWss {
             state.direct_dial_failures = if evidence == Evidence::NetworkDialFailure {
-                let (window_start, count) = state.direct_dial_failures
-                    .filter(|(at, _)| now.saturating_duration_since(*at) <= self.policy.failure_window)
+                let (window_start, count) = state
+                    .direct_dial_failures
+                    .filter(|(at, _)| {
+                        now.saturating_duration_since(*at) <= self.policy.failure_window
+                    })
                     .unwrap_or((now, 0));
                 Some((window_start, count.saturating_add(1)))
             } else {
@@ -1304,9 +1547,13 @@ impl Manager {
             };
         }
         match evidence {
-            Evidence::Reachable => {}
-            Evidence::TransportVerified => state.verified = true,
+            Evidence::Reachable | Evidence::ReplyLatency(_) => {}
+            Evidence::TransportVerified => {
+                state.verified = true;
+                state.cf_timeout = None;
+            }
             Evidence::ProtocolResponse | Evidence::Sustained => {
+                state.cf_timeout = None;
                 state.failures = 0;
                 state.cooldown = None;
                 state.probation = false;
@@ -1318,7 +1565,12 @@ impl Manager {
                     state.sustained = state.sustained.saturating_add(1).min(8);
                 }
             }
-            Evidence::DialFailure | Evidence::NetworkDialFailure | Evidence::PeerFailure | Evidence::ResponseTimeout | Evidence::TransportError(_) | Evidence::InvalidEnvelope => {
+            Evidence::DialFailure
+            | Evidence::NetworkDialFailure
+            | Evidence::PeerFailure
+            | Evidence::ResponseTimeout
+            | Evidence::TransportError(_)
+            | Evidence::InvalidEnvelope => {
                 if state.last_failure.is_none_or(|previous| {
                     now.saturating_duration_since(previous) > self.policy.failure_window
                 }) && !state.probation
@@ -1332,15 +1584,15 @@ impl Manager {
                 // route open for immediate re-auth, while still cooling down persistently wrong
                 // endpoints after 4 consecutive -404 responses.
                 let cooldown_threshold = if evidence == Evidence::TransportError(-404) {
-                    self.policy.failures_before_cooldown.saturating_mul(2).max(4)
+                    self.policy
+                        .failures_before_cooldown
+                        .saturating_mul(2)
+                        .max(4)
                 } else {
                     self.policy.failures_before_cooldown
                 };
                 if state.failures >= cooldown_threshold || state.probation {
-                    let steps = state
-                        .failures
-                        .saturating_sub(cooldown_threshold)
-                        .min(6);
+                    let steps = state.failures.saturating_sub(cooldown_threshold).min(6);
                     let delay = self.policy.initial_backoff.saturating_mul(1 << steps);
                     let jitter = Duration::from_millis(
                         rand::thread_rng().gen_range(0..=self.policy.jitter_ms),
@@ -1352,6 +1604,7 @@ impl Manager {
         }
         let new_state = state.state(now);
         let score = state.sustained;
+        let state_quality_is_degraded = state.quality.degraded(now);
         if candidate.kind == Route::CfWss
             && candidate.secure
             && matches!(
@@ -1375,8 +1628,11 @@ impl Manager {
         if !matches!(evidence, Evidence::ProtocolResponse | Evidence::Sustained) {
             return removed_hint.then(|| self.queue_hint_snapshot()).flatten();
         }
-        // Keep raw TCP in its configured fallback position even after it responds.
-        if candidate.kind == Route::Tcp {
+        if state_quality_is_degraded {
+            return None;
+        }
+        // Manual mode keeps TCP in its original fallback position.
+        if candidate.kind == Route::Tcp && route_mode() != RouteMode::Automatic {
             return None;
         }
         let current = self.preferred.get_mut(&scope);
@@ -1385,15 +1641,29 @@ impl Manager {
                 preferred.evidence = now;
             } else {
                 let preferred_health = self.health.get(&(scope, preferred.candidate.clone()));
-                let was_healthy =
-                    preferred_health.is_some_and(|health| health.response && !health.probation);
+                let was_healthy = preferred_health.is_some_and(|health| {
+                    health.has_fresh_protocol_response(now, self.policy.preference_ttl)
+                });
+                let was_slow = preferred_health.is_some_and(|health| health.quality.degraded(now));
                 let exceeds_margin = evidence == Evidence::Sustained
                     && now.saturating_duration_since(preferred.since) >= self.policy.min_tenure
                     && score
                         >= preferred_health
                             .map_or(0, |health| health.sustained)
                             .saturating_add(self.policy.score_margin);
-                if was_healthy && !exceeds_margin {
+                let tls_recovery = candidate.secure != preferred.candidate.secure
+                    && offers_ws_reserve(scope.epoch)
+                    && automatic_order();
+                if tls_recovery
+                    && !candidate.secure
+                    && preferred_health.is_some_and(|h| {
+                        h.has_fresh_protocol_response(now, self.policy.preference_ttl)
+                    })
+                {
+                    return None;
+                }
+                let recovered_tls = tls_recovery && candidate.secure;
+                if was_healthy && !exceeds_margin && !recovered_tls {
                     return None;
                 }
                 *preferred = Preferred {
@@ -1404,7 +1674,13 @@ impl Manager {
                 self.record_preference(
                     scope,
                     candidate,
-                    if was_healthy {
+                    if recovered_tls {
+                        "tls_recovered"
+                    } else if was_slow {
+                        "slow_replies"
+                    } else if !candidate.secure {
+                        "tls_unavailable"
+                    } else if was_healthy {
                         "sustained"
                     } else {
                         "previous_unhealthy"
@@ -1420,7 +1696,15 @@ impl Manager {
                     evidence: now,
                 },
             );
-            self.record_preference(scope, candidate, "first_response");
+            self.record_preference(
+                scope,
+                candidate,
+                if !candidate.secure && route_mode() == RouteMode::Automatic {
+                    "tls_unavailable"
+                } else {
+                    "first_response"
+                },
+            );
         }
 
         let identity = network_identity(scope.epoch);
@@ -1464,7 +1748,10 @@ impl Manager {
     }
 
     pub(crate) fn retry_cooled_routes(&mut self, epoch: u64, now: Instant) -> bool {
-        if self.next_retry.is_some_and(|(seen, next)| seen == epoch && next > now) {
+        if self
+            .next_retry
+            .is_some_and(|(seen, next)| seen == epoch && next > now)
+        {
             return false;
         }
         self.next_retry = Some((epoch, now + Duration::from_secs(15)));
@@ -1496,18 +1783,25 @@ impl Manager {
         self.changes.push_front((
             scope.epoch,
             serde_json::json!({
-                "dc": dc, "test": scope.dc.is_test != 0, "kind": candidate.kind, "reason": reason,
+                "dc": dc, "test": scope.dc.is_test != 0, "kind": candidate.kind,
+                "secure": candidate.secure, "reason": reason,
             }),
         ));
         crate::trace::event(
             "route_preferred",
             format_args!(
-                "dc={} media={} test={} kind={:?} host={} reason={reason}",
+                "dc={} media={} test={} kind={:?} host={} reason={reason} secure={} port={}",
                 scope.dc.dc,
-                scope.dc.is_media,
-                scope.dc.is_test,
+                scope.dc.is_media != 0,
+                scope.dc.is_test != 0,
                 candidate.kind,
-                crate::trace::allowlisted_host(&candidate.host)
+                crate::trace::allowlisted_host(&candidate.host),
+                candidate.secure,
+                if candidate.secure || candidate.kind == Route::Tcp {
+                    443
+                } else {
+                    80
+                }
             ),
         );
     }
@@ -1598,7 +1892,7 @@ impl Manager {
                     active_routes += 1;
                 }
             }
-            if let Some(lat) = health.latency_ms {
+            if let Some(lat) = health.quality.latency_ms.or(health.latency_ms) {
                 latency_ms = Some(latency_ms.map_or(lat, |cur| cur.min(lat)));
             }
             if let Some(until) = health.cooldown.filter(|u| *u > now) {
@@ -1637,6 +1931,7 @@ impl Manager {
 
         serde_json::json!({
             "transport": name,
+            "port": if secure || kind==Route::Tcp {443} else {80},
             "endpoint": last_endpoint,
             "secure": secure,
             "enabled": user_allowed,
@@ -1666,7 +1961,10 @@ impl Manager {
                 let health = self.health.get(&(*scope, preferred.candidate.clone()))?;
                 Some((scope.dc.dc, scope.dc.is_media != 0, serde_json::json!({
                     "dc": scope.dc.dc, "media": scope.dc.is_media != 0, "test": scope.dc.is_test != 0,
-                    "kind": preferred.candidate.kind, "state": format!("{:?}", health.state(now)),
+                    "kind": preferred.candidate.kind, "secure": preferred.candidate.secure,
+                    "state": format!("{:?}", health.state(now)),
+                    "replyMs": health.quality.latency_ms,
+                    "port": if preferred.candidate.secure || preferred.candidate.kind==Route::Tcp {443} else {80},
                     "host": crate::trace::allowlisted_host(&preferred.candidate.host),
                     "tlsVerified": health.verified, "endpointCount": health.endpoints.len(),
                 })))
@@ -1705,30 +2003,42 @@ impl Manager {
         let working_routes = self
             .health
             .iter()
-            .filter(|((scope, _), state)| scope.epoch == epoch && state.response && !state.probation)
+            .filter(|((scope, _), state)| {
+                scope.epoch == epoch && state.response && !state.probation
+            })
             .count();
         let net_kind = crate::trace::NetworkKind::from_epoch(epoch);
         let cf_enabled = crate::config::CFPROXY_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
-        let ws80_cell = crate::config::CFPROXY_PLAIN_WS80.load(std::sync::atomic::Ordering::Relaxed);
-        let ws80_wifi = crate::config::CF_WS80_WIFI.load(std::sync::atomic::Ordering::Relaxed);
+        let ws80_cell = route_mode() == RouteMode::Automatic
+            || (route_mode() == RouteMode::Manual
+                && crate::config::CFPROXY_PLAIN_WS80.load(std::sync::atomic::Ordering::Relaxed));
+        let ws80_wifi = crate::config::cloudflare_wifi_ws80_enabled();
         let ws80_allowed = match net_kind {
             crate::trace::NetworkKind::Cellular => cf_enabled && ws80_cell,
             crate::trace::NetworkKind::Wifi => cf_enabled && ws80_wifi,
             _ => false,
         };
-        let worker_ws80_allowed = net_kind == crate::trace::NetworkKind::Wifi && ws80_wifi;
-        let tcp_allowed = crate::config::TCP_FALLBACK_ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+        let worker_ws80_allowed = offers_ws_reserve(epoch);
+        let tcp_allowed = crate::config::allows_tcp_fallback();
         let transports = vec![
             self.transport_diag(epoch, now, "DirectWss", Route::DirectWss, true, true),
             self.transport_diag(epoch, now, "CfWss443", Route::CfWss, true, cf_enabled),
             self.transport_diag(epoch, now, "CfWs80", Route::CfWss, false, ws80_allowed),
             self.transport_diag(epoch, now, "WorkerWss443", Route::WorkerWss, true, true),
-            self.transport_diag(epoch, now, "WorkerWs80", Route::WorkerWss, false, worker_ws80_allowed),
+            self.transport_diag(
+                epoch,
+                now,
+                "WorkerWs80",
+                Route::WorkerWss,
+                false,
+                worker_ws80_allowed,
+            ),
             crate::cf_h2::diagnostics_json(epoch, now),
             self.transport_diag(epoch, now, "TcpFallback", Route::Tcp, false, tcp_allowed),
         ];
         serde_json::json!({
             "network": net_kind as u8,
+            "mode": route_mode() as i32,
             "generation": crate::trace::NetworkKind::generation(epoch),
             "active": crate::config::STATS.connections_active.load(std::sync::atomic::Ordering::Relaxed),
             "lastPayloadSeconds": self.last_payload.filter(|(seen, _)| *seen == epoch)
@@ -1797,16 +2107,30 @@ impl<'a> RouteUse<'a> {
     }
 
     pub(crate) fn observe_connect_failure(&mut self, class: FailureClass, at_network_dial: bool) {
-        let evidence = if at_network_dial { Evidence::NetworkDialFailure } else { Evidence::DialFailure };
+        let evidence = if at_network_dial {
+            Evidence::NetworkDialFailure
+        } else {
+            Evidence::DialFailure
+        };
         self.observe_at(evidence, None, class, Instant::now());
     }
 
     pub(crate) fn observe(&mut self, evidence: Evidence, peer: Option<SocketAddr>) {
-        let class = if evidence == Evidence::ResponseTimeout { FailureClass::Timeout } else { FailureClass::Transport };
+        let class = if evidence == Evidence::ResponseTimeout {
+            FailureClass::Timeout
+        } else {
+            FailureClass::Transport
+        };
         self.observe_at(evidence, peer, class, Instant::now());
     }
 
-    fn observe_at(&mut self, evidence: Evidence, peer: Option<SocketAddr>, class: FailureClass, now: Instant) {
+    fn observe_at(
+        &mut self,
+        evidence: Evidence,
+        peer: Option<SocketAddr>,
+        class: FailureClass,
+        now: Instant,
+    ) {
         let mut manager = self.manager.lock();
         if self.scope.epoch != crate::trace::network() {
             return;
@@ -1814,13 +2138,22 @@ impl<'a> RouteUse<'a> {
         // Per-DC/per-role MTProto TransportError (e.g. -404) proves the underlying
         // transport reached Telegram; it must only degrade this (Scope, Candidate)
         // and must NOT open the cross-DC family circuit breaker.
-        if matches!(evidence, Evidence::TransportError(_) | Evidence::InvalidEnvelope) {
+        if matches!(
+            evidence,
+            Evidence::TransportError(_) | Evidence::InvalidEnvelope
+        ) {
             if let Some((_, gen)) = self.family.take() {
                 manager.finish_family_gen(self.scope, self.candidate, Some(gen), None, now);
             }
         } else {
             let outcome = match (self.family.map(|(k, _)| k), evidence) {
-                (_, Evidence::DialFailure | Evidence::NetworkDialFailure | Evidence::PeerFailure | Evidence::ResponseTimeout) => Some(class),
+                (
+                    _,
+                    Evidence::DialFailure
+                    | Evidence::NetworkDialFailure
+                    | Evidence::PeerFailure
+                    | Evidence::ResponseTimeout,
+                ) => Some(class),
                 (Some(FamilyAttempt::Dial), Evidence::TransportVerified | Evidence::Reachable)
                 | (_, Evidence::ProtocolResponse | Evidence::Sustained) => Some(FailureClass::None),
                 _ => None,
@@ -1870,7 +2203,8 @@ impl Drop for RouteUse<'_> {
             manager.finish_family_gen(self.scope, self.candidate, Some(gen), None, Instant::now());
         }
         if self.route_probe {
-            if let Some(health) = manager.health
+            if let Some(health) = manager
+                .health
                 .get_mut(&(self.scope, self.candidate.clone()))
             {
                 health.probing = false;
@@ -1917,7 +2251,13 @@ mod tests {
         let fresh = route(Route::CfWss, "kws2.fresh.example");
         let verified = route(Route::CfWss, "kws2.verified.example");
         let tcp = route(Route::Tcp, "");
-        let original = [direct.clone(), failed.clone(), fresh.clone(), verified.clone(), tcp.clone()];
+        let original = [
+            direct.clone(),
+            failed.clone(),
+            fresh.clone(),
+            verified.clone(),
+            tcp.clone(),
+        ];
 
         let _ = routes.start_route(media, &failed, now);
         routes.record(media, &failed, Evidence::DialFailure, None, now);
@@ -1927,7 +2267,16 @@ mod tests {
         let mut ordered = original.clone();
         routes.order(media, &mut ordered, now, true);
         // Main's verified endpoint must not reorder media's own CF candidates.
-        assert_eq!(ordered, [direct.clone(), fresh.clone(), verified.clone(), failed.clone(), tcp.clone()]);
+        assert_eq!(
+            ordered,
+            [
+                direct.clone(),
+                fresh.clone(),
+                verified.clone(),
+                failed.clone(),
+                tcp.clone()
+            ]
+        );
         assert!(!routes.health.contains_key(&(media, ordered[1].clone())));
 
         let mut ordered = original.clone();
@@ -1981,7 +2330,10 @@ mod tests {
         assert_eq!(candidates, [b, a.clone()]);
         let after = now + Duration::from_secs(3);
         assert_eq!(routes.start(media, &a, after), Ok((true, None)));
-        assert_eq!(routes.start(media, &a, after), Err(SkipReason::RouteProbing));
+        assert_eq!(
+            routes.start(media, &a, after),
+            Err(SkipReason::RouteProbing)
+        );
     }
 
     #[test]
@@ -1997,7 +2349,13 @@ mod tests {
 
         let _ = routes.start_route(scope, &preferred_cf, now);
         routes.record(scope, &preferred_cf, Evidence::ProtocolResponse, None, now);
-        let mut candidates = [direct.clone(), worker.clone(), first_cf.clone(), preferred_cf.clone(), tcp.clone()];
+        let mut candidates = [
+            direct.clone(),
+            worker.clone(),
+            first_cf.clone(),
+            preferred_cf.clone(),
+            tcp.clone(),
+        ];
         routes.order(scope, &mut candidates, now, true);
         assert_eq!(candidates, [direct, worker, preferred_cf, first_cf, tcp]);
     }
@@ -2079,9 +2437,15 @@ mod tests {
     fn open_family(routes: &mut Manager, scope: Scope, now: Instant) -> Candidate {
         let candidate = route(Route::CfWss, "fallback.example");
         for _ in 0..FAMILY_THRESHOLD {
-            assert_eq!(routes.start(scope, &candidate, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(scope, &candidate, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
         }
-        assert_eq!(routes.start(scope, &candidate, now), Err(SkipReason::FamilyBudget));
+        assert_eq!(
+            routes.start(scope, &candidate, now),
+            Err(SkipReason::FamilyBudget)
+        );
         for _ in 0..FAMILY_THRESHOLD {
             routes.finish_family(scope, &candidate, Some(FailureClass::Timeout), now);
         }
@@ -2093,21 +2457,33 @@ mod tests {
         let mut routes = manager();
         let now = Instant::now();
         let dc2 = key(9, false, false);
-        let dc5 = Scope { dc: DcKey::new(5, false, false), ..dc2 };
+        let dc5 = Scope {
+            dc: DcKey::new(5, false, false),
+            ..dc2
+        };
         let cf = open_family(&mut routes, dc2, now);
         // Same (DC, role, endpoint) enters cooldown, while independent DC5 is not blocked.
         assert_eq!(routes.start(dc2, &cf, now), Err(SkipReason::FamilyCooling));
-        assert_eq!(routes.start(dc5, &cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc5, &cf, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         routes.finish_family(dc5, &cf, None, now);
         let direct = route(Route::DirectWss, "kws5.web.telegram.org");
         assert_eq!(routes.start(dc5, &direct, now), Ok((false, None)));
         let worker = route(Route::WorkerWss, "worker.example");
-        assert_eq!(routes.start(dc5, &worker, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc5, &worker, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         let new_epoch = Scope { epoch: 17, ..dc2 };
         routes.order(new_epoch, &mut [], now, true);
         // Completion from the previous network no longer has an entry.
         routes.finish_family(dc2, &cf, Some(FailureClass::Tls), now);
-        assert_eq!(routes.start(new_epoch, &cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(new_epoch, &cf, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         assert_eq!(routes.diagnostics(17, now)["cloudflare"]["state"], "closed");
     }
 
@@ -2116,15 +2492,27 @@ mod tests {
         let mut routes = manager();
         let mut now = Instant::now();
         let dc2 = key(9, false, false);
-        let dc5 = Scope { dc: DcKey::new(5, false, false), ..dc2 };
+        let dc5 = Scope {
+            dc: DcKey::new(5, false, false),
+            ..dc2
+        };
         let cf = open_family(&mut routes, dc2, now);
         for delay in [4, 8, 16, 32, 64, 64] {
-            assert_eq!(routes.start(dc2, &cf, now + Duration::from_secs(delay - 1)), Err(SkipReason::FamilyCooling));
+            assert_eq!(
+                routes.start(dc2, &cf, now + Duration::from_secs(delay - 1)),
+                Err(SkipReason::FamilyCooling)
+            );
             now += Duration::from_secs(delay);
-            assert_eq!(routes.start(dc2, &cf, now), Ok((false, Some(FamilyAttempt::Probe))));
+            assert_eq!(
+                routes.start(dc2, &cf, now),
+                Ok((false, Some(FamilyAttempt::Probe)))
+            );
             // Second concurrent probe on the same (dc2, cf) is blocked; independent dc5 is not.
             assert_eq!(routes.start(dc2, &cf, now), Err(SkipReason::FamilyCooling));
-            assert_eq!(routes.start(dc5, &cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(dc5, &cf, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
             routes.finish_family(dc5, &cf, None, now);
             routes.finish_family(dc2, &cf, Some(FailureClass::Timeout), now);
         }
@@ -2138,18 +2526,37 @@ mod tests {
         let cf = open_family(&mut routes, scope, now);
         let after = now + Duration::from_secs(4);
         let (route_probe, family) = routes.start_with_gen(scope, &cf, after).unwrap();
-        assert_eq!(family.map(|(attempt, _)| attempt), Some(FamilyAttempt::Probe));
+        assert_eq!(
+            family.map(|(attempt, _)| attempt),
+            Some(FamilyAttempt::Probe)
+        );
         let routes = Mutex::new(routes);
-        let probe = RouteUse { manager: &routes, scope, candidate: &cf, route_probe, family, started: after };
+        let probe = RouteUse {
+            manager: &routes,
+            scope,
+            candidate: &cf,
+            route_probe,
+            family,
+            started: after,
+        };
         assert!(routes.lock().retry_cooled_routes(scope.epoch, after));
-        assert_eq!(routes.lock().start(scope, &cf, after), Err(SkipReason::FamilyCooling));
+        assert_eq!(
+            routes.lock().start(scope, &cf, after),
+            Err(SkipReason::FamilyCooling)
+        );
         drop(probe);
-        assert_eq!(routes.lock().start(scope, &cf, after), Ok((false, Some(FamilyAttempt::Probe))));
+        assert_eq!(
+            routes.lock().start(scope, &cf, after),
+            Ok((false, Some(FamilyAttempt::Probe)))
+        );
     }
 
     #[test]
     fn simultaneous_half_open_requests_admit_one_probe_per_scope_endpoint() {
-        use std::sync::{atomic::{AtomicUsize, Ordering}, Barrier};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
 
         let now = Instant::now();
         let scope = key(9, false, false);
@@ -2163,10 +2570,20 @@ mod tests {
                 let (routes, cf, barrier, admitted) = (&routes, &cf, &barrier, &admitted);
                 threads.spawn(move || {
                     barrier.wait();
-                    let attempt = routes.lock().start_with_gen(scope, cf, now + Duration::from_secs(4));
+                    let attempt =
+                        routes
+                            .lock()
+                            .start_with_gen(scope, cf, now + Duration::from_secs(4));
                     let permit = attempt.ok().map(|(route_probe, family)| {
                         admitted.fetch_add(1, Ordering::Relaxed);
-                        RouteUse { manager: routes, scope, candidate: cf, route_probe, family, started: now }
+                        RouteUse {
+                            manager: routes,
+                            scope,
+                            candidate: cf,
+                            route_probe,
+                            family,
+                            started: now,
+                        }
                     });
                     barrier.wait();
                     drop(permit);
@@ -2185,21 +2602,47 @@ mod tests {
         let routes = Mutex::new(routes);
         let attempt = |now| {
             let (route_probe, family) = routes.lock().start_with_gen(scope, &cf, now).unwrap();
-            RouteUse { manager: &routes, scope, candidate: &cf, route_probe, family, started: now }
+            RouteUse {
+                manager: &routes,
+                scope,
+                candidate: &cf,
+                route_probe,
+                family,
+                started: now,
+            }
         };
         let after = now + Duration::from_secs(4);
         let mut probe = attempt(after);
         probe.observe_at(Evidence::TransportVerified, None, FailureClass::None, after);
-        assert_eq!(routes.lock().start(scope, &cf, after), Err(SkipReason::FamilyCooling));
+        assert_eq!(
+            routes.lock().start(scope, &cf, after),
+            Err(SkipReason::FamilyCooling)
+        );
         assert!(routes.lock().preferred.get(&scope).is_none());
-        probe.observe_at(Evidence::ResponseTimeout, None, FailureClass::Timeout, after);
-        assert_eq!(routes.lock().diagnostics(scope.epoch, after)["cloudflare"]["state"], "open");
+        probe.observe_at(
+            Evidence::ResponseTimeout,
+            None,
+            FailureClass::Timeout,
+            after,
+        );
+        assert_eq!(
+            routes.lock().diagnostics(scope.epoch, after)["cloudflare"]["state"],
+            "open"
+        );
         drop(probe);
 
         let retried = after + Duration::from_secs(8);
         let mut probe = attempt(retried);
-        probe.observe_at(Evidence::ProtocolResponse, None, FailureClass::None, retried);
-        assert_eq!(routes.lock().diagnostics(scope.epoch, retried)["cloudflare"]["state"], "closed");
+        probe.observe_at(
+            Evidence::ProtocolResponse,
+            None,
+            FailureClass::None,
+            retried,
+        );
+        assert_eq!(
+            routes.lock().diagnostics(scope.epoch, retried)["cloudflare"]["state"],
+            "closed"
+        );
         assert_eq!(routes.lock().preferred.get(&scope).unwrap().candidate, cf);
     }
 
@@ -2227,10 +2670,20 @@ mod tests {
         routes.record(main, &working, Evidence::ProtocolResponse, None, now);
 
         let mut main_candidates = vec![untested.clone(), working.clone()];
-        routes.order(main, &mut main_candidates, now + Duration::from_secs(1), true);
+        routes.order(
+            main,
+            &mut main_candidates,
+            now + Duration::from_secs(1),
+            true,
+        );
         assert_eq!(main_candidates[0], working);
         let mut media_candidates = vec![untested.clone(), working.clone()];
-        routes.order(media, &mut media_candidates, now + Duration::from_secs(1), true);
+        routes.order(
+            media,
+            &mut media_candidates,
+            now + Duration::from_secs(1),
+            true,
+        );
         assert_eq!(
             media_candidates,
             vec![untested, working],
@@ -2248,14 +2701,32 @@ mod tests {
         let cell_epoch = (1u64 << 3) | 2; // cellular
         let wifi_epoch = (2u64 << 3) | 1; // wifi
         let cell_main = key(cell_epoch, false, false);
-        let cell_dc4_media = Scope { epoch: cell_epoch, dc: DcKey::new(4, true, false) };
+        let cell_dc4_media = Scope {
+            epoch: cell_epoch,
+            dc: DcKey::new(4, true, false),
+        };
         let wifi_main = key(wifi_epoch, false, false);
         let mut routes = manager();
 
         let direct = route(Route::DirectWss, "kws2.web.telegram.org");
-        let ws80 = Candidate::new(Route::CfWss, "kws2.good.example".into(), "good.example".into(), false);
-        let ws80_dc4 = Candidate::new(Route::CfWss, "kws4.good.example".into(), "good.example".into(), false);
-        let ws80_other = Candidate::new(Route::CfWss, "kws4.other.example".into(), "other.example".into(), false);
+        let ws80 = Candidate::new(
+            Route::CfWss,
+            "kws2.good.example".into(),
+            "good.example".into(),
+            false,
+        );
+        let ws80_dc4 = Candidate::new(
+            Route::CfWss,
+            "kws4.good.example".into(),
+            "good.example".into(),
+            false,
+        );
+        let ws80_other = Candidate::new(
+            Route::CfWss,
+            "kws4.other.example".into(),
+            "other.example".into(),
+            false,
+        );
 
         // On cellular: DirectWss fails repeatedly and enters cooldown.
         let _ = routes.start(cell_main, &direct, now).unwrap();
@@ -2274,7 +2745,12 @@ mod tests {
         assert_eq!(main_candidates[0], ws80);
 
         let mut override_candidates = vec![
-            Candidate::new(Route::DirectWss, direct.host.clone(), "192.0.2.1".into(), true),
+            Candidate::new(
+                Route::DirectWss,
+                direct.host.clone(),
+                "192.0.2.1".into(),
+                true,
+            ),
             ws80.clone(),
         ];
         routes.order(cell_main, &mut override_candidates, now, true);
@@ -2284,7 +2760,6 @@ mod tests {
         let mut recovering = vec![direct.clone(), ws80.clone()];
         routes.order(cell_main, &mut recovering, after_cooldown, true);
         assert_eq!(recovering[0], direct);
-
 
         // Main DC2 evidence must not promote a route for unrelated media.
         let mut media_candidates = vec![direct.clone(), ws80_other.clone(), ws80_dc4.clone()];
@@ -2298,7 +2773,12 @@ mod tests {
 
         // Switching to Wi-Fi (new epoch) starts clean and keeps DirectWss first.
         let mut wifi_candidates = vec![direct.clone(), ws80.clone()];
-        routes.order(wifi_main, &mut wifi_candidates, now + Duration::from_secs(1), true);
+        routes.order(
+            wifi_main,
+            &mut wifi_candidates,
+            now + Duration::from_secs(1),
+            true,
+        );
         assert_eq!(wifi_candidates[0], direct);
     }
 
@@ -2308,8 +2788,18 @@ mod tests {
         let scope = key((1u64 << 3) | 2, false, false);
         let media = key((1u64 << 3) | 2, true, false);
         let mut routes = manager();
-        let good = Candidate::new(Route::CfWss, "kws2.good.example".into(), "good.example".into(), false);
-        let bad = Candidate::new(Route::CfWss, "kws2.bad.example".into(), "bad.example".into(), false);
+        let good = Candidate::new(
+            Route::CfWss,
+            "kws2.good.example".into(),
+            "good.example".into(),
+            false,
+        );
+        let bad = Candidate::new(
+            Route::CfWss,
+            "kws2.bad.example".into(),
+            "bad.example".into(),
+            false,
+        );
 
         // Establish a healthy WS/80 route.
         let (_, _) = routes.start(scope, &good, now).unwrap();
@@ -2322,9 +2812,20 @@ mod tests {
             let _ = routes.start(media, &bad, now);
             routes.finish_family(media, &bad, Some(FailureClass::Timeout), now);
         }
-        assert_eq!(routes.diagnostics(scope.epoch, now)["cloudflare"]["state"], "closed");
-        let dc4_media = Scope { epoch: scope.epoch, dc: DcKey::new(4, true, false) };
-        let good_dc4 = Candidate::new(Route::CfWss, "kws4.good.example".into(), "good.example".into(), false);
+        assert_eq!(
+            routes.diagnostics(scope.epoch, now)["cloudflare"]["state"],
+            "closed"
+        );
+        let dc4_media = Scope {
+            epoch: scope.epoch,
+            dc: DcKey::new(4, true, false),
+        };
+        let good_dc4 = Candidate::new(
+            Route::CfWss,
+            "kws4.good.example".into(),
+            "good.example".into(),
+            false,
+        );
         // Two concurrent in-flight dials must both be admitted while healthy CF exists.
         assert!(routes.start(media, &good, now).is_ok());
         assert!(routes.start(dc4_media, &good_dc4, now).is_ok());
@@ -2334,18 +2835,42 @@ mod tests {
     fn mtproto_transport_error_on_one_dc_never_opens_family_breaker_for_other_dcs() {
         let now = Instant::now();
         let epoch = crate::trace::network();
-        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let dc2 = Scope { epoch, dc: DcKey::new(2, false, false) };
-        let cf_dc1 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
-        let cf_dc2 = Candidate::new(Route::CfWss, "kws2.cf.example".into(), "cf.example".into(), true);
+        let dc1 = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let dc2 = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let cf_dc1 = Candidate::new(
+            Route::CfWss,
+            "kws1.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
+        let cf_dc2 = Candidate::new(
+            Route::CfWss,
+            "kws2.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
         let routes = Mutex::new(manager());
 
         for _ in 0..6 {
             if let Ok(mut ru) = RouteUse::start(&routes, dc1, &cf_dc1) {
-                ru.observe_at(Evidence::TransportError(-404), None, FailureClass::Transport, now);
+                ru.observe_at(
+                    Evidence::TransportError(-404),
+                    None,
+                    FailureClass::Transport,
+                    now,
+                );
             }
         }
-        assert_eq!(routes.lock().diagnostics(epoch, now)["cloudflare"]["state"], "closed");
+        assert_eq!(
+            routes.lock().diagnostics(epoch, now)["cloudflare"]["state"],
+            "closed"
+        );
         assert!(RouteUse::start(&routes, dc2, &cf_dc2).is_ok());
     }
 
@@ -2353,8 +2878,14 @@ mod tests {
     fn diagnostics_reports_healthy_dc2_alongside_exhausted_dc1() {
         let now = Instant::now();
         let epoch = (3u64 << 3) | 1;
-        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let dc2 = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let dc1 = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let dc2 = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
         let direct_dc2 = route(Route::DirectWss, "kws2.web.telegram.org");
         let mut routes = manager();
 
@@ -2396,7 +2927,8 @@ mod tests {
         assert!(direct.cacheable());
         let identity_before = *NETWORK_ID.lock();
         set_network_identity(scope.epoch, 134);
-        let path = std::env::temp_dir().join(format!("tgws-revoked-hint-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("tgws-revoked-hint-{}.json", std::process::id()));
         let mut routes = manager();
         routes.path = Some(path.clone());
         routes.start(scope, &direct, now).unwrap();
@@ -2439,21 +2971,46 @@ mod tests {
     fn dc1_cf_failure_does_not_block_independent_dc2() {
         let now = Instant::now();
         let epoch = (4u64 << 3) | 1; // cold epoch with no prior healthy routes
-        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let dc2 = Scope { epoch, dc: DcKey::new(2, false, false) };
-        let cf_dc1 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
-        let cf_dc2 = Candidate::new(Route::CfWss, "kws2.cf.example".into(), "cf.example".into(), true);
+        let dc1 = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let dc2 = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let cf_dc1 = Candidate::new(
+            Route::CfWss,
+            "kws1.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
+        let cf_dc2 = Candidate::new(
+            Route::CfWss,
+            "kws2.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
         let mut routes = manager();
 
         for _ in 0..FAMILY_THRESHOLD {
-            assert_eq!(routes.start(dc1, &cf_dc1, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(dc1, &cf_dc1, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
         }
         for _ in 0..FAMILY_THRESHOLD {
             routes.finish_family(dc1, &cf_dc1, Some(FailureClass::Timeout), now);
         }
         // DC1 is cooled down, DC2 must remain admitted even on a cold epoch.
-        assert_eq!(routes.start(dc1, &cf_dc1, now), Err(SkipReason::FamilyCooling));
-        assert_eq!(routes.start(dc2, &cf_dc2, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc1, &cf_dc1, now),
+            Err(SkipReason::FamilyCooling)
+        );
+        assert_eq!(
+            routes.start(dc2, &cf_dc2, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         routes.finish_family(dc2, &cf_dc2, Some(FailureClass::None), now);
         routes.record(dc2, &cf_dc2, Evidence::ProtocolResponse, None, now);
         assert_eq!(routes.diagnostics(epoch, now)["workingRoutes"], 1);
@@ -2463,72 +3020,158 @@ mod tests {
     fn dc1_media_cf_failure_does_not_block_dc1_main() {
         let now = Instant::now();
         let epoch = (5u64 << 3) | 1;
-        let dc1_media = Scope { epoch, dc: DcKey::new(1, true, false) };
-        let dc1_main = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let cf_media = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
-        let cf_main = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
+        let dc1_media = Scope {
+            epoch,
+            dc: DcKey::new(1, true, false),
+        };
+        let dc1_main = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let cf_media = Candidate::new(
+            Route::CfWss,
+            "kws1.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
+        let cf_main = Candidate::new(
+            Route::CfWss,
+            "kws1.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
         let mut routes = manager();
 
         for _ in 0..FAMILY_THRESHOLD {
-            assert_eq!(routes.start(dc1_media, &cf_media, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(dc1_media, &cf_media, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
         }
         for _ in 0..FAMILY_THRESHOLD {
             routes.finish_family(dc1_media, &cf_media, Some(FailureClass::Timeout), now);
         }
-        assert_eq!(routes.start(dc1_media, &cf_media, now), Err(SkipReason::FamilyCooling));
-        assert_eq!(routes.start(dc1_main, &cf_main, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc1_media, &cf_media, now),
+            Err(SkipReason::FamilyCooling)
+        );
+        assert_eq!(
+            routes.start(dc1_main, &cf_main, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
     }
 
     #[test]
     fn failing_cf_endpoint_does_not_block_alternative_cf_endpoint_on_same_dc() {
         let now = Instant::now();
         let epoch = (6u64 << 3) | 1;
-        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let cf_bad = Candidate::new(Route::CfWss, "kws1.bad.example".into(), "bad.example".into(), true);
-        let cf_good = Candidate::new(Route::CfWss, "kws1.good.example".into(), "good.example".into(), true);
+        let dc1 = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let cf_bad = Candidate::new(
+            Route::CfWss,
+            "kws1.bad.example".into(),
+            "bad.example".into(),
+            true,
+        );
+        let cf_good = Candidate::new(
+            Route::CfWss,
+            "kws1.good.example".into(),
+            "good.example".into(),
+            true,
+        );
         let mut routes = manager();
 
         for _ in 0..FAMILY_THRESHOLD {
-            assert_eq!(routes.start(dc1, &cf_bad, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(dc1, &cf_bad, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
         }
         for _ in 0..FAMILY_THRESHOLD {
             routes.finish_family(dc1, &cf_bad, Some(FailureClass::Timeout), now);
         }
-        assert_eq!(routes.start(dc1, &cf_bad, now), Err(SkipReason::FamilyCooling));
-        assert_eq!(routes.start(dc1, &cf_good, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc1, &cf_bad, now),
+            Err(SkipReason::FamilyCooling)
+        );
+        assert_eq!(
+            routes.start(dc1, &cf_good, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
     }
 
     #[test]
     fn multi_account_concurrent_dcs_isolate_failing_dc1_from_healthy_dc2_and_dc5() {
         let now = Instant::now();
         let epoch = (7u64 << 3) | 1;
-        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let dc2 = Scope { epoch, dc: DcKey::new(2, false, false) };
-        let dc5 = Scope { epoch, dc: DcKey::new(5, false, false) };
-        let cf_dc1 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
-        let cf_dc2 = Candidate::new(Route::CfWss, "kws2.cf.example".into(), "cf.example".into(), true);
-        let cf_dc5 = Candidate::new(Route::CfWss, "kws5.cf.example".into(), "cf.example".into(), true);
+        let dc1 = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let dc2 = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let dc5 = Scope {
+            epoch,
+            dc: DcKey::new(5, false, false),
+        };
+        let cf_dc1 = Candidate::new(
+            Route::CfWss,
+            "kws1.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
+        let cf_dc2 = Candidate::new(
+            Route::CfWss,
+            "kws2.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
+        let cf_dc5 = Candidate::new(
+            Route::CfWss,
+            "kws5.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
         let mut routes = manager();
 
         // Account A (DC1) hits repeated timeouts and enters bounded backoff.
         for _ in 0..FAMILY_THRESHOLD {
-            assert_eq!(routes.start(dc1, &cf_dc1, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(dc1, &cf_dc1, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
         }
         for _ in 0..FAMILY_THRESHOLD {
             routes.finish_family(dc1, &cf_dc1, Some(FailureClass::Timeout), now);
         }
-        assert_eq!(routes.start(dc1, &cf_dc1, now), Err(SkipReason::FamilyCooling));
+        assert_eq!(
+            routes.start(dc1, &cf_dc1, now),
+            Err(SkipReason::FamilyCooling)
+        );
 
         // Account B (DC2) and Account C (DC5) connect concurrently without interference.
-        assert_eq!(routes.start(dc2, &cf_dc2, now), Ok((false, Some(FamilyAttempt::Dial))));
-        assert_eq!(routes.start(dc5, &cf_dc5, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc2, &cf_dc2, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
+        assert_eq!(
+            routes.start(dc5, &cf_dc5, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         routes.finish_family(dc2, &cf_dc2, Some(FailureClass::None), now);
         routes.record(dc2, &cf_dc2, Evidence::ProtocolResponse, None, now);
         routes.finish_family(dc5, &cf_dc5, Some(FailureClass::None), now);
         routes.record(dc5, &cf_dc5, Evidence::ProtocolResponse, None, now);
 
         // DC1 remains cooled down (protected against reconnect storms) while DC2 and DC5 stay healthy.
-        assert_eq!(routes.start(dc1, &cf_dc1, now + Duration::from_secs(2)), Err(SkipReason::FamilyCooling));
+        assert_eq!(
+            routes.start(dc1, &cf_dc1, now + Duration::from_secs(2)),
+            Err(SkipReason::FamilyCooling)
+        );
         assert_eq!(routes.diagnostics(epoch, now)["workingRoutes"], 2);
     }
 
@@ -2536,9 +3179,18 @@ mod tests {
     fn worker_failure_does_not_cool_other_worker_with_same_destination() {
         let now = Instant::now();
         let epoch = (11u64 << 3) | 1;
-        let dc1_main = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let dc1_media = Scope { epoch, dc: DcKey::new(1, true, false) };
-        let dc2_main = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let dc1_main = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let dc1_media = Scope {
+            epoch,
+            dc: DcKey::new(1, true, false),
+        };
+        let dc2_main = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
         let worker_a = Candidate::new(
             Route::WorkerWss,
             "worker-a.example".into(),
@@ -2555,29 +3207,53 @@ mod tests {
 
         // Four dial timeouts on Worker A cool only Worker A for DC1 main.
         for _ in 0..FAMILY_THRESHOLD {
-            assert_eq!(routes.start(dc1_main, &worker_a, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(dc1_main, &worker_a, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
         }
         for _ in 0..FAMILY_THRESHOLD {
             routes.finish_family(dc1_main, &worker_a, Some(FailureClass::Timeout), now);
         }
-        assert_eq!(routes.start(dc1_main, &worker_a, now), Err(SkipReason::FamilyCooling));
+        assert_eq!(
+            routes.start(dc1_main, &worker_a, now),
+            Err(SkipReason::FamilyCooling)
+        );
 
         // Independent Worker B with the same Telegram destination IP is NOT blocked.
-        assert_eq!(routes.start(dc1_main, &worker_b, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc1_main, &worker_b, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         routes.finish_family(dc1_main, &worker_b, Some(FailureClass::None), now);
         routes.record(dc1_main, &worker_b, Evidence::ProtocolResponse, None, now);
 
         // Same Worker A on media role and on DC2 is also isolated.
-        assert_eq!(routes.start(dc1_media, &worker_a, now), Ok((false, Some(FamilyAttempt::Dial))));
-        assert_eq!(routes.start(dc2_main, &worker_a, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc1_media, &worker_a, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
+        assert_eq!(
+            routes.start(dc2_main, &worker_a, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
 
         // After cooldown expires, Worker A admits exactly one half-open probe.
         let after = now + Duration::from_secs(5);
-        assert_eq!(routes.start(dc1_main, &worker_a, after), Ok((false, Some(FamilyAttempt::Probe))));
-        assert_eq!(routes.start(dc1_main, &worker_a, after), Err(SkipReason::FamilyCooling));
+        assert_eq!(
+            routes.start(dc1_main, &worker_a, after),
+            Ok((false, Some(FamilyAttempt::Probe)))
+        );
+        assert_eq!(
+            routes.start(dc1_main, &worker_a, after),
+            Err(SkipReason::FamilyCooling)
+        );
         // Cancelling the probe releases the slot cleanly.
         routes.finish_family(dc1_main, &worker_a, None, after);
-        assert_eq!(routes.start(dc1_main, &worker_a, after), Ok((false, Some(FamilyAttempt::Probe))));
+        assert_eq!(
+            routes.start(dc1_main, &worker_a, after),
+            Ok((false, Some(FamilyAttempt::Probe)))
+        );
     }
 
     #[test]
@@ -2589,7 +3265,10 @@ mod tests {
         // Populate 6 DCs x 2 roles x 32 CF endpoints = 384 distinct breakers in the same epoch.
         for dc in 1i32..=6 {
             for media in [false, true] {
-                let scope = Scope { epoch, dc: DcKey::new(dc, media, false) };
+                let scope = Scope {
+                    epoch,
+                    dc: DcKey::new(dc, media, false),
+                };
                 for idx in 0..32 {
                     let cand = Candidate::new(
                         Route::CfWss,
@@ -2597,25 +3276,52 @@ mod tests {
                         format!("cf-{idx}.example"),
                         true,
                     );
-                    assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+                    assert_eq!(
+                        routes.start(scope, &cand, now),
+                        Ok((false, Some(FamilyAttempt::Dial)))
+                    );
                     routes.finish_family(scope, &cand, Some(FailureClass::None), now);
                 }
             }
         }
-        assert!(routes.family.len() <= MAX_BREAKERS, "family len {} exceeded cap {}", routes.family.len(), MAX_BREAKERS);
+        assert!(
+            routes.family.len() <= MAX_BREAKERS,
+            "family len {} exceeded cap {}",
+            routes.family.len(),
+            MAX_BREAKERS
+        );
         assert!(routes.health.len() <= MAX_ROUTES);
 
         // Add one active cooldown breaker and one active in-flight permit.
-        let scope_keep = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let cooling_cand = Candidate::new(Route::CfWss, "kws1.cooling.example".into(), "cooling.example".into(), true);
+        let scope_keep = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let cooling_cand = Candidate::new(
+            Route::CfWss,
+            "kws1.cooling.example".into(),
+            "cooling.example".into(),
+            true,
+        );
         for _ in 0..FAMILY_THRESHOLD {
-            assert_eq!(routes.start(scope_keep, &cooling_cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(scope_keep, &cooling_cand, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
         }
         for _ in 0..FAMILY_THRESHOLD {
             routes.finish_family(scope_keep, &cooling_cand, Some(FailureClass::Timeout), now);
         }
-        let inflight_cand = Candidate::new(Route::CfWss, "kws1.inflight.example".into(), "inflight.example".into(), true);
-        assert_eq!(routes.start(scope_keep, &inflight_cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+        let inflight_cand = Candidate::new(
+            Route::CfWss,
+            "kws1.inflight.example".into(),
+            "inflight.example".into(),
+            true,
+        );
+        assert_eq!(
+            routes.start(scope_keep, &inflight_cand, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
 
         // Advance time by 2 hours in the SAME epoch and trigger order().
         let later = now + Duration::from_secs(2 * 3600);
@@ -2624,15 +3330,25 @@ mod tests {
 
         // Stale entries are gone; active in-flight permit is preserved.
         assert_eq!(routes.family.len(), 1);
-        assert!(routes.family.contains_key(&Manager::breaker_key(scope_keep, &inflight_cand)));
+        assert!(routes
+            .family
+            .contains_key(&Manager::breaker_key(scope_keep, &inflight_cand)));
     }
 
     #[test]
     fn stale_evicted_breaker_attempt_cannot_mutate_recreated_breaker() {
         let now = Instant::now();
         let epoch = (13u64 << 3) | 1;
-        let scope = Scope { epoch, dc: DcKey::new(2, false, false) };
-        let cand = Candidate::new(Route::CfWss, "kws2.reborn.example".into(), "reborn.example".into(), true);
+        let scope = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let cand = Candidate::new(
+            Route::CfWss,
+            "kws2.reborn.example".into(),
+            "reborn.example".into(),
+            true,
+        );
         let mut routes = manager();
 
         let (_, first_attempt) = routes.start_with_gen(scope, &cand, now).unwrap();
@@ -2642,7 +3358,9 @@ mod tests {
         // Evict by TTL in same epoch.
         let later = now + Duration::from_secs(2 * 3600);
         routes.prune_breakers(epoch, later);
-        assert!(!routes.family.contains_key(&Manager::breaker_key(scope, &cand)));
+        assert!(!routes
+            .family
+            .contains_key(&Manager::breaker_key(scope, &cand)));
 
         // Recreate fresh breaker with a newer generation.
         let (_, second_attempt) = routes.start_with_gen(scope, &cand, later).unwrap();
@@ -2650,8 +3368,17 @@ mod tests {
         assert_ne!(old_gen, new_gen);
 
         // Late failure from old_gen must NOT alter the new breaker's in_flight or failure count.
-        routes.finish_family_gen(scope, &cand, Some(old_gen), Some(FailureClass::Timeout), later);
-        let fresh = routes.family.get(&Manager::breaker_key(scope, &cand)).unwrap();
+        routes.finish_family_gen(
+            scope,
+            &cand,
+            Some(old_gen),
+            Some(FailureClass::Timeout),
+            later,
+        );
+        let fresh = routes
+            .family
+            .get(&Manager::breaker_key(scope, &cand))
+            .unwrap();
         assert_eq!(fresh.in_flight, 1);
         assert_eq!(fresh.consecutive, 0);
     }
@@ -2660,55 +3387,125 @@ mod tests {
     fn ws80_failure_does_not_cool_wss443_on_same_cf_domain() {
         let now = Instant::now();
         let epoch = (14u64 << 3) | 1;
-        let scope = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let ws80 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), false);
-        let wss443 = Candidate::new(Route::CfWss, "kws1.cf.example".into(), "cf.example".into(), true);
+        let scope = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let ws80 = Candidate::new(
+            Route::CfWss,
+            "kws1.cf.example".into(),
+            "cf.example".into(),
+            false,
+        );
+        let wss443 = Candidate::new(
+            Route::CfWss,
+            "kws1.cf.example".into(),
+            "cf.example".into(),
+            true,
+        );
         let mut routes = manager();
 
         for _ in 0..FAMILY_THRESHOLD {
-            assert_eq!(routes.start(scope, &ws80, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(scope, &ws80, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
         }
         for _ in 0..FAMILY_THRESHOLD {
             routes.finish_family(scope, &ws80, Some(FailureClass::Timeout), now);
         }
-        assert_eq!(routes.start(scope, &ws80, now), Err(SkipReason::FamilyCooling));
-        assert_eq!(routes.start(scope, &wss443, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(scope, &ws80, now),
+            Err(SkipReason::FamilyCooling)
+        );
+        assert_eq!(
+            routes.start(scope, &wss443, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
     }
 
     #[test]
     fn diagnostics_reports_all_seven_transports_and_auto_eligibility_without_secrets() {
         let now = Instant::now();
         let wifi_epoch = crate::trace::change_network(1, 7771, true);
-        let prev_wifi = crate::config::CF_WS80_WIFI.swap(false, std::sync::atomic::Ordering::Relaxed);
-        let prev_h2 = crate::cf_h2::CF_H2_MEDIA_ENABLED.swap(false, std::sync::atomic::Ordering::Relaxed);
-        let prev_cf = crate::config::CFPROXY_ENABLED.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let prev_wifi =
+            crate::config::CF_WS80_WIFI.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let prev_h2 =
+            crate::cf_h2::CF_H2_MEDIA_ENABLED.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let prev_cf =
+            crate::config::CFPROXY_ENABLED.swap(true, std::sync::atomic::Ordering::Relaxed);
 
         let mut routes = manager();
-        let dc2_main = Scope { epoch: wifi_epoch, dc: DcKey::new(2, false, false) };
-        let direct = Candidate::new(Route::DirectWss, "kws2.web.telegram.org".into(), "149.154.167.220".into(), true);
+        let dc2_main = Scope {
+            epoch: wifi_epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let direct = Candidate::new(
+            Route::DirectWss,
+            "kws2.web.telegram.org".into(),
+            "149.154.167.220".into(),
+            true,
+        );
 
         // Single protocol response is NOT enough for AUTO eligibility.
         assert!(routes.start(dc2_main, &direct, now).is_ok());
         routes.record(dc2_main, &direct, Evidence::ProtocolResponse, None, now);
         let diag1 = routes.diagnostics(wifi_epoch, now);
         let transports1 = diag1["transports"].as_array().expect("transports array");
-        let names: Vec<&str> = transports1.iter().filter_map(|t| t["transport"].as_str()).collect();
+        let names: Vec<&str> = transports1
+            .iter()
+            .filter_map(|t| t["transport"].as_str())
+            .collect();
         assert_eq!(
             names,
-            vec!["DirectWss", "CfWss443", "CfWs80", "WorkerWss443", "WorkerWs80", "CfH2Media", "TcpFallback"]
+            vec![
+                "DirectWss",
+                "CfWss443",
+                "CfWs80",
+                "WorkerWss443",
+                "WorkerWs80",
+                "CfH2Media",
+                "TcpFallback"
+            ]
         );
-        let direct1 = transports1.iter().find(|t| t["transport"] == "DirectWss").unwrap();
-        assert_eq!(direct1["auto_eligible"], false, "single probe must not prove stability");
+        let direct1 = transports1
+            .iter()
+            .find(|t| t["transport"] == "DirectWss")
+            .unwrap();
+        assert_eq!(
+            direct1["auto_eligible"], false,
+            "single probe must not prove stability"
+        );
         assert_eq!(direct1["verified_responses"], 1);
-        let cf_ws80_off = transports1.iter().find(|t| t["transport"] == "CfWs80").unwrap();
+        let cf_ws80_off = transports1
+            .iter()
+            .find(|t| t["transport"] == "CfWs80")
+            .unwrap();
         assert_eq!(cf_ws80_off["enabled"], false);
         assert_eq!(cf_ws80_off["auto_eligible"], false);
 
         // Sustained protocol responses (>= 2) make DirectWss AUTO-eligible.
-        routes.record(dc2_main, &direct, Evidence::Sustained, None, now + Duration::from_secs(1));
-        routes.record(dc2_main, &direct, Evidence::Sustained, None, now + Duration::from_secs(2));
+        routes.record(
+            dc2_main,
+            &direct,
+            Evidence::Sustained,
+            None,
+            now + Duration::from_secs(1),
+        );
+        routes.record(
+            dc2_main,
+            &direct,
+            Evidence::Sustained,
+            None,
+            now + Duration::from_secs(2),
+        );
         let diag2 = routes.diagnostics(wifi_epoch, now + Duration::from_secs(2));
-        let direct2 = diag2["transports"].as_array().unwrap().iter().find(|t| t["transport"] == "DirectWss").unwrap();
+        let direct2 = diag2["transports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["transport"] == "DirectWss")
+            .unwrap();
         assert_eq!(direct2["auto_eligible"], true);
         assert_eq!(direct2["dc"], 2);
         assert_eq!(direct2["role"], "main");
@@ -2734,7 +3531,10 @@ mod tests {
         for i in 0..MAX_BREAKERS {
             let dc = (i % 5 + 1) as i32;
             let media = (i / 5) % 2 == 1;
-            let scope = Scope { epoch, dc: DcKey::new(dc, media, false) };
+            let scope = Scope {
+                epoch,
+                dc: DcKey::new(dc, media, false),
+            };
             let cand = Candidate::new(
                 Route::CfWss,
                 format!("kws{dc}.cool{i}.example"),
@@ -2742,7 +3542,10 @@ mod tests {
                 true,
             );
             for _ in 0..FAMILY_THRESHOLD {
-                assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+                assert_eq!(
+                    routes.start(scope, &cand, now),
+                    Ok((false, Some(FamilyAttempt::Dial)))
+                );
             }
             for _ in 0..FAMILY_THRESHOLD {
                 routes.finish_family(scope, &cand, Some(FailureClass::Timeout), now);
@@ -2751,27 +3554,42 @@ mod tests {
         assert_eq!(routes.family.len(), MAX_BREAKERS);
 
         // 257th distinct CF key MUST be refused without growing past MAX_BREAKERS.
-        let overflow_scope = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let overflow_scope = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
         let overflow_cand = Candidate::new(
             Route::CfWss,
             "kws2.overflow.example".into(),
             "overflow.example".into(),
             true,
         );
-        assert_eq!(routes.start(overflow_scope, &overflow_cand, now), Err(SkipReason::FamilyBudget));
+        assert_eq!(
+            routes.start(overflow_scope, &overflow_cand, now),
+            Err(SkipReason::FamilyBudget)
+        );
         assert_eq!(routes.family.len(), MAX_BREAKERS);
 
         // Existing active cooldowns remain intact and DirectWss is unaffected.
-        let first_scope = Scope { epoch, dc: DcKey::new(1, false, false) };
+        let first_scope = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
         let first_cand = Candidate::new(
             Route::CfWss,
             "kws1.cool0.example".into(),
             "cool0.example".into(),
             true,
         );
-        assert_eq!(routes.start(first_scope, &first_cand, now), Err(SkipReason::FamilyCooling));
+        assert_eq!(
+            routes.start(first_scope, &first_cand, now),
+            Err(SkipReason::FamilyCooling)
+        );
         let direct = route(Route::DirectWss, "kws2.web.telegram.org");
-        assert_eq!(routes.start(overflow_scope, &direct, now), Ok((false, None)));
+        assert_eq!(
+            routes.start(overflow_scope, &direct, now),
+            Ok((false, None))
+        );
 
         // After cooldowns expire, inactive entries can be evicted for the new key while staying <= 256.
         let later = now + Duration::from_secs(120);
@@ -2789,14 +3607,20 @@ mod tests {
         for i in 0..MAX_BREAKERS {
             let dc = (i % 5 + 1) as i32;
             let media = (i / 5) % 2 == 1;
-            let scope = Scope { epoch, dc: DcKey::new(dc, media, false) };
+            let scope = Scope {
+                epoch,
+                dc: DcKey::new(dc, media, false),
+            };
             let cand = Candidate::new(
                 Route::CfWss,
                 format!("kws{dc}.inflight{i}.example"),
                 format!("inflight{i}.example"),
                 true,
             );
-            assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+            assert_eq!(
+                routes.start(scope, &cand, now),
+                Ok((false, Some(FamilyAttempt::Dial)))
+            );
             if i == 0 {
                 first_pair = Some((scope, cand));
             }
@@ -2804,20 +3628,29 @@ mod tests {
         assert_eq!(routes.family.len(), MAX_BREAKERS);
 
         // 257th key MUST be refused with FamilyBudget while all 256 hold in-flight permits.
-        let overflow_scope = Scope { epoch, dc: DcKey::new(4, false, false) };
+        let overflow_scope = Scope {
+            epoch,
+            dc: DcKey::new(4, false, false),
+        };
         let overflow_cand = Candidate::new(
             Route::CfWss,
             "kws4.overflow.example".into(),
             "overflow.example".into(),
             true,
         );
-        assert_eq!(routes.start(overflow_scope, &overflow_cand, now), Err(SkipReason::FamilyBudget));
+        assert_eq!(
+            routes.start(overflow_scope, &overflow_cand, now),
+            Err(SkipReason::FamilyBudget)
+        );
         assert_eq!(routes.family.len(), MAX_BREAKERS);
 
         // Releasing one in-flight permit (without failure -> inactive) allows admitting the new key.
         let (first_scope, first_cand) = first_pair.unwrap();
         routes.finish_family(first_scope, &first_cand, None, now);
-        assert_eq!(routes.start(overflow_scope, &overflow_cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(overflow_scope, &overflow_cand, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         assert_eq!(routes.family.len(), MAX_BREAKERS);
     }
 
@@ -2830,8 +3663,16 @@ mod tests {
         let routes = Mutex::new(manager());
 
         // Half-open probe cancellation releases permit and keeps table bounded.
-        let scope0 = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let cand0 = Candidate::new(Route::CfWss, "kws1.ho.example".into(), "ho.example".into(), true);
+        let scope0 = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let cand0 = Candidate::new(
+            Route::CfWss,
+            "kws1.ho.example".into(),
+            "ho.example".into(),
+            true,
+        );
         {
             let mut m = routes.lock();
             for _ in 0..FAMILY_THRESHOLD {
@@ -2852,13 +3693,18 @@ mod tests {
             family: fam,
             started: after,
         };
-        assert_eq!(routes.lock().start(scope0, &cand0, after), Err(SkipReason::FamilyCooling));
+        assert_eq!(
+            routes.lock().start(scope0, &cand0, after),
+            Err(SkipReason::FamilyCooling)
+        );
         drop(probe); // Cancelled probe releases in_flight
         assert_eq!(
             routes.lock().start(scope0, &cand0, after),
             Ok((false, Some(FamilyAttempt::Probe)))
         );
-        routes.lock().finish_family(scope0, &cand0, Some(FailureClass::None), after);
+        routes
+            .lock()
+            .finish_family(scope0, &cand0, Some(FailureClass::None), after);
 
         // Concurrent admission of 320 distinct keys must never exceed MAX_BREAKERS.
         let barrier = Barrier::new(8);
@@ -2870,7 +3716,10 @@ mod tests {
                     for j in 0..40usize {
                         let id = t * 40 + j;
                         let dc = (id % 5 + 1) as i32;
-                        let s = Scope { epoch, dc: DcKey::new(dc, false, false) };
+                        let s = Scope {
+                            epoch,
+                            dc: DcKey::new(dc, false, false),
+                        };
                         let c = Candidate::new(
                             Route::CfWss,
                             format!("kws{dc}.conc{id}.example"),
@@ -2896,19 +3745,336 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_new_peer_does_not_inherit_the_previous_hold() {
+        let mut quality = ResponseQuality::default();
+        let now = Instant::now();
+        for _ in 0..3 {
+            quality.observe(
+                Some("192.0.2.1:443".parse().unwrap()),
+                4000,
+                now,
+                Duration::from_secs(20),
+            );
+        }
+        assert!(quality.degraded(now));
+        quality.observe(
+            Some("192.0.2.2:443".parse().unwrap()),
+            100,
+            now,
+            Duration::from_secs(20),
+        );
+        assert!(!quality.degraded(now));
+    }
+
+    #[test]
+    fn adaptive_quality_requires_three_comparable_slow_replies_and_respects_scope_and_hold() {
+        let _mode = crate::config::TestRouteMode::new(RouteMode::Automatic);
+        for epoch in [9, 18] {
+            let scope = key(epoch, true, false);
+            let start = Instant::now();
+            let tls = route(Route::DirectWss, "kws2-1.web.telegram.org");
+            let plain = Candidate {
+                secure: false,
+                ..route(Route::CfWss, "kws2.test.example")
+            };
+            let peer = Some("192.0.2.1:443".parse().unwrap());
+            let second = Some("192.0.2.2:443".parse().unwrap());
+            let mut m = manager();
+            m.start_route(scope, &tls, start).unwrap();
+            m.start_route(scope, &plain, start).unwrap();
+            m.record(scope, &tls, Evidence::ProtocolResponse, peer, start);
+            let plan = [tls.clone(), plain.clone()];
+            // A faster plain path, two delays on one address and one on a
+            // different address, then a short delay, cannot displace TLS.
+            for (p, ms) in [
+                (peer, 3500),
+                (peer, 3100),
+                (second, 3300),
+                (peer, 200),
+                (peer, 3000),
+                (peer, 3200),
+            ] {
+                m.record(scope, &tls, Evidence::ReplyLatency(ms), p, start);
+                m.record(scope, &tls, Evidence::ProtocolResponse, p, start);
+                m.record(scope, &plain, Evidence::ProtocolResponse, None, start);
+                let mut candidates = plan.clone();
+                m.order(scope, &mut candidates, start, true);
+                assert_eq!(candidates[0], tls);
+                assert_eq!(m.h2_position(scope, &candidates, start), 1);
+                assert_eq!(m.take_tls_probe_candidate(scope, &plan, start), None);
+            }
+            m.record(scope, &tls, Evidence::ReplyLatency(3150), peer, start);
+            m.record(scope, &tls, Evidence::ProtocolResponse, peer, start);
+            m.record(scope, &plain, Evidence::ProtocolResponse, None, start);
+            assert_eq!(
+                m.diagnostics(epoch, start)["lastChange"]["reason"],
+                "slow_replies"
+            );
+            m.record(scope, &tls, Evidence::ReplyLatency(100), peer, start);
+            let mut candidates = plan.clone();
+            m.order(
+                scope,
+                &mut candidates,
+                start + Duration::from_secs(15),
+                true,
+            );
+            assert_eq!(
+                candidates[0], plain,
+                "hold down survives a single early reply"
+            );
+            assert_eq!(m.h2_position(scope, &candidates, start), 0);
+            let main = key(epoch, false, false);
+            let mut independent = plan.clone();
+            m.order(main, &mut independent, start, true);
+            assert_eq!(independent[0], tls);
+            let recovered = start + Duration::from_secs(21);
+            m.record(scope, &tls, Evidence::ProtocolResponse, peer, recovered);
+            m.order(scope, &mut candidates, recovered, true);
+            assert_eq!(candidates[0], tls);
+            assert_eq!(
+                m.diagnostics(epoch, recovered)["lastChange"]["reason"],
+                "tls_recovered"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_tls_outweighs_plain_or_tcp_until_repeated_failures() {
+        let _mode = crate::config::TestRouteMode::new(RouteMode::Automatic);
+        for epoch in [9, 18] {
+            let scope = key(epoch, false, false);
+            let now = Instant::now();
+            let tls = route(Route::WorkerWss, "worker.example");
+            for kind in [Route::CfWss, Route::Tcp] {
+                let plain = Candidate {
+                    secure: false,
+                    ..route(kind, "fallback.example")
+                };
+                let mut plan = [plain.clone(), tls.clone()];
+                let mut m = manager();
+                m.start_route(scope, &tls, now).unwrap();
+                m.start_route(scope, &plain, now).unwrap();
+                m.record(scope, &tls, Evidence::ProtocolResponse, None, now);
+                m.record(scope, &tls, Evidence::ResponseTimeout, None, now);
+                m.record(scope, &plain, Evidence::ProtocolResponse, None, now);
+                m.order(scope, &mut plan, now, true);
+                assert_eq!(plan[0], tls);
+                m.record(scope, &tls, Evidence::ResponseTimeout, None, now);
+                m.record(scope, &plain, Evidence::ProtocolResponse, None, now);
+                m.order(scope, &mut plan, now, true);
+                assert_eq!(plan[0], plain);
+                let later = now + Duration::from_secs(120);
+                assert_eq!(
+                    m.take_tls_probe_candidate(scope, &plan, later),
+                    Some(tls.clone())
+                );
+                m.record(scope, &tls, Evidence::TransportVerified, None, later);
+                m.order(scope, &mut plan, later, true);
+                assert_eq!(plan[0], plain);
+                m.record(scope, &tls, Evidence::ProtocolResponse, None, later);
+                m.order(scope, &mut plan, later, true);
+                assert_eq!(plan[0], tls);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_cf_timeouts_do_not_disable_unrelated_main_or_media_dcs() {
+        let _mode = crate::config::TestRouteMode::new(RouteMode::Automatic);
+        let scope = key(9, true, false);
+        let mut m = manager();
+        let now = Instant::now();
+        for host in ["kws2.a.example", "kws2.b.example"] {
+            let c = route(Route::CfWss, host);
+            m.start_route(scope, &c, now).unwrap();
+            m.record_cf_path_timeout(scope, &c, now);
+        }
+        assert_eq!(m.scoped_cf_gate(scope, now), CfTlsEpochGate::Cooling);
+        assert_eq!(
+            m.scoped_cf_gate(key(9, false, false), now),
+            CfTlsEpochGate::Allow
+        );
+        assert_eq!(
+            m.scoped_cf_gate(
+                Scope {
+                    dc: DcKey::new(4, true, false),
+                    ..scope
+                },
+                now
+            ),
+            CfTlsEpochGate::Allow
+        );
+    }
+
+    #[test]
+    fn adaptive_mobile_recovery_has_a_tls_candidate_after_plain_success() {
+        let scope = key(10, false, false);
+        let _mode = crate::config::TestRouteMode::new(RouteMode::Automatic);
+        let now = Instant::now();
+        let tls = route(Route::CfWss, "kws2.edge.example");
+        let plain = Candidate {
+            secure: false,
+            ..tls.clone()
+        };
+        let mut routes = manager();
+        routes.start_route(scope, &tls, now).unwrap();
+        routes.start_route(scope, &plain, now).unwrap();
+        routes.record(scope, &tls, Evidence::NetworkDialFailure, None, now);
+        routes.record(scope, &plain, Evidence::ProtocolResponse, None, now);
+        assert_eq!(
+            routes.take_tls_probe_candidate(scope, &[tls.clone(), plain], now),
+            Some(tls)
+        );
+    }
+    #[test]
+    fn wifi_tls_recovery_tries_an_alternative_and_promotes_only_protocol_proof() {
+        use crate::config::CF_WS80_WIFI;
+        use std::sync::atomic::Ordering::Relaxed;
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CF_WS80_WIFI.store(self.0, Relaxed);
+            }
+        }
+        let _restore = Restore(CF_WS80_WIFI.swap(true, Relaxed));
+        let now = Instant::now();
+        let due = now + Duration::from_secs(120);
+        let scope = key(9, false, false);
+        let direct = route(Route::DirectWss, "kws2.web.telegram.org");
+        let cf = route(Route::CfWss, "kws2.edge.example");
+        let worker = route(Route::WorkerWss, "worker.example");
+        let plain = Candidate {
+            secure: false,
+            ..cf.clone()
+        };
+        for alternate in [cf, worker] {
+            let mut routes = manager();
+            let plan = [direct.clone(), alternate.clone(), plain.clone()];
+            for candidate in &plan {
+                routes.start_route(scope, candidate, now).unwrap();
+                let evidence = if candidate.secure {
+                    Evidence::NetworkDialFailure
+                } else {
+                    Evidence::ProtocolResponse
+                };
+                routes.record(scope, candidate, evidence, None, now);
+            }
+            let mut warm = plan.clone();
+            routes.order(scope, &mut warm, now, true);
+            assert_eq!(warm[0], plain);
+            assert_eq!(
+                routes.diagnostics(scope.epoch, now)["routes"][0]["secure"],
+                false
+            );
+            assert_eq!(
+                routes.take_tls_probe_candidate(scope, &warm, now),
+                Some(direct.clone())
+            );
+            routes.record(scope, &direct, Evidence::NetworkDialFailure, None, now);
+            assert_eq!(
+                routes.take_tls_probe_candidate(scope, &warm, due - Duration::from_millis(1)),
+                None
+            );
+            assert_eq!(
+                routes.take_tls_probe_candidate(scope, &warm, due),
+                Some(alternate.clone())
+            );
+            routes.record(scope, &alternate, Evidence::TransportVerified, None, due);
+            let mut after_upgrade = plan.clone();
+            routes.order(scope, &mut after_upgrade, due, true);
+            assert_eq!(after_upgrade[0], plain);
+            routes.record(scope, &alternate, Evidence::ProtocolResponse, None, due);
+            routes.record(scope, &plain, Evidence::Sustained, None, due);
+            let mut next = plan.clone();
+            routes.order(scope, &mut next, due, true);
+            assert_eq!(next[0], alternate);
+            let diag = routes.diagnostics(scope.epoch, due);
+            assert_eq!(diag["routes"][0]["secure"], true);
+            assert_eq!(diag["lastChange"]["secure"], true);
+            assert_eq!(
+                routes.take_tls_probe_candidate(scope, &next, due + Duration::from_secs(120)),
+                None
+            );
+            let mut manual = plan.clone();
+            routes.order(scope, &mut manual, due, false);
+            assert_eq!(manual, plan);
+            routes.record(scope, &alternate, Evidence::InvalidEnvelope, None, due);
+            routes.order(scope, &mut next, due, true);
+            assert_eq!(next[0], plain);
+        }
+
+        // Shuffled plans must not reset progress. An in-flight Worker cannot
+        // consume the only probe slot, and rejoins the next pass after release.
+        let mut routes = manager();
+        let a = route(Route::CfWss, "kws2.a.example");
+        let b = route(Route::CfWss, "kws2.b.example");
+        let worker = route(Route::WorkerWss, "busy.example");
+        let mut plan = [
+            b.clone(),
+            worker.clone(),
+            direct.clone(),
+            a.clone(),
+            plain.clone(),
+        ];
+        routes.start_route(scope, &direct, now).unwrap();
+        routes.record(scope, &direct, Evidence::NetworkDialFailure, None, now);
+        routes.start_route(scope, &plain, now).unwrap();
+        routes.record(scope, &plain, Evidence::ProtocolResponse, None, now);
+        assert_eq!(
+            routes.take_tls_probe_candidate(scope, &plan, now),
+            Some(direct.clone())
+        );
+        routes.start(scope, &worker, due).unwrap();
+        plan.reverse();
+        assert_eq!(routes.take_tls_probe_candidate(scope, &plan, due), Some(a));
+        routes.finish_family(scope, &worker, None, due);
+        for (tick, expected) in [(2, b), (3, direct), (4, worker)] {
+            plan.rotate_left(1);
+            assert_eq!(
+                routes.take_tls_probe_candidate(scope, &plan, now + TLS_PROBE_INTERVAL * tick),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn wifi_ws80_opt_in_prioritizes_exact_scope_verified_route_without_cross_dc_or_epoch_leak() {
         let now = Instant::now();
         let wifi_epoch1 = (31u64 << 3) | 1; // Wi-Fi epoch 1
         let wifi_epoch2 = (32u64 << 3) | 1; // Wi-Fi epoch 2 (new network)
-        let dc2_main = Scope { epoch: wifi_epoch1, dc: DcKey::new(2, false, false) };
-        let dc4_main = Scope { epoch: wifi_epoch1, dc: DcKey::new(4, false, false) };
-        let dc2_epoch2 = Scope { epoch: wifi_epoch2, dc: DcKey::new(2, false, false) };
+        let dc2_main = Scope {
+            epoch: wifi_epoch1,
+            dc: DcKey::new(2, false, false),
+        };
+        let dc4_main = Scope {
+            epoch: wifi_epoch1,
+            dc: DcKey::new(4, false, false),
+        };
+        let dc2_epoch2 = Scope {
+            epoch: wifi_epoch2,
+            dc: DcKey::new(2, false, false),
+        };
 
         let direct2 = route(Route::DirectWss, "kws2.web.telegram.org");
-        let cf_tls2 = Candidate::new(Route::CfWss, "kws2.fast.example".into(), "fast.example".into(), true);
-        let cf_ws80_2 = Candidate::new(Route::CfWss, "kws2.fast.example".into(), "fast.example".into(), false);
+        let cf_tls2 = Candidate::new(
+            Route::CfWss,
+            "kws2.fast.example".into(),
+            "fast.example".into(),
+            true,
+        );
+        let cf_ws80_2 = Candidate::new(
+            Route::CfWss,
+            "kws2.fast.example".into(),
+            "fast.example".into(),
+            false,
+        );
         let direct4 = route(Route::DirectWss, "kws4.web.telegram.org");
-        let cf_ws80_4 = Candidate::new(Route::CfWss, "kws4.fast.example".into(), "fast.example".into(), false);
+        let cf_ws80_4 = Candidate::new(
+            Route::CfWss,
+            "kws4.fast.example".into(),
+            "fast.example".into(),
+            false,
+        );
 
         let mut routes = manager();
         let prev = crate::config::CF_WS80_WIFI.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -2917,6 +4083,7 @@ mod tests {
         let _ = routes.start(dc2_main, &direct2, now).unwrap();
         routes.record(dc2_main, &direct2, Evidence::ResponseTimeout, None, now);
         let _ = routes.start(dc2_main, &cf_tls2, now).unwrap();
+        routes.finish_family(dc2_main, &cf_tls2, Some(FailureClass::Timeout), now);
         routes.record(dc2_main, &cf_tls2, Evidence::ResponseTimeout, None, now);
         let _ = routes.start(dc2_main, &cf_ws80_2, now).unwrap();
         routes.record(dc2_main, &cf_ws80_2, Evidence::Reachable, None, now);
@@ -2945,17 +4112,25 @@ mod tests {
         routes.order(dc4_main, &mut cands_dc4, now + Duration::from_secs(1), true);
         assert_eq!(cands_dc4[0], direct4);
 
-        // Periodic bounded TLS probe returns DirectWss once, then rate-limits for 120s.
-        let probe1 = routes.take_wifi_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(1));
+        // First probe goes to DirectWss, then the next eligible one goes to CF.
+        let probe1 =
+            routes.take_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(1));
         assert_eq!(probe1, Some(direct2.clone()));
-        let probe2 = routes.take_wifi_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(30));
+        let probe2 =
+            routes.take_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(30));
         assert_eq!(probe2, None);
-        let probe3 = routes.take_wifi_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(125));
-        assert_eq!(probe3, Some(direct2.clone()));
+        let probe3 =
+            routes.take_tls_probe_candidate(dc2_main, &cands, now + Duration::from_secs(125));
+        assert_eq!(probe3, Some(cf_tls2.clone()));
 
         // New Wi-Fi epoch MUST NOT carry WS/80 preference across network change.
         let mut cands_e2 = vec![direct2.clone(), cf_tls2.clone(), cf_ws80_2.clone()];
-        routes.order(dc2_epoch2, &mut cands_e2, now + Duration::from_secs(2), true);
+        routes.order(
+            dc2_epoch2,
+            &mut cands_e2,
+            now + Duration::from_secs(2),
+            true,
+        );
         assert_eq!(cands_e2[0], direct2);
 
         crate::config::CF_WS80_WIFI.store(prev, std::sync::atomic::Ordering::Relaxed);
@@ -2965,8 +4140,14 @@ mod tests {
     fn auto_eligible_requires_same_context_responses_not_summed_across_dcs() {
         let now = Instant::now();
         let epoch = (51u64 << 3) | 1;
-        let dc1 = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let dc2 = Scope { epoch, dc: DcKey::new(2, false, false) };
+        let dc1 = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let dc2 = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
         let direct1 = route(Route::DirectWss, "kws1.web.telegram.org");
         let direct2 = route(Route::DirectWss, "kws2.web.telegram.org");
 
@@ -2978,7 +4159,12 @@ mod tests {
         routes.record(dc2, &direct2, Evidence::ProtocolResponse, None, now);
 
         let diag1 = routes.diagnostics(epoch, now);
-        let t1 = diag1["transports"].as_array().unwrap().iter().find(|t| t["transport"] == "DirectWss").unwrap();
+        let t1 = diag1["transports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["transport"] == "DirectWss")
+            .unwrap();
         assert_eq!(t1["verified_responses"], 2);
         assert_eq!(
             t1["auto_eligible"], false,
@@ -2991,20 +4177,47 @@ mod tests {
         assert!(t1.get("cooldown_ms").is_some());
 
         // Second sustained confirmation on the SAME context (DC2) makes auto_eligible true.
-        routes.record(dc2, &direct2, Evidence::Sustained, None, now + Duration::from_secs(1));
-        routes.record(dc2, &direct2, Evidence::Sustained, None, now + Duration::from_secs(2));
+        routes.record(
+            dc2,
+            &direct2,
+            Evidence::Sustained,
+            None,
+            now + Duration::from_secs(1),
+        );
+        routes.record(
+            dc2,
+            &direct2,
+            Evidence::Sustained,
+            None,
+            now + Duration::from_secs(2),
+        );
         let diag2 = routes.diagnostics(epoch, now + Duration::from_secs(2));
-        let t2 = diag2["transports"].as_array().unwrap().iter().find(|t| t["transport"] == "DirectWss").unwrap();
+        let t2 = diag2["transports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["transport"] == "DirectWss")
+            .unwrap();
         assert_eq!(t2["auto_eligible"], true);
     }
 
     #[test]
-    fn single_dc_256_cooldowns_cannot_monopolize_table_or_block_independent_dc2_cf_and_dc3_worker() {
+    fn single_dc_256_cooldowns_cannot_monopolize_table_or_block_independent_dc2_cf_and_dc3_worker()
+    {
         let now = Instant::now();
         let epoch = (60u64 << 3) | 1;
-        let dc1_scope = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let dc2_scope = Scope { epoch, dc: DcKey::new(2, false, false) };
-        let dc3_scope = Scope { epoch, dc: DcKey::new(3, false, false) };
+        let dc1_scope = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let dc2_scope = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let dc3_scope = Scope {
+            epoch,
+            dc: DcKey::new(3, false, false),
+        };
         let mut routes = manager();
 
         // Attempt to saturate DC1 with 256 failing CF endpoints (cooldowns).
@@ -3031,16 +4244,38 @@ mod tests {
 
         // Even with DirectWss unavailable on DC2/DC3, independent healthy CF DC2 and Worker DC3
         // MUST be admitted immediately without FamilyBudget.
-        let dc2_cf = Candidate::new(Route::CfWss, "kws2.healthy.example".into(), "healthy.example".into(), true);
-        let dc3_worker = Candidate::new(Route::WorkerWss, "worker3.example".into(), "149.154.175.100".into(), true);
+        let dc2_cf = Candidate::new(
+            Route::CfWss,
+            "kws2.healthy.example".into(),
+            "healthy.example".into(),
+            true,
+        );
+        let dc3_worker = Candidate::new(
+            Route::WorkerWss,
+            "worker3.example".into(),
+            "149.154.175.100".into(),
+            true,
+        );
 
-        assert_eq!(routes.start(dc2_scope, &dc2_cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc2_scope, &dc2_cf, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         routes.finish_family(dc2_scope, &dc2_cf, Some(FailureClass::None), now);
         routes.record(dc2_scope, &dc2_cf, Evidence::ProtocolResponse, None, now);
 
-        assert_eq!(routes.start(dc3_scope, &dc3_worker, now), Ok((false, Some(FamilyAttempt::Dial))));
+        assert_eq!(
+            routes.start(dc3_scope, &dc3_worker, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         routes.finish_family(dc3_scope, &dc3_worker, Some(FailureClass::None), now);
-        routes.record(dc3_scope, &dc3_worker, Evidence::ProtocolResponse, None, now);
+        routes.record(
+            dc3_scope,
+            &dc3_worker,
+            Evidence::ProtocolResponse,
+            None,
+            now,
+        );
 
         assert!(routes.family.len() <= MAX_BREAKERS);
     }
@@ -3049,9 +4284,18 @@ mod tests {
     fn single_dc_256_in_flight_permits_cannot_monopolize_table_or_block_independent_dcs() {
         let now = Instant::now();
         let epoch = (61u64 << 3) | 1;
-        let dc1_scope = Scope { epoch, dc: DcKey::new(1, false, false) };
-        let dc2_scope = Scope { epoch, dc: DcKey::new(2, false, false) };
-        let dc3_scope = Scope { epoch, dc: DcKey::new(3, false, false) };
+        let dc1_scope = Scope {
+            epoch,
+            dc: DcKey::new(1, false, false),
+        };
+        let dc2_scope = Scope {
+            epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let dc3_scope = Scope {
+            epoch,
+            dc: DcKey::new(3, false, false),
+        };
         let mut routes = manager();
 
         // Attempt to hold 256 concurrent in-flight permits on DC1.
@@ -3071,10 +4315,26 @@ mod tests {
         assert_eq!(routes.family.len(), MAX_BREAKERS_PER_SCOPE);
 
         // All admitted DC1 permits remain intact; independent DC2 CF & DC3 Worker get admitted.
-        let dc2_cf = Candidate::new(Route::CfWss, "kws2.clean.example".into(), "clean.example".into(), true);
-        let dc3_worker = Candidate::new(Route::WorkerWss, "w3.clean.example".into(), "149.154.175.100".into(), true);
-        assert_eq!(routes.start(dc2_scope, &dc2_cf, now), Ok((false, Some(FamilyAttempt::Dial))));
-        assert_eq!(routes.start(dc3_scope, &dc3_worker, now), Ok((false, Some(FamilyAttempt::Dial))));
+        let dc2_cf = Candidate::new(
+            Route::CfWss,
+            "kws2.clean.example".into(),
+            "clean.example".into(),
+            true,
+        );
+        let dc3_worker = Candidate::new(
+            Route::WorkerWss,
+            "w3.clean.example".into(),
+            "149.154.175.100".into(),
+            true,
+        );
+        assert_eq!(
+            routes.start(dc2_scope, &dc2_cf, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
+        assert_eq!(
+            routes.start(dc3_scope, &dc3_worker, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         assert!(routes.family.len() <= MAX_BREAKERS);
 
         // Verify none of DC1's active in-flight permits were evicted.
@@ -3098,7 +4358,10 @@ mod tests {
         for i in 0..MAX_BREAKERS {
             let dc = (i % 4 + 1) as i32;
             let media = (i / 4) % 2 == 1;
-            let scope = Scope { epoch, dc: DcKey::new(dc, media, false) };
+            let scope = Scope {
+                epoch,
+                dc: DcKey::new(dc, media, false),
+            };
             let cand = Candidate::new(
                 Route::CfWss,
                 format!("kws{dc}.sat{i}.example"),
@@ -3106,11 +4369,17 @@ mod tests {
                 true,
             );
             if i == 0 {
-                assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+                assert_eq!(
+                    routes.start(scope, &cand, now),
+                    Ok((false, Some(FamilyAttempt::Dial)))
+                );
                 protected_key = Some(Manager::breaker_key(scope, &cand));
             } else {
                 for _ in 0..FAMILY_THRESHOLD {
-                    assert_eq!(routes.start(scope, &cand, now), Ok((false, Some(FamilyAttempt::Dial))));
+                    assert_eq!(
+                        routes.start(scope, &cand, now),
+                        Ok((false, Some(FamilyAttempt::Dial)))
+                    );
                 }
                 for _ in 0..FAMILY_THRESHOLD {
                     routes.finish_family(scope, &cand, Some(FailureClass::Timeout), now);
@@ -3120,9 +4389,20 @@ mod tests {
         assert_eq!(routes.family.len(), MAX_BREAKERS);
 
         // Brand-new 9th independent scope (DC5 main) MUST still be admitted while cap stays 256.
-        let dc5_scope = Scope { epoch, dc: DcKey::new(5, false, false) };
-        let dc5_cf = Candidate::new(Route::CfWss, "kws5.fresh.example".into(), "fresh.example".into(), true);
-        assert_eq!(routes.start(dc5_scope, &dc5_cf, now), Ok((false, Some(FamilyAttempt::Dial))));
+        let dc5_scope = Scope {
+            epoch,
+            dc: DcKey::new(5, false, false),
+        };
+        let dc5_cf = Candidate::new(
+            Route::CfWss,
+            "kws5.fresh.example".into(),
+            "fresh.example".into(),
+            true,
+        );
+        assert_eq!(
+            routes.start(dc5_scope, &dc5_cf, now),
+            Ok((false, Some(FamilyAttempt::Dial)))
+        );
         assert_eq!(routes.family.len(), MAX_BREAKERS);
 
         // Protected active in-flight permit MUST still be present and untouched.
@@ -3161,10 +4441,13 @@ mod tests {
             }
         }
         assert_eq!(routes.family.len(), MAX_BREAKERS);
-        assert!(routes
-            .family
-            .values()
-            .all(|family| family.in_flight == 0 && family.open_until == Some(now + FAMILY_BACKOFF)));
+        assert!(
+            routes
+                .family
+                .values()
+                .all(|family| family.in_flight == 0
+                    && family.open_until == Some(now + FAMILY_BACKOFF))
+        );
 
         let worker_dc5 = Scope {
             epoch,
@@ -3200,8 +4483,18 @@ mod tests {
                     .clone()
             })
             .unwrap();
-        let old_gen = routes.cooldown_tombstones.values().next().unwrap().generation;
-        let deadline = routes.cooldown_tombstones.values().next().unwrap().open_until;
+        let old_gen = routes
+            .cooldown_tombstones
+            .values()
+            .next()
+            .unwrap()
+            .generation;
+        let deadline = routes
+            .cooldown_tombstones
+            .values()
+            .next()
+            .unwrap()
+            .open_until;
 
         // Evict the victim from the separate Health table, as the independent audit did.
         for i in 0..MAX_ROUTES {
@@ -3325,7 +4618,12 @@ mod tests {
         assert_eq!(admitted, MAX_COOLDOWN_TOMBSTONES);
         assert_eq!(routes.cooldown_tombstones.len(), MAX_COOLDOWN_TOMBSTONES);
         assert_eq!(routes.family.len(), MAX_BREAKERS);
-        let sample = routes.cooldown_tombstones.values().next().unwrap().open_until;
+        let sample = routes
+            .cooldown_tombstones
+            .values()
+            .next()
+            .unwrap()
+            .open_until;
         let sample_key = routes.cooldown_tombstones.keys().next().unwrap().clone();
         let (sample_scope, sample_candidate) = (0..8)
             .flat_map(|scope_idx| {
@@ -3348,13 +4646,14 @@ mod tests {
             .find(|(scope, candidate)| Manager::breaker_key(*scope, candidate) == sample_key)
             .unwrap();
         assert_eq!(
-            routes.start(sample_scope, &sample_candidate, now + Duration::from_millis(50)),
+            routes.start(
+                sample_scope,
+                &sample_candidate,
+                now + Duration::from_millis(50)
+            ),
             Err(SkipReason::FamilyCooling)
         );
-        assert_eq!(
-            routes.cooldown_tombstones[&sample_key].open_until,
-            sample
-        );
+        assert_eq!(routes.cooldown_tombstones[&sample_key].open_until, sample);
     }
 
     #[test]
@@ -3421,10 +4720,23 @@ mod tests {
     fn ws80_stale_protocol_response_901s_is_not_refreshed_by_http_upgrade() {
         let now = Instant::now();
         let wifi_epoch = (65u64 << 3) | 1;
-        let scope = Scope { epoch: wifi_epoch, dc: DcKey::new(2, false, false) };
+        let scope = Scope {
+            epoch: wifi_epoch,
+            dc: DcKey::new(2, false, false),
+        };
         let direct = route(Route::DirectWss, "kws2.web.telegram.org");
-        let cf_tls = Candidate::new(Route::CfWss, "kws2.edge.example".into(), "edge.example".into(), true);
-        let cf_ws80 = Candidate::new(Route::CfWss, "kws2.edge.example".into(), "edge.example".into(), false);
+        let cf_tls = Candidate::new(
+            Route::CfWss,
+            "kws2.edge.example".into(),
+            "edge.example".into(),
+            true,
+        );
+        let cf_ws80 = Candidate::new(
+            Route::CfWss,
+            "kws2.edge.example".into(),
+            "edge.example".into(),
+            false,
+        );
 
         let mut routes = manager();
         let prev = crate::config::CF_WS80_WIFI.swap(true, std::sync::atomic::Ordering::Relaxed);
@@ -3473,7 +4785,12 @@ mod tests {
         let t_new_ok = t_order + Duration::from_secs(1);
         routes.record(scope, &cf_ws80, Evidence::ProtocolResponse, None, t_new_ok);
         let mut cands_refreshed = vec![direct.clone(), cf_tls.clone(), cf_ws80.clone()];
-        routes.order(scope, &mut cands_refreshed, t_new_ok + Duration::from_secs(1), true);
+        routes.order(
+            scope,
+            &mut cands_refreshed,
+            t_new_ok + Duration::from_secs(1),
+            true,
+        );
         assert_eq!(cands_refreshed[0], cf_ws80);
 
         crate::config::CF_WS80_WIFI.store(prev, std::sync::atomic::Ordering::Relaxed);
@@ -3485,19 +4802,56 @@ mod tests {
         let wifi = (90u64 << 3) | 1;
         let other_wifi = (91u64 << 3) | 1;
         let cellular = (92u64 << 3) | 2;
-        let main = Scope { epoch: wifi, dc: DcKey::new(2, false, false) };
-        let media = Scope { epoch: wifi, dc: DcKey::new(2, true, false) };
-        let media_dc4 = Scope { epoch: wifi, dc: DcKey::new(4, true, false) };
-        let test_dc = Scope { epoch: wifi, dc: DcKey::new(2, false, true) };
-        let main_epoch2 = Scope { epoch: other_wifi, dc: DcKey::new(2, false, false) };
+        let main = Scope {
+            epoch: wifi,
+            dc: DcKey::new(2, false, false),
+        };
+        let media = Scope {
+            epoch: wifi,
+            dc: DcKey::new(2, true, false),
+        };
+        let media_dc4 = Scope {
+            epoch: wifi,
+            dc: DcKey::new(4, true, false),
+        };
+        let test_dc = Scope {
+            epoch: wifi,
+            dc: DcKey::new(2, false, true),
+        };
+        let main_epoch2 = Scope {
+            epoch: other_wifi,
+            dc: DcKey::new(2, false, false),
+        };
         let direct = route(Route::DirectWss, "kws2.web.telegram.org");
-        let tls = Candidate::new(Route::CfWss, "kws2.edge.example".into(), "edge.example".into(), true);
-        let ws80 = Candidate::new(Route::CfWss, "kws2.edge.example".into(), "edge.example".into(), false);
-        let other_ws80 = Candidate::new(Route::CfWss, "kws2.other.example".into(), "other.example".into(), false);
-        let dc4_ws80 = Candidate::new(Route::CfWss, "kws4.edge.example".into(), "edge.example".into(), false);
+        let tls = Candidate::new(
+            Route::CfWss,
+            "kws2.edge.example".into(),
+            "edge.example".into(),
+            true,
+        );
+        let ws80 = Candidate::new(
+            Route::CfWss,
+            "kws2.edge.example".into(),
+            "edge.example".into(),
+            false,
+        );
+        let other_ws80 = Candidate::new(
+            Route::CfWss,
+            "kws2.other.example".into(),
+            "other.example".into(),
+            false,
+        );
+        let dc4_ws80 = Candidate::new(
+            Route::CfWss,
+            "kws4.edge.example".into(),
+            "edge.example".into(),
+            false,
+        );
         let mut routes = manager();
-        let prev_wifi = crate::config::CF_WS80_WIFI.swap(true, std::sync::atomic::Ordering::Relaxed);
-        let prev_cell = crate::config::CFPROXY_PLAIN_WS80.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let prev_wifi =
+            crate::config::CF_WS80_WIFI.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let prev_cell =
+            crate::config::CFPROXY_PLAIN_WS80.swap(true, std::sync::atomic::Ordering::Relaxed);
 
         let _ = routes.start(main, &direct, now).unwrap();
         routes.record(main, &direct, Evidence::ResponseTimeout, None, now);
@@ -3510,23 +4864,60 @@ mod tests {
         let _ = routes.start(media, &tls, now).unwrap();
         routes.record(media, &tls, Evidence::ResponseTimeout, None, now);
 
-        let mut main_order = vec![direct.clone(), tls.clone(), ws80.clone(), other_ws80.clone()];
+        let mut main_order = vec![
+            direct.clone(),
+            tls.clone(),
+            ws80.clone(),
+            other_ws80.clone(),
+        ];
         routes.order(main, &mut main_order, now + Duration::from_secs(1), true);
-        assert_eq!(main_order[0], ws80, "the proven main route keeps its own priority");
+        assert_eq!(
+            main_order[0], ws80,
+            "the proven main route keeps its own priority"
+        );
         assert_eq!(main_order[1], direct);
 
-        let mut media_order = vec![direct.clone(), tls.clone(), ws80.clone(), other_ws80.clone()];
+        let mut media_order = vec![
+            direct.clone(),
+            tls.clone(),
+            ws80.clone(),
+            other_ws80.clone(),
+        ];
         routes.order(media, &mut media_order, now + Duration::from_secs(1), true);
-        assert_eq!(media_order[0], direct, "main proof must not move media ahead of DirectWss");
-        let media_cf: Vec<_> = media_order.iter().filter(|c| c.kind == Route::CfWss).cloned().collect();
-        assert_eq!(media_cf, vec![tls.clone(), ws80.clone(), other_ws80.clone()]);
-        assert!(media_cf[0].secure, "media CF group stays on TLS without its own WS/80 proof");
-        assert!(!routes.has_fresh_scope_ws80_proof(media, &ws80, now + Duration::from_secs(1)));
+        assert_eq!(
+            media_order[0], direct,
+            "main proof must not move media ahead of DirectWss"
+        );
+        let media_cf: Vec<_> = media_order
+            .iter()
+            .filter(|c| c.kind == Route::CfWss)
+            .cloned()
+            .collect();
+        assert_eq!(
+            media_cf,
+            vec![tls.clone(), ws80.clone(), other_ws80.clone()]
+        );
+        assert!(
+            media_cf[0].secure,
+            "media CF group stays on TLS without its own WS/80 proof"
+        );
+        assert!(!routes.has_fresh_fallback_proof(media, &ws80, now + Duration::from_secs(1)));
 
         // The opposite direction: media proof does not raise main.
-        routes.record(media, &ws80, Evidence::ProtocolResponse, None, now + Duration::from_secs(2));
+        routes.record(
+            media,
+            &ws80,
+            Evidence::ProtocolResponse,
+            None,
+            now + Duration::from_secs(2),
+        );
         let mut main_after_media = vec![direct.clone(), tls.clone(), other_ws80.clone()];
-        routes.order(main, &mut main_after_media, now + Duration::from_secs(2), true);
+        routes.order(
+            main,
+            &mut main_after_media,
+            now + Duration::from_secs(2),
+            true,
+        );
         assert_ne!(main_after_media[0].host, other_ws80.host);
 
         let mut dc4 = vec![direct.clone(), dc4_ws80.clone()];
@@ -3534,7 +4925,12 @@ mod tests {
         assert_eq!(dc4[0], direct);
 
         let mut other_epoch = vec![direct.clone(), ws80.clone()];
-        routes.order(main_epoch2, &mut other_epoch, now + Duration::from_secs(2), true);
+        routes.order(
+            main_epoch2,
+            &mut other_epoch,
+            now + Duration::from_secs(2),
+            true,
+        );
         assert_eq!(other_epoch[0], direct);
 
         let mut test_order = vec![direct.clone(), ws80.clone()];
@@ -3549,7 +4945,13 @@ mod tests {
         assert_ne!(stale_order[0], ws80);
 
         // Opt-in off keeps DirectWss first even with a fresh exact proof.
-        routes.record(main, &ws80, Evidence::ProtocolResponse, None, stale + Duration::from_secs(3));
+        routes.record(
+            main,
+            &ws80,
+            Evidence::ProtocolResponse,
+            None,
+            stale + Duration::from_secs(3),
+        );
         crate::config::CF_WS80_WIFI.store(false, std::sync::atomic::Ordering::Relaxed);
         let mut opted_out = vec![direct.clone(), tls.clone(), ws80.clone()];
         routes.order(main, &mut opted_out, stale + Duration::from_secs(3), true);
@@ -3557,7 +4959,10 @@ mod tests {
 
         // Cellular policy still promotes a proven cellular WS/80 and does not affect this Wi-Fi scope.
         crate::config::CF_WS80_WIFI.store(true, std::sync::atomic::Ordering::Relaxed);
-        let cell = Scope { epoch: cellular, dc: DcKey::new(2, false, false) };
+        let cell = Scope {
+            epoch: cellular,
+            dc: DcKey::new(2, false, false),
+        };
         let _ = routes.start(cell, &direct, now).unwrap();
         routes.record(cell, &direct, Evidence::NetworkDialFailure, None, now);
         routes.record(cell, &direct, Evidence::NetworkDialFailure, None, now);
@@ -3567,14 +4972,20 @@ mod tests {
         routes.order(cell, &mut cell_order, now + Duration::from_secs(1), true);
         assert_eq!(cell_order[0], ws80);
         let mut wifi_untouched = vec![direct.clone(), tls.clone()];
-        routes.order(media_dc4, &mut wifi_untouched, now + Duration::from_secs(3), true);
+        routes.order(
+            media_dc4,
+            &mut wifi_untouched,
+            now + Duration::from_secs(3),
+            true,
+        );
         assert_eq!(wifi_untouched[0], direct);
 
         crate::config::CF_WS80_WIFI.store(prev_wifi, std::sync::atomic::Ordering::Relaxed);
         crate::config::CFPROXY_PLAIN_WS80.store(prev_cell, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn tombstone_restore_fixture() -> (Manager, Scope, Candidate, BreakerKey, Instant, Instant, u64) {
+    fn tombstone_restore_fixture() -> (Manager, Scope, Candidate, BreakerKey, Instant, Instant, u64)
+    {
         let now = Instant::now();
         let epoch = (120u64 << 3) | 1;
         let mut routes = manager();
@@ -3592,7 +5003,14 @@ mod tests {
                 true,
             );
             let permits: Vec<_> = (0..FAMILY_THRESHOLD)
-                .map(|_| routes.start_with_gen(scope, &candidate, now).unwrap().1.unwrap().1)
+                .map(|_| {
+                    routes
+                        .start_with_gen(scope, &candidate, now)
+                        .unwrap()
+                        .1
+                        .unwrap()
+                        .1
+                })
                 .collect();
             for generation in permits {
                 routes.finish_family_gen(
@@ -3666,7 +5084,8 @@ mod tests {
 
     #[test]
     fn audit_tombstone_restore_across_routing_order_and_late_completion() {
-        let (mut routes, scope, candidate, key, _now, deadline, prior_gen) = tombstone_restore_fixture();
+        let (mut routes, scope, candidate, key, _now, deadline, prior_gen) =
+            tombstone_restore_fixture();
         let after = deadline + Duration::from_millis(1);
         let other = Scope {
             epoch: scope.epoch,
@@ -3684,7 +5103,11 @@ mod tests {
             "route ordering must not drop the half-open ticket before admission"
         );
 
-        let (kind, generation) = routes.start_with_gen(scope, &candidate, after).unwrap().1.unwrap();
+        let (kind, generation) = routes
+            .start_with_gen(scope, &candidate, after)
+            .unwrap()
+            .1
+            .unwrap();
         assert_eq!(kind, FamilyAttempt::Probe);
         assert_ne!(generation, prior_gen);
         assert_eq!(routes.family[&key].consecutive, FAMILY_THRESHOLD);
@@ -3767,18 +5190,50 @@ mod tests {
         let now = Instant::now();
         let lte_epoch = (130u64 << 3) | 2;
         let wifi_epoch = (131u64 << 3) | 1;
-        let dc2_main = Scope { epoch: lte_epoch, dc: DcKey::new(2, false, false) };
-        let dc4_main = Scope { epoch: lte_epoch, dc: DcKey::new(4, false, false) };
-        let dc4_media = Scope { epoch: lte_epoch, dc: DcKey::new(4, true, false) };
-        let wifi_dc4_media = Scope { epoch: wifi_epoch, dc: DcKey::new(4, true, false) };
+        let dc2_main = Scope {
+            epoch: lte_epoch,
+            dc: DcKey::new(2, false, false),
+        };
+        let dc4_main = Scope {
+            epoch: lte_epoch,
+            dc: DcKey::new(4, false, false),
+        };
+        let dc4_media = Scope {
+            epoch: lte_epoch,
+            dc: DcKey::new(4, true, false),
+        };
+        let wifi_dc4_media = Scope {
+            epoch: wifi_epoch,
+            dc: DcKey::new(4, true, false),
+        };
 
         let direct2 = route(Route::DirectWss, "kws2.web.telegram.org");
         let direct4 = route(Route::DirectWss, "kws4.web.telegram.org");
         let direct4m = route(Route::DirectWss, "kws4-1.web.telegram.org");
-        let cf2 = Candidate::new(Route::CfWss, "kws2.edge.co.uk".into(), "edge.co.uk".into(), true);
-        let cf4m = Candidate::new(Route::CfWss, "kws4.edge.co.uk".into(), "edge.co.uk".into(), true);
-        let worker2 = Candidate::new(Route::WorkerWss, "w.example.dev".into(), "149.154.167.51".into(), true);
-        let worker4m = Candidate::new(Route::WorkerWss, "w.example.dev".into(), "149.154.167.91".into(), true);
+        let cf2 = Candidate::new(
+            Route::CfWss,
+            "kws2.edge.co.uk".into(),
+            "edge.co.uk".into(),
+            true,
+        );
+        let cf4m = Candidate::new(
+            Route::CfWss,
+            "kws4.edge.co.uk".into(),
+            "edge.co.uk".into(),
+            true,
+        );
+        let worker2 = Candidate::new(
+            Route::WorkerWss,
+            "w.example.dev".into(),
+            "149.154.167.51".into(),
+            true,
+        );
+        let worker4m = Candidate::new(
+            Route::WorkerWss,
+            "w.example.dev".into(),
+            "149.154.167.91".into(),
+            true,
+        );
 
         let mut routes = manager();
         // Even shared DirectWss IPs do not transfer exact protocol evidence to media.
@@ -3808,7 +5263,12 @@ mod tests {
 
         // New Wi-Fi epoch starts clean with DirectWss first.
         let mut wifi_cands = vec![direct4m.clone(), worker4m, cf4m];
-        routes.order(wifi_dc4_media, &mut wifi_cands, now + Duration::from_secs(1), true);
+        routes.order(
+            wifi_dc4_media,
+            &mut wifi_cands,
+            now + Duration::from_secs(1),
+            true,
+        );
         assert_eq!(wifi_cands[0], direct4m);
     }
 
@@ -3816,7 +5276,10 @@ mod tests {
     fn auth_key_404_burst_keeps_direct_media_available_while_persistent_404_still_cools() {
         let now = Instant::now();
         let wifi_epoch = (140u64 << 3) | 1;
-        let dc2_media = Scope { epoch: wifi_epoch, dc: DcKey::new(2, true, false) };
+        let dc2_media = Scope {
+            epoch: wifi_epoch,
+            dc: DcKey::new(2, true, false),
+        };
         let direct2m = route(Route::DirectWss, "kws2-1.web.telegram.org");
         let mut routes = manager();
 
@@ -3825,7 +5288,13 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(routes.start(dc2_media, &direct2m, now), Ok((false, None)));
             routes.record(dc2_media, &direct2m, Evidence::TransportVerified, None, now);
-            routes.record(dc2_media, &direct2m, Evidence::TransportError(-404), None, now);
+            routes.record(
+                dc2_media,
+                &direct2m,
+                Evidence::TransportError(-404),
+                None,
+                now,
+            );
         }
         assert_eq!(
             routes.start(dc2_media, &direct2m, now),
@@ -3835,7 +5304,13 @@ mod tests {
 
         // A fourth consecutive -404 with no ProtocolResponse indicates a persistently wrong
         // endpoint and must cool down so fallback routes can take over.
-        routes.record(dc2_media, &direct2m, Evidence::TransportError(-404), None, now);
+        routes.record(
+            dc2_media,
+            &direct2m,
+            Evidence::TransportError(-404),
+            None,
+            now,
+        );
         assert_eq!(
             routes.start(dc2_media, &direct2m, now),
             Err(SkipReason::RouteCooling),
@@ -3848,11 +5323,32 @@ mod tests {
         let now = Instant::now();
         let wifi_e1 = (141u64 << 3) | 1;
         let wifi_e2 = (142u64 << 3) | 1;
-        let dc203 = Scope { epoch: wifi_e1, dc: DcKey::new(203, false, false) };
-        let dc1 = Scope { epoch: wifi_e1, dc: DcKey::new(1, false, false) };
-        let cf1 = Candidate::new(Route::CfWss, "kws203.dom1.co.uk".into(), "dom1.co.uk".into(), true);
-        let cf2 = Candidate::new(Route::CfWss, "kws1.dom2.co.uk".into(), "dom2.co.uk".into(), true);
-        let cf3 = Candidate::new(Route::CfWss, "kws5.dom3.co.uk".into(), "dom3.co.uk".into(), true);
+        let dc203 = Scope {
+            epoch: wifi_e1,
+            dc: DcKey::new(203, false, false),
+        };
+        let dc1 = Scope {
+            epoch: wifi_e1,
+            dc: DcKey::new(1, false, false),
+        };
+        let cf1 = Candidate::new(
+            Route::CfWss,
+            "kws203.dom1.co.uk".into(),
+            "dom1.co.uk".into(),
+            true,
+        );
+        let cf2 = Candidate::new(
+            Route::CfWss,
+            "kws1.dom2.co.uk".into(),
+            "dom2.co.uk".into(),
+            true,
+        );
+        let cf3 = Candidate::new(
+            Route::CfWss,
+            "kws5.dom3.co.uk".into(),
+            "dom3.co.uk".into(),
+            true,
+        );
         let mut routes = manager();
 
         // Single CF TLS timeout must not open epoch-wide CF-TLS cooldown.

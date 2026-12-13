@@ -1,0 +1,7 @@
+<resources>
+    <!-- Let the existing TGWS screen stay visible until the first themed frame. -->
+    <style name="Theme.TGWSPROXY.Calls" parent="Theme.TGWSPROXY">
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
+</resources>

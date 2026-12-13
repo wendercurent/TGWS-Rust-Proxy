@@ -55,7 +55,9 @@ pub(crate) fn network_handover() -> impl std::future::Future<Output = ()> + Send
     let mut changes = NETWORK_CHANGES.subscribe();
     let handover = changes.borrow().handover;
     async move {
-        let _ = changes.wait_for(|current| current.handover != handover).await;
+        let _ = changes
+            .wait_for(|current| current.handover != handover)
+            .await;
     }
 }
 
@@ -179,6 +181,9 @@ impl Session {
     }
 
     fn log(&self, level: bool, stage: &str, detail: fmt::Arguments<'_>) {
+        if !level && !crate::config::debug_enabled() {
+            return;
+        }
         let message = format!(
             "[run={:016x} ordinal={} epoch={} network={}] stage={} route={:?} attempt={} elapsed_ms={} {}",
             self.run, self.ordinal, self.network >> 3, self.network & 7, stage, self.route.get(),
@@ -209,7 +214,9 @@ fn log_unverified(ordinal: u64) -> bool {
 }
 
 pub(crate) fn sample_unverified() -> bool {
-    SESSION.try_with(|session| log_unverified(session.ordinal)).unwrap_or(true)
+    SESSION
+        .try_with(|session| log_unverified(session.ordinal))
+        .unwrap_or(true)
 }
 
 pub(crate) fn label() -> Option<String> {
@@ -531,7 +538,9 @@ pub(crate) fn classify_media_phase(
         "service_stop" => "cancelled",
         "network_changed" => "handover",
         "first_response_timeout" | "probe_timeout" => "first_response_timeout",
-        "idle_timeout" | "client_backpressure" => "stalled_after_pin",
+        "partial_reply_timeout" | "upstream_write_timeout" => "stalled_after_pin",
+        "idle_timeout" => "idle",
+        "client_backpressure" => "client_backpressure",
         "client_eof" | "client_read" => {
             if has_mtproto_response && bytes_down > 0 {
                 "completed_bytes_client_closed"
@@ -724,7 +733,10 @@ mod tests {
     #[test]
     fn oversized_or_invalid_envelope_cannot_verify_the_route() {
         let mut reply = ReplyObserver::new(PROTO_PADDED_INTERMEDIATE_INT);
-        assert_eq!(observe(&mut reply, &u32::MAX.to_le_bytes()), [ReplyClass::InvalidEnvelope]);
+        assert_eq!(
+            observe(&mut reply, &u32::MAX.to_le_bytes()),
+            [ReplyClass::InvalidEnvelope]
+        );
         assert!(observe(&mut reply, &ERROR).is_empty());
         assert!(!reply.incomplete());
     }
@@ -761,10 +773,22 @@ mod tests {
     #[test]
     fn media_session_diagnostics_distinguishes_all_stall_and_failure_phases_safely() {
         // 1. Unpinned failures: DNS, TLS/WS, cooling, generic open failure.
-        assert_eq!(classify_media_phase(false, "dial_failed", false, false, 0, 2, 0, 0, 0), "dns_failed");
-        assert_eq!(classify_media_phase(false, "dial_failed", false, false, 0, 0, 2, 0, 0), "tls_ws_waiting");
-        assert_eq!(classify_media_phase(false, "route_cooling", false, false, 0, 0, 0, 3, 0), "cooling");
-        assert_eq!(classify_media_phase(false, "busy", false, false, 0, 0, 0, 0, 0), "open_failed");
+        assert_eq!(
+            classify_media_phase(false, "dial_failed", false, false, 0, 2, 0, 0, 0),
+            "dns_failed"
+        );
+        assert_eq!(
+            classify_media_phase(false, "dial_failed", false, false, 0, 0, 2, 0, 0),
+            "tls_ws_waiting"
+        );
+        assert_eq!(
+            classify_media_phase(false, "route_cooling", false, false, 0, 0, 0, 3, 0),
+            "cooling"
+        );
+        assert_eq!(
+            classify_media_phase(false, "busy", false, false, 0, 0, 0, 0, 0),
+            "open_failed"
+        );
 
         // 2. Pinned outcomes: first response timeout, error after MTProto response,
         //    mid-transfer drop, stalled after pin, and completed bytes client-closed.
@@ -782,6 +806,14 @@ mod tests {
         );
         assert_eq!(
             classify_media_phase(true, "idle_timeout", true, true, 40960, 0, 0, 0, 0),
+            "idle"
+        );
+        assert_eq!(
+            classify_media_phase(true, "client_backpressure", true, true, 40960, 0, 0, 0, 0),
+            "client_backpressure"
+        );
+        assert_eq!(
+            classify_media_phase(true, "partial_reply_timeout", true, true, 40960, 0, 0, 0, 0),
             "stalled_after_pin"
         );
         assert_eq!(
@@ -815,7 +847,7 @@ mod tests {
                 secure: true,
                 endpoint: "secret-user-host.invalid".into(),
                 phase: "stalled_after_pin",
-                close_reason: "idle_timeout",
+                close_reason: "partial_reply_timeout",
                 bytes_up: 512,
                 bytes_down: 4096,
                 first_response_ms: Some(120),
@@ -837,7 +869,10 @@ mod tests {
         assert_eq!(recent[0]["signedDc"], -4);
         assert_eq!(recent[0]["phase"], "stalled_after_pin");
         // Non-allowlisted host MUST be redacted (never leaked).
-        assert_ne!(recent[0]["endpoint"].as_str().unwrap(), "secret-user-host.invalid");
+        assert_ne!(
+            recent[0]["endpoint"].as_str().unwrap(),
+            "secret-user-host.invalid"
+        );
         assert!(recent[0]["reconnectCount"].as_u64().unwrap() >= 1);
     }
 }

@@ -2,11 +2,12 @@ use crate::config::{log_debug, log_warn, STATS};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
-use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 pub const TLS_RECORD_HANDSHAKE: u8 = 0x16;
@@ -98,8 +99,7 @@ fn verify_client_hello(data: &[u8], secret: &[u8]) -> Option<([u8; 32], [u8; 32]
 
     let mut session_id = [0u8; 32];
     if data.len() >= SESSION_ID_OFFSET + SESSION_ID_LEN && data[43] == 0x20 {
-        session_id
-            .copy_from_slice(&data[SESSION_ID_OFFSET..SESSION_ID_OFFSET + SESSION_ID_LEN]);
+        session_id.copy_from_slice(&data[SESSION_ID_OFFSET..SESSION_ID_OFFSET + SESSION_ID_LEN]);
     }
 
     Some((client_random, session_id, timestamp))
@@ -138,186 +138,147 @@ fn build_server_hello(secret: &[u8], client_random: &[u8; 32], session_id: &[u8;
     final_bytes
 }
 
-fn wrap_tls_record(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 5 * (data.len() / TLS_APPDATA_MAX + 1));
-    let mut offset = 0;
-    while offset < data.len() {
-        let end = std::cmp::min(offset + TLS_APPDATA_MAX, data.len());
-        let chunk = &data[offset..end];
-        out.push(TLS_RECORD_APPDATA);
-        out.push(0x03);
-        out.push(0x03);
-        out.push((chunk.len() >> 8) as u8);
-        out.push(chunk.len() as u8);
-        out.extend_from_slice(chunk);
-        offset = end;
-    }
-    out
+enum RecordPhase {
+    Header(usize),
+    Data(usize),
+    Skip(usize),
+    End,
 }
 
-struct TlsRecordReader {
-    inner: ReadHalf<TcpStream>,
-    buf: Vec<u8>,
-    pos: usize,
-    read_left: usize,
+struct TlsRecordReader<R> {
+    inner: R,
+    header: [u8; 5],
+    phase: RecordPhase,
 }
 
-impl TlsRecordReader {
-    fn new(inner: ReadHalf<TcpStream>) -> Self {
-        TlsRecordReader {
+impl<R> TlsRecordReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
             inner,
-            buf: Vec::new(),
-            pos: 0,
-            read_left: 0,
+            header: [0; 5],
+            phase: RecordPhase::Header(0),
         }
-    }
-
-    fn compact(&mut self) {
-        if self.pos > 0 {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
-        }
-    }
-
-    fn next_payload(
-        &mut self,
-    ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>> + Send + '_>> {
-        Box::pin(async move {
-            loop {
-                if self.read_left > 0 {
-                    let want = std::cmp::min(self.read_left, 16384);
-                    let mut chunk = vec![0u8; want];
-                    let n = self.inner.read(&mut chunk).await?;
-                    if n == 0 {
-                        return Ok(Vec::new());
-                    }
-                    chunk.truncate(n);
-                    self.read_left -= n;
-                    return Ok(chunk);
-                }
-
-                let mut hdr = [0u8; 5];
-                self.inner.read_exact(&mut hdr).await?;
-                let rtype = hdr[0];
-                let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-
-                if rtype == TLS_RECORD_CCS {
-                    if rec_len > 0 {
-                        let mut junk = vec![0u8; rec_len];
-                        self.inner.read_exact(&mut junk).await?;
-                    }
-                    continue;
-                }
-
-                if rtype != TLS_RECORD_APPDATA {
-                    return Ok(Vec::new());
-                }
-
-                let want = std::cmp::min(rec_len, 65536);
-                let mut chunk = vec![0u8; want];
-                let n = self.inner.read(&mut chunk).await?;
-                if n == 0 {
-                    return Ok(Vec::new());
-                }
-                chunk.truncate(n);
-                if rec_len > n {
-                    self.read_left = rec_len - n;
-                }
-                return Ok(chunk);
-            }
-        })
     }
 }
 
-impl AsyncRead for TlsRecordReader {
+impl<R: AsyncRead + Unpin> AsyncRead for TlsRecordReader<R> {
     fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
 
         loop {
-            let avail = this.buf.len() - this.pos;
-            if avail > 0 {
-                let n = std::cmp::min(avail, buf.remaining());
-                let src = &this.buf[this.pos..this.pos + n];
-                buf.put_slice(src);
-                this.pos += n;
-                if this.pos == this.buf.len() {
-                    this.buf.clear();
-                    this.pos = 0;
-                }
-                return std::task::Poll::Ready(Ok(()));
-            }
-
-            this.compact();
-            let polled = {
-                let mut fut = this.next_payload();
-                Pin::new(&mut fut).poll(cx)
+            let mut discard = [0; 512];
+            let dst = match this.phase {
+                RecordPhase::Header(used) => &mut this.header[used..],
+                RecordPhase::Data(left) => out.initialize_unfilled_to(left.min(out.remaining())),
+                RecordPhase::Skip(left) => &mut discard[..left.min(512)],
+                RecordPhase::End => return Poll::Ready(Ok(())),
             };
-            match polled {
-                std::task::Poll::Pending => return std::task::Poll::Pending,
-                std::task::Poll::Ready(Err(e)) => {
-                    return std::task::Poll::Ready(Err(
-                        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "faketls eof")
-                        } else {
-                            e
-                        },
-                    ))
+            let mut chunk = ReadBuf::new(dst);
+            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut chunk))?;
+            let n = chunk.filled().len();
+            if n == 0 {
+                if matches!(this.phase, RecordPhase::Header(0)) {
+                    this.phase = RecordPhase::End;
+                    return Poll::Ready(Ok(()));
                 }
-                std::task::Poll::Ready(Ok(payload)) => {
-                    if payload.is_empty() {
-                        return std::task::Poll::Ready(Ok(()));
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated FakeTLS record",
+                )));
+            }
+            this.phase = match this.phase {
+                RecordPhase::Header(used) if used + n < 5 => RecordPhase::Header(used + n),
+                RecordPhase::Header(_) => {
+                    let len = u16::from_be_bytes([this.header[3], this.header[4]]) as usize;
+                    match (this.header[0], len) {
+                        (TLS_RECORD_APPDATA | TLS_RECORD_CCS, 0) => RecordPhase::Header(0),
+                        (TLS_RECORD_APPDATA, _) => RecordPhase::Data(len),
+                        (TLS_RECORD_CCS, _) => RecordPhase::Skip(len),
+                        _ => RecordPhase::End,
                     }
-                    this.buf = payload;
-                    this.pos = 0;
                 }
-            }
+                RecordPhase::Skip(left) if left > n => RecordPhase::Skip(left - n),
+                RecordPhase::Skip(_) => RecordPhase::Header(0),
+                RecordPhase::Data(left) => {
+                    this.phase = if left > n {
+                        RecordPhase::Data(left - n)
+                    } else {
+                        RecordPhase::Header(0)
+                    };
+                    out.advance(n);
+                    return Poll::Ready(Ok(()));
+                }
+                RecordPhase::End => unreachable!(),
+            };
         }
     }
 }
 
-struct TlsRecordWriter {
-    inner: WriteHalf<TcpStream>,
+struct TlsRecordWriter<W> {
+    inner: W,
+    frame: Vec<u8>,
+    written: usize,
 }
 
-impl TlsRecordWriter {
-    fn new(inner: WriteHalf<TcpStream>) -> Self {
-        TlsRecordWriter { inner }
+impl<W: AsyncWrite + Unpin> TlsRecordWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            frame: Vec::new(),
+            written: 0,
+        }
+    }
+
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.written < self.frame.len() {
+            let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.frame[self.written..]))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.written += n;
+        }
+        self.frame.clear();
+        self.written = 0;
+        Poll::Ready(Ok(()))
     }
 }
 
-impl AsyncWrite for TlsRecordWriter {
+impl<W: AsyncWrite + Unpin> AsyncWrite for TlsRecordWriter<W> {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
+    ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let wrapped = wrap_tls_record(buf);
-        match Pin::new(&mut this.inner).poll_write(cx, &wrapped) {
-            std::task::Poll::Pending => std::task::Poll::Pending,
-            std::task::Poll::Ready(Ok(n)) => {
-                std::task::Poll::Ready(Ok(if n >= buf.len() { buf.len() } else { n }))
-            }
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+        let n = buf.len().min(TLS_APPDATA_MAX);
+        if n == 0 {
+            return Poll::Ready(Ok(0));
         }
+        ready!(this.poll_drain(cx))?;
+        let [hi, lo] = (n as u16).to_be_bytes();
+        this.frame
+            .extend_from_slice(&[TLS_RECORD_APPDATA, 3, 3, hi, lo]);
+        this.frame.extend_from_slice(&buf[..n]);
+        Poll::Ready(Ok(n))
     }
 
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -401,9 +362,7 @@ async fn proxy_to_masking_domain(conn: TcpStream, initial: Vec<u8>, domain: &str
     };
 
     log_debug(&format!("[{}] masking -> {}:443", label, domain));
-    STATS
-        .connections_masked
-        .fetch_add(1, Ordering::Relaxed);
+    STATS.connections_masked.fetch_add(1, Ordering::Relaxed);
 
     let mut upstream = upstream;
     if upstream.write_all(&initial).await.is_err() {
@@ -423,4 +382,86 @@ async fn proxy_to_masking_domain(conn: TcpStream, initial: Vec<u8>, domain: &str
     });
 
     let _ = tokio::join!(up, down);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn reader_resumes_at_every_wire_byte_after_pending() {
+        let wire = [0x14, 3, 3, 0, 2, 1, 2, 0x17, 3, 3, 0, 3, 21, 22, 23];
+        let (mut peer, stream) = duplex(32);
+        let mut reader = TlsRecordReader::new(stream);
+        let mut received = Vec::new();
+        for byte in wire {
+            peer.write_all(&[byte]).await.unwrap();
+            let mut out = [0; 8];
+            if let Some(result) = reader.read(&mut out).now_or_never() {
+                let n = result.unwrap();
+                assert!(n > 0, "unexpected EOF inside stream");
+                received.extend_from_slice(&out[..n]);
+            }
+        }
+        assert_eq!(received, [21, 22, 23]);
+    }
+
+    #[tokio::test]
+    async fn reader_skips_empty_records_and_distinguishes_clean_from_truncated_eof() {
+        let (mut peer, stream) = duplex(32);
+        peer.write_all(&[0x17, 3, 3, 0, 0, 0x17, 3, 3, 0, 2, 7, 8])
+            .await
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        let mut reader = TlsRecordReader::new(stream);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, [7, 8]);
+
+        for partial in [&[0x17, 3][..], &[0x17, 3, 3, 0, 2, 7], &[0x14, 3, 3, 0, 1]] {
+            let (mut peer, stream) = duplex(32);
+            peer.write_all(partial).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert_eq!(
+                TlsRecordReader::new(stream)
+                    .read_to_end(&mut Vec::new())
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_preserves_payload_across_short_writes_and_record_boundaries() {
+        let (stream, mut peer) = duplex(3);
+        let mut writer = TlsRecordWriter::new(stream);
+        let payload = vec![0x42; TLS_APPDATA_MAX + 3];
+        let expected = [
+            &[0x17, 3, 3, 0x40, 0][..],
+            &payload[..TLS_APPDATA_MAX],
+            &[0x17, 3, 3, 0, 3],
+            &payload[TLS_APPDATA_MAX..],
+            &[0x17, 3, 3, 0, 1, 0xaa],
+        ]
+        .concat();
+        let (_, wire) = tokio::join!(
+            async {
+                writer.write_all(&payload).await.unwrap();
+                writer.flush().await.unwrap();
+                writer.write_all(&[0xaa]).await.unwrap();
+                writer.shutdown().await.unwrap();
+            },
+            async {
+                let mut wire = Vec::new();
+                peer.read_to_end(&mut wire).await.unwrap();
+                wire
+            },
+        );
+        assert_eq!(wire.len(), expected.len());
+        assert_eq!(wire, expected);
+    }
 }

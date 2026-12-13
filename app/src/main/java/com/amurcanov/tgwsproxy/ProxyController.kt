@@ -5,20 +5,18 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 object ProxyController {
-    private val secretInitMutex = Mutex()
-
     suspend fun startFromSavedSettings(
         context: Context,
-        showInvalidPortToast: Boolean = false
+        showInvalidPortToast: Boolean = false,
+        fromBoot: Boolean = false
     ): Boolean {
+        if (!LifecyclePreferences.awaitPending()) return false
         val settingsStore = SettingsStore(context)
         settingsStore.migrateLegacyDefaults()
         val portText = settingsStore.port.first()
-        val port = portText.toIntOrNull()
+        val port = parseProxyPort(portText)
         if (port == null) {
             if (showInvalidPortToast) {
                 Toast.makeText(context, context.getString(R.string.invalid_port), Toast.LENGTH_SHORT).show()
@@ -29,7 +27,8 @@ object ProxyController {
 
         val bindIp = settingsStore.bindIp.first()
         val isExperimental = settingsStore.isExperimentalMode.first()
-        val isDcAuto = settingsStore.isDcAuto.first()
+        val manual = settingsStore.routeMode.first() == RouteMode.MANUAL
+        val isDcAuto = !manual || settingsStore.isDcAuto.first()
         val poolSize = settingsStore.poolSize.first()
         val bufferKb = settingsStore.bufferKb.first()
         val cfPlainWs80 = settingsStore.cfPlainWs80.first()
@@ -39,7 +38,7 @@ object ProxyController {
         val cfEnabled = settingsStore.cfproxyEnabled.first()
         val customCfDomainEnabled = settingsStore.customCfDomainEnabled.first()
         val customCfDomain = settingsStore.customCfDomain.first().trim()
-        val secretKey = ensureSecretKey(settingsStore)
+        val secretKey = settingsStore.secrets.getOrCreate()
 
         val parsedIps = buildList {
             if (!isDcAuto) {
@@ -65,6 +64,7 @@ object ProxyController {
             context,
             Intent(context, ProxyService::class.java).apply {
                 action = ProxyService.ACTION_START
+                putExtra(ProxyService.EXTRA_FROM_BOOT, fromBoot)
                 putExtra(ProxyService.EXTRA_BIND_IP, bindIp)
                 putExtra(ProxyService.EXTRA_PORT, port)
                 putExtra(ProxyService.EXTRA_IPS, parsedIps)
@@ -78,7 +78,7 @@ object ProxyController {
                 putExtra(ProxyService.EXTRA_CFPROXY_PRIORITY, true)
                 putExtra(
                     ProxyService.EXTRA_CFPROXY_DOMAIN,
-                    if (customCfDomainEnabled && cfEnabled) customCfDomain else ""
+                    if (manual && customCfDomainEnabled && cfEnabled) customCfDomain else ""
                 )
                 putExtra(ProxyService.EXTRA_SECRET_KEY, secretKey)
             }
@@ -96,18 +96,6 @@ object ProxyController {
         ProxyTileSync.requestSync(context)
     }
 
-    private suspend fun ensureSecretKey(settingsStore: SettingsStore): String =
-        secretInitMutex.withLock {
-            val current = settingsStore.secretKey.first().trim()
-            if (isValidSecret(current)) {
-                return@withLock current
-            }
-
-            val generated = generateRandomSecret()
-            settingsStore.saveSecretKey(generated)
-            generated
-        }
-
     private fun MutableList<String>.appendDc(dc: Int, value: String) {
         val ip = value.trim()
         if (ip.isNotBlank()) {
@@ -115,15 +103,4 @@ object ProxyController {
         }
     }
 
-    private fun generateRandomSecret(): String {
-        val bytes = ByteArray(16)
-        java.security.SecureRandom().nextBytes(bytes)
-        return bytes.joinToString("") { "%02x".format(it) }
-    }
-
-    internal fun isValidSecret(value: String): Boolean {
-        return value.length == 32 && value.all {
-            it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
-        }
-    }
 }

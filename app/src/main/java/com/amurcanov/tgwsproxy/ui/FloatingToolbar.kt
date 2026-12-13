@@ -1,5 +1,6 @@
 package com.amurcanov.tgwsproxy.ui
 
+import androidx.core.content.edit
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -257,7 +258,7 @@ fun FloatingToolbar(
                         label = "Русский",
                         selected = currentLang == "ru",
                         onClick = {
-                            prefs.edit().putString("app_language", "ru").apply()
+                            prefs.edit { putString("app_language", "ru") }
                             activity?.recreate()
                             isExpanded = false
                         }
@@ -266,7 +267,7 @@ fun FloatingToolbar(
                         label = "English",
                         selected = currentLang == "en",
                         onClick = {
-                            prefs.edit().putString("app_language", "en").apply()
+                            prefs.edit { putString("app_language", "en") }
                             activity?.recreate()
                             isExpanded = false
                         }

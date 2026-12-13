@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="preference_write_failed">Could not save your preference. Select it again before starting the proxy.</string>
+    <string name="foreground_start_denied">Android could not start the foreground service. Open the app and start the proxy manually.</string>
+    <string name="boot_user_stopped">You stopped the proxy. Automatic startup will resume after the next reboot.</string>
+    <string name="boot_already_active">The proxy was already running or starting when the system finished booting.</string>
+    <string name="boot_listener_started">The local proxy started after the last reboot.</string>
+    <string name="boot_unconfirmed">Android received the startup request. The proxy has not confirmed startup yet.</string>
+    <string name="boot_settings_failed">Could not read the startup settings. Open the app and check the proxy settings.</string>
+    <string name="boot_invalid_port">Could not start after reboot. Enter a valid local port in the advanced settings.</string>
+    <string name="boot_busy">The local port was busy at startup. Stop the other service or change the proxy port.</string>
+    <string name="boot_start_failed">The proxy could not start after reboot. Start it manually to see the error.</string>
+    <string name="boot_not_received">No boot event recorded yet. Check whether the system allows this app to start automatically.</string>
+    <string name="boot_restricted">Android restricts background starts for this app. Check background usage in system settings.</string>
+    <string name="logs_loading">Loading events…</string>
+    <string name="logs_empty">No events yet</string>
+    <string name="logs_failed">Could not read the event log</string>
+    <string name="logs_filtered">No events match this filter</string>
+    <string name="logs_all">All</string>
+    <string name="logs_retry">Retry</string>
+</resources>

@@ -9,12 +9,13 @@
 //!   envelopes to `https://kws<dc>.<cf-domain>/api`.
 //! - Multiplexes multiple media sessions onto a single HTTP/2 lane per
 //!   `(network_epoch, host)` with bounded concurrency, bounded byte budgets,
-//!   backpressure, timeouts, cancellation, bounded replay, HTTP 429 cooldown,
+//!   backpressure, timeouts, cancellation, one POST per client envelope, HTTP 429 cooldown,
 //!   network-epoch invalidation, and idle lane eviction.
 
 use crate::cfproxy::{default_cfproxy_domains, resolve_doh};
 use crate::config::{
-    CFPROXY_ENABLED, PROTO_ABRIDGED_INT, PROTO_INTERMEDIATE_INT, PROTO_PADDED_INTERMEDIATE_INT,
+    route_mode, RouteMode, CFPROXY_ENABLED, PROTO_ABRIDGED_INT, PROTO_INTERMEDIATE_INT,
+    PROTO_PADDED_INTERMEDIATE_INT,
 };
 use crate::crypto::TrackedStream;
 use crate::dial;
@@ -35,7 +36,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -58,17 +59,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 const DOMAIN_FAIL_COOLDOWN: Duration = Duration::from_secs(30);
 const DOMAIN_MAX_COOLDOWN: Duration = Duration::from_secs(120);
 const IDLE_LANE_TTL: Duration = Duration::from_secs(90);
-const REPLAY_MAX_BYTES: usize = 64 * 1024;
-const REPLAY_IDLE_DELAY: Duration = Duration::from_secs(1);
-const REPLAY_BUSY_DELAY: Duration = Duration::from_secs(3);
-const REPLAY_MAX_AGE: Duration = Duration::from_secs(30);
-const REPLAY_MAX_ATTEMPTS: u32 = 3;
+const MAX_H2_SLOTS: usize = 8;
+const AUTO_OPEN_BUDGET: Duration = Duration::from_secs(2);
 
-/// User opt-in flag: "Media over HTTP/2 (experimental)". Default: OFF.
+/// Legacy manual control. Managed modes allow compatible media only.
 pub static CF_H2_MEDIA_ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn h2_media_enabled() -> bool {
-    CF_H2_MEDIA_ENABLED.load(Ordering::Relaxed) && CFPROXY_ENABLED.load(Ordering::Relaxed)
+    (route_mode() != RouteMode::Manual || CF_H2_MEDIA_ENABLED.load(Ordering::Relaxed))
+        && CFPROXY_ENABLED.load(Ordering::Relaxed)
 }
 
 pub fn set_h2_media_enabled(enabled: bool) {
@@ -100,6 +99,9 @@ pub enum H2Error {
 impl H2Error {
     pub(crate) fn failure_class(&self) -> FailureClass {
         match self {
+            H2Error::Timeout(label) if label == "client_read" || label == "client_write" => {
+                FailureClass::None
+            }
             H2Error::Timeout(_) => FailureClass::Timeout,
             H2Error::Tls(_) | H2Error::AlpnMismatch(_) => FailureClass::Tls,
             H2Error::RateLimited { .. } | H2Error::HttpStatus(_) => FailureClass::Other,
@@ -130,6 +132,27 @@ impl std::fmt::Display for H2Error {
     }
 }
 
+fn public_h2_peer(address: &SocketAddr) -> bool {
+    address.port() == 443 && crate::cfproxy::public_fallback_ip(address.ip())
+}
+
+#[cfg(test)]
+#[test]
+fn h2_dns_rejects_local_embedded_and_wrong_port_peers_before_tcp() {
+    for peer in [
+        "127.0.0.1:443",
+        "10.0.0.1:443",
+        "[::1]:443",
+        "[::ffff:192.168.3.2]:443",
+        "1.1.1.1:80",
+    ] {
+        assert!(!public_h2_peer(&peer.parse().unwrap()), "{peer}");
+    }
+    for peer in ["1.1.1.1:443", "[2606:4700:4700::1111]:443"] {
+        assert!(public_h2_peer(&peer.parse().unwrap()), "{peer}");
+    }
+}
+
 /// Strictly verifying TLS config for HTTP/2 over TLS/443 with ALPN `h2`.
 /// Certificate verification is NEVER disabled.
 pub fn verifying_h2_tls_config() -> Arc<rustls::ClientConfig> {
@@ -148,6 +171,10 @@ pub fn verifying_h2_tls_config() -> Arc<rustls::ClientConfig> {
     CONFIG.clone()
 }
 
+#[cfg(test)]
+static H2_TEST_ENDPOINT: Mutex<Option<(SocketAddr, Arc<rustls::ClientConfig>)>> =
+    parking_lot::const_mutex(None);
+
 pub struct H2Lane {
     pub host: String,
     pub base_domain: String,
@@ -159,6 +186,7 @@ pub struct H2Lane {
     active_sessions: AtomicUsize,
     last_used: Mutex<Instant>,
     failed_until: Mutex<Option<Instant>>,
+    quality: Mutex<crate::routing::ResponseQuality>,
 }
 
 impl Drop for H2Lane {
@@ -202,13 +230,6 @@ impl Drop for ActiveSessionGuard {
     }
 }
 
-struct ReceivingGuard(Arc<AtomicUsize>);
-impl Drop for ReceivingGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 struct Upload {
     bytes: Bytes,
     expected_res_pq_nonce: Option<[u8; 16]>,
@@ -218,6 +239,7 @@ struct Upload {
 struct Reply {
     bytes: Vec<u8>,
     expected_res_pq_nonce: Option<[u8; 16]>,
+    latency_ms: u32,
     _budget: OwnedSemaphorePermit,
     _slot: OwnedSemaphorePermit,
 }
@@ -241,7 +263,8 @@ impl H2Lane {
     }
 
     pub fn mark_failed(&self, cooldown: Duration) {
-        *self.failed_until.lock() = Some(Instant::now() + cooldown);
+        let mut until = self.failed_until.lock();
+        *until = (*until).max(Some(Instant::now() + cooldown));
     }
 
     async fn connect_domain(
@@ -250,15 +273,30 @@ impl H2Lane {
         epoch: u64,
         cancel: CancellationToken,
     ) -> Result<Arc<Self>, H2Error> {
+        #[cfg(test)]
+        if matches!(host, "kws203.test.local" | "kws2.test.local") {
+            let local = H2_TEST_ENDPOINT.lock().clone();
+            if let Some((addr, config)) = local {
+                let lane =
+                    connect_loopback_lane_for_test(addr, host, config, epoch, cancel.clone())
+                        .await?;
+                lane.prove_protocol(cancel).await?;
+                return Ok(lane);
+            }
+        }
         let _dial_permit = dial::acquire(host, 2)
             .await
             .map_err(|_| H2Error::Transport("dial_busy".into()))?;
+        trace::event(
+            "h2_probe",
+            format_args!("kind=CfH2Media phase=dns secure=true port=443"),
+        );
         let addrs: Vec<SocketAddr> = match tokio::select! {
             _ = cancel.cancelled() => return Err(H2Error::Cancelled),
             _ = trace::network_changed(epoch) => return Err(H2Error::NetworkChanged),
             res = timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, 443))) => {
                 match res {
-                    Ok(Ok(iter)) => Ok(iter.collect::<Vec<_>>()),
+                    Ok(Ok(iter)) => Ok(iter.filter(public_h2_peer).collect::<Vec<_>>()),
                     Ok(Err(e)) => Err(e.to_string()),
                     Err(_) => Err("dns_timeout".into()),
                 }
@@ -272,9 +310,17 @@ impl H2Lane {
                 let ip_addr: std::net::IpAddr = ip
                     .parse()
                     .map_err(|_| H2Error::Transport("invalid_doh_ip".into()))?;
-                vec![SocketAddr::new(ip_addr, 443)]
+                let peer = SocketAddr::new(ip_addr, 443);
+                if !public_h2_peer(&peer) {
+                    return Err(H2Error::Transport("invalid_doh_ip".into()));
+                }
+                vec![peer]
             }
         };
+        trace::event(
+            "h2_probe",
+            format_args!("kind=CfH2Media phase=tcp secure=true port=443"),
+        );
         let tcp = tokio::select! {
             _ = cancel.cancelled() => return Err(H2Error::Cancelled),
             _ = trace::network_changed(epoch) => return Err(H2Error::NetworkChanged),
@@ -284,15 +330,55 @@ impl H2Lane {
             }
         };
         let _ = tcp.set_nodelay(true);
-        Self::handshake_over_tcp(
+        let lane = Self::handshake_over_tcp(
             tcp,
             host,
             base_domain,
             epoch,
             verifying_h2_tls_config(),
-            cancel,
+            cancel.clone(),
         )
-        .await
+        .await?;
+        // Never pin a user's stream on the strength of ALPN or HEAD alone.
+        // No client bytes have been consumed. A failure is safe to route around.
+        lane.prove_protocol(cancel).await?;
+        Ok(lane)
+    }
+
+    async fn prove_protocol(&self, cancel: CancellationToken) -> Result<(), H2Error> {
+        let nonce = rand::random::<[u8; 16]>();
+        let mut req = vec![0u8; 8];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let id = (now.as_secs() << 32) | (u64::from(now.subsec_micros()) << 12);
+        req.extend_from_slice(&id.to_le_bytes());
+        req.extend_from_slice(&20u32.to_le_bytes());
+        req.extend_from_slice(&0xbe7e8ef1u32.to_le_bytes());
+        req.extend_from_slice(&nonce);
+        let upload = self.prepare(Bytes::from(req))?;
+        trace::event(
+            "h2_probe",
+            format_args!("kind=CfH2Media phase=h2_post secure=true port=443"),
+        );
+        let reply = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>return Err(H2Error::Cancelled),
+            _=trace::network_changed(self.epoch)=>return Err(H2Error::NetworkChanged),
+            result=timeout(PREFLIGHT_TIMEOUT,self.exchange(upload))=>result.map_err(|_|H2Error::Timeout("h2_proof".into()))??,
+        };
+        if classify_h2_reply(&reply.bytes, Some(&nonce)) != H2ReplyClass::VerifiedResPq {
+            return Err(H2Error::InvalidPacket("h2_unverified_res_pq".into()));
+        }
+        self.touch();
+        trace::event(
+            "h2_probe",
+            format_args!(
+                "kind=CfH2Media secure=true port=443 reason=h2_verified ms={} verified=true",
+                reply.latency_ms
+            ),
+        );
+        Ok(())
     }
 
     async fn handshake_over_tcp(
@@ -306,6 +392,17 @@ impl H2Lane {
         let server_name = ServerName::try_from(host.to_string())
             .map_err(|e| H2Error::Tls(format!("invalid server name: {e}")))?;
         let connector = TlsConnector::from(tls_config);
+        trace::event(
+            "h2_probe",
+            format_args!(
+                "kind=CfH2Media phase=tls secure=true port=443 family={}",
+                if tcp.peer_addr().is_ok_and(|peer| peer.is_ipv6()) {
+                    "ipv6"
+                } else {
+                    "ipv4"
+                }
+            ),
+        );
         let tls = tokio::select! {
             _ = cancel.cancelled() => return Err(H2Error::Cancelled),
             _ = trace::network_changed(epoch) => return Err(H2Error::NetworkChanged),
@@ -324,6 +421,10 @@ impl H2Lane {
             ));
         }
 
+        trace::event(
+            "h2_probe",
+            format_args!("kind=CfH2Media phase=h2_preflight secure=true port=443"),
+        );
         let (sender, connection) = tokio::select! {
             _ = cancel.cancelled() => return Err(H2Error::Cancelled),
             _ = trace::network_changed(epoch) => return Err(H2Error::NetworkChanged),
@@ -355,9 +456,12 @@ impl H2Lane {
             active_sessions: AtomicUsize::new(0),
             last_used: Mutex::new(Instant::now()),
             failed_until: Mutex::new(None),
+            quality: Mutex::new(crate::routing::ResponseQuality::default()),
         });
 
-        lane.preflight(cancel).await?;
+        if route_mode() == RouteMode::Manual {
+            lane.preflight(cancel).await?;
+        }
         Ok(lane)
     }
 
@@ -393,6 +497,10 @@ impl H2Lane {
         };
         let status = resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
+            trace::event(
+                "h2_failed",
+                format_args!("kind=CfH2Media secure=true port=443 reason=rate_limited http=429"),
+            );
             let retry_after = parse_retry_after(resp.headers());
             return Err(H2Error::RateLimited { retry_after });
         }
@@ -426,47 +534,73 @@ impl H2Lane {
     async fn post(
         self: Arc<Self>,
         upload: Upload,
-        receiving: Arc<AtomicUsize>,
         cancel: CancellationToken,
     ) -> Result<Reply, H2Error> {
         let result = tokio::select! {
+            biased;
             _ = cancel.cancelled() => Err(H2Error::Cancelled),
             _ = trace::network_changed(self.epoch) => Err(H2Error::NetworkChanged),
-            res = timeout(REQUEST_TIMEOUT, self.exchange(upload, receiving)) => {
+            res = timeout(REQUEST_TIMEOUT, self.exchange(upload)) => {
                 match res {
                     Ok(inner) => inner,
                     Err(_) => Err(H2Error::Timeout("h2_post".into())),
                 }
             }
         };
+        let result = result.and_then(|reply| {
+            if route_mode() != RouteMode::Manual {
+                let class = classify_h2_reply(&reply.bytes, reply.expected_res_pq_nonce.as_ref());
+                if (reply.expected_res_pq_nonce.is_some() && class != H2ReplyClass::VerifiedResPq)
+                    || matches!(class, H2ReplyClass::BinaryBody | H2ReplyClass::Empty)
+                {
+                    // There is no safe way to poll again with an opaque body.
+                    // Fail the session and let the client decide what to retry.
+                    return Err(H2Error::InvalidPacket("h2_reply_shape".into()));
+                }
+                if self.quality.lock().observe(
+                    None,
+                    reply.latency_ms,
+                    Instant::now(),
+                    Duration::from_secs(20),
+                ) {
+                    // New sessions will try a different path. Already pinned
+                    // sessions keep their own Arc and finish on this connection.
+                    self.mark_failed(DOMAIN_FAIL_COOLDOWN);
+                    GLOBAL_H2_POOL.record_domain_failure(self.epoch, &self.host, None);
+                    trace::event(
+                        "quality_degraded",
+                        format_args!("kind=CfH2Media reason=slow_replies"),
+                    );
+                }
+            }
+            Ok(reply)
+        });
         match &result {
             Ok(_) => self.touch(),
             Err(H2Error::RateLimited { retry_after }) => {
                 // Isolate HTTP/2 429 strictly to H2: never poison CF WebSocket (WSS/443 or WS/80).
                 let cooldown = retry_after.unwrap_or(DOMAIN_FAIL_COOLDOWN);
                 self.mark_failed(cooldown);
-                GLOBAL_H2_POOL.record_domain_failure(self.epoch, &self.base_domain, Some(cooldown));
+                GLOBAL_H2_POOL.record_domain_failure(self.epoch, &self.host, Some(cooldown));
             }
             Err(H2Error::Cancelled | H2Error::NetworkChanged | H2Error::BudgetExhausted) => {}
             Err(_) => {
                 self.mark_failed(DOMAIN_FAIL_COOLDOWN);
-                GLOBAL_H2_POOL.record_domain_failure(self.epoch, &self.base_domain, None);
+                GLOBAL_H2_POOL.record_domain_failure(self.epoch, &self.host, None);
             }
         }
         result
     }
 
-    async fn exchange(&self, upload: Upload, receiving: Arc<AtomicUsize>) -> Result<Reply, H2Error> {
+    async fn exchange(&self, upload: Upload) -> Result<Reply, H2Error> {
         let Upload {
             bytes: mut body,
             expected_res_pq_nonce,
             budget: upload_budget,
         } = upload;
-        let slot = self
-            .requests
-            .clone()
-            .acquire_owned()
+        let slot = timeout(CONNECT_TIMEOUT, self.requests.clone().acquire_owned())
             .await
+            .map_err(|_| H2Error::BudgetExhausted)?
             .map_err(|_| H2Error::Closed)?;
         let request = self
             .build_request(Method::POST)
@@ -486,7 +620,9 @@ impl H2Lane {
             .map_err(|e| H2Error::Transport(e.to_string()))?;
         let mut stream = ResetOnDrop::new(stream);
         while !body.is_empty() {
-            stream.stream.reserve_capacity(body.len().min(UPLOAD_CHUNK_SIZE));
+            stream
+                .stream
+                .reserve_capacity(body.len().min(UPLOAD_CHUNK_SIZE));
             let capacity = poll_fn(|cx| stream.stream.poll_capacity(cx))
                 .await
                 .ok_or(H2Error::Closed)?
@@ -503,16 +639,28 @@ impl H2Lane {
         }
         drop(upload_budget);
 
+        let sent_at = Instant::now();
         let response = response
             .await
             .map_err(|e| H2Error::Transport(e.to_string()))?;
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
+            trace::event(
+                "h2_failed",
+                format_args!("kind=CfH2Media secure=true port=443 reason=rate_limited http=429"),
+            );
             return Err(H2Error::RateLimited {
                 retry_after: parse_retry_after(response.headers()),
             });
         }
         if status != StatusCode::OK {
+            trace::event(
+                "h2_failed",
+                format_args!(
+                    "kind=CfH2Media secure=true port=443 phase=h2_post http={}",
+                    status.as_u16()
+                ),
+            );
             return Err(H2Error::HttpStatus(status.as_u16()));
         }
         if response
@@ -553,8 +701,6 @@ impl H2Lane {
             return Err(H2Error::InvalidPacket("response exceeds MAX_PACKET".into()));
         }
 
-        receiving.fetch_add(1, Ordering::Relaxed);
-        let _receiving = ReceivingGuard(receiving);
         let mut recv_body = response.into_body();
         let mut out = Vec::with_capacity(declared.unwrap_or(0).min(64 * 1024));
         let mut reply_budget = self
@@ -565,7 +711,9 @@ impl H2Lane {
         while let Some(chunk) = recv_body.data().await {
             let chunk = chunk.map_err(|e| H2Error::Transport(e.to_string()))?;
             if out.len() + chunk.len() > MAX_PACKET {
-                return Err(H2Error::InvalidPacket("response body exceeds MAX_PACKET".into()));
+                return Err(H2Error::InvalidPacket(
+                    "response body exceeds MAX_PACKET".into(),
+                ));
             }
             let chunk_permits = self
                 .bytes
@@ -587,7 +735,9 @@ impl H2Lane {
         }
         if out.len() == 4 {
             let code = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-            return Err(H2Error::Transport(format!("mtproto_transport_error({code})")));
+            return Err(H2Error::Transport(format!(
+                "mtproto_transport_error({code})"
+            )));
         }
         if looks_like_html_or_text(&out) {
             return Err(H2Error::InvalidPacket(
@@ -605,6 +755,7 @@ impl H2Lane {
         stream.disarm();
         Ok(Reply {
             bytes: out,
+            latency_ms: sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32,
             expected_res_pq_nonce,
             _budget: reply_budget,
             _slot: slot,
@@ -722,7 +873,9 @@ pub(crate) fn classify_h2_reply(
 
 fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     let val = headers.get("retry-after")?.to_str().ok()?.trim();
-    val.parse::<u64>().ok().map(|s| Duration::from_secs(s.min(300)))
+    val.parse::<u64>()
+        .ok()
+        .map(|s| Duration::from_secs(s.clamp(1, 300)))
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +898,7 @@ struct H2DomainState {
 #[derive(Default)]
 pub(crate) struct PoolState {
     highest_epoch: u64,
+    open_after: HashMap<(u64, i32), Instant>,
     slots: HashMap<(u64, String), Arc<tokio::sync::Mutex<LaneSlot>>>,
     domain_health: HashMap<(u64, String), H2DomainState>,
 }
@@ -794,6 +948,7 @@ impl H2Pool {
         let mut state = self.state.lock();
         if current_epoch == u64::MAX {
             state.slots.clear();
+            state.open_after.clear();
             state.domain_health.clear();
             state.highest_epoch = 0;
             return;
@@ -808,6 +963,7 @@ impl H2Pool {
         }
         let keep_epoch = state.highest_epoch;
         let keep_gen = Self::epoch_gen(keep_epoch);
+        state.open_after.retain(|(e, _), _| *e == keep_epoch);
         state
             .slots
             .retain(|(epoch, _), _| Self::epoch_gen(*epoch) > keep_gen || *epoch == keep_epoch);
@@ -816,7 +972,12 @@ impl H2Pool {
             .retain(|(epoch, _), _| Self::epoch_gen(*epoch) > keep_gen || *epoch == keep_epoch);
     }
 
-    fn try_admit_domain(&self, epoch: u64, base_domain: &str, now: Instant) -> Result<H2DomainProbeGuard<'_>, H2Error> {
+    fn try_admit_domain(
+        &self,
+        epoch: u64,
+        base_domain: &str,
+        now: Instant,
+    ) -> Result<H2DomainProbeGuard<'_>, H2Error> {
         let key = (epoch, base_domain.to_ascii_lowercase());
         let mut state = self.state.lock();
         if Self::epoch_gen(epoch) < Self::epoch_gen(state.highest_epoch) {
@@ -862,7 +1023,14 @@ impl H2Pool {
             return;
         }
         if state.domain_health.len() >= 128 && !state.domain_health.contains_key(&key) {
-            state.domain_health.retain(|(e, _), _| *e == epoch);
+            state.domain_health.retain(|(e, _), entry| {
+                *e == epoch
+                    && (entry.half_open_probing
+                        || entry.failed_until.is_some_and(|until| until > now))
+            });
+            if state.domain_health.len() >= 128 {
+                return;
+            }
         }
         let entry = state.domain_health.entry(key).or_default();
         entry.half_open_probing = false;
@@ -873,11 +1041,17 @@ impl H2Pool {
                 .saturating_mul(1u32 << shift)
                 .min(DOMAIN_MAX_COOLDOWN)
         });
-        entry.failed_until = Some(now + backoff);
+        // An older concurrent failure must not shorten a server's Retry-After.
+        entry.failed_until = entry.failed_until.max(Some(now + backoff));
     }
 
     #[cfg(test)]
-    pub(crate) fn domain_cooldown_remaining(&self, epoch: u64, base_domain: &str, now: Instant) -> Duration {
+    pub(crate) fn domain_cooldown_remaining(
+        &self,
+        epoch: u64,
+        base_domain: &str,
+        now: Instant,
+    ) -> Duration {
         let key = (epoch, base_domain.to_ascii_lowercase());
         let state = self.state.lock();
         state
@@ -954,6 +1128,19 @@ impl H2Pool {
         total
     }
 
+    fn has_live_lane(&self, epoch: u64, host: &str) -> bool {
+        let slot = self
+            .state
+            .lock()
+            .slots
+            .get(&(epoch, host.to_string()))
+            .cloned();
+        slot.is_some_and(|slot| {
+            slot.try_lock()
+                .is_ok_and(|s| s.lane.as_ref().is_some_and(|lane| lane.is_alive()))
+        })
+    }
+
     pub fn active_lanes(&self, epoch: u64) -> usize {
         let entries: Vec<_> = self
             .state
@@ -987,11 +1174,19 @@ impl H2Pool {
         epoch: u64,
         cancel: CancellationToken,
     ) -> Result<Arc<H2Lane>, H2Error> {
+        if cancel.is_cancelled() {
+            return Err(H2Error::Cancelled);
+        }
+        if trace::network() != epoch {
+            return Err(H2Error::NetworkChanged);
+        }
         self.evict_stale_epoch(epoch);
         self.prune_idle(Instant::now());
 
         let signed_dc = -dc.abs();
-        let mut domains = crate::balancer::BALANCER.read().get_domains_for_dc(signed_dc);
+        let mut domains = crate::balancer::BALANCER
+            .read()
+            .get_domains_for_dc(signed_dc);
         if domains.is_empty() {
             domains = default_cfproxy_domains();
         }
@@ -999,7 +1194,46 @@ impl H2Pool {
             return Err(H2Error::Transport("no_cf_domains".into()));
         }
 
-        let deadline = tokio::time::Instant::now() + TOTAL_OPEN_BUDGET;
+        let managed = route_mode() != RouteMode::Manual;
+        if managed {
+            if !matches!(dc, 1..=5 | 203) {
+                return Err(H2Error::InvalidPacket("unsupported_media_dc".into()));
+            }
+            let mut state = self.state.lock();
+            if trace::network() != epoch || state.highest_epoch != epoch {
+                return Err(H2Error::NetworkChanged);
+            }
+            // Avoid a cold probe per parallel media socket. A positive lane
+            // may be reused right away, even while the next cold attempt waits.
+            for domain in &domains {
+                let key = (epoch, format!("kws{dc}.{domain}").to_ascii_lowercase());
+                if let Some(slot) = state.slots.get(&key).and_then(|slot| slot.try_lock().ok()) {
+                    if let Some(lane) = slot
+                        .lane
+                        .as_ref()
+                        .filter(|lane| lane.is_alive() && !lane.is_idle_expired(Instant::now()))
+                    {
+                        if lane.requests.available_permits() == 0 {
+                            return Err(H2Error::BudgetExhausted);
+                        }
+                        lane.touch();
+                        return Ok(lane.clone());
+                    }
+                }
+            }
+            let now = Instant::now();
+            let key = (epoch, dc);
+            if state.open_after.get(&key).is_some_and(|until| now < *until) {
+                return Err(H2Error::Transport("h2_domain_cooling".into()));
+            }
+            state.open_after.insert(key, now + DOMAIN_FAIL_COOLDOWN);
+        }
+        let deadline = tokio::time::Instant::now()
+            + if managed {
+                AUTO_OPEN_BUDGET
+            } else {
+                TOTAL_OPEN_BUDGET
+            };
         let mut last_err = H2Error::Transport("no_h2_domain_available".into());
         // Try at most 2 domains per session within a strict TOTAL_OPEN_BUDGET (4s)
         // so unavailable H2 never adds 16s to media startup.
@@ -1009,7 +1243,8 @@ impl H2Pool {
                 last_err = H2Error::Timeout("h2_preflight_budget".into());
                 break;
             }
-            let _domain_guard = match self.try_admit_domain(epoch, &base_domain, Instant::now()) {
+            let host = format!("kws{}.{base_domain}", dc.abs());
+            let _domain_guard = match self.try_admit_domain(epoch, &host, Instant::now()) {
                 Ok(g) => g,
                 Err(H2Error::NetworkChanged) => return Err(H2Error::NetworkChanged),
                 Err(err) => {
@@ -1017,23 +1252,39 @@ impl H2Pool {
                     continue;
                 }
             };
-            let host = format!("kws{}.{base_domain}", dc.abs());
+            let open_started = Instant::now();
             let open_res = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => Err(H2Error::Cancelled),
                 _ = trace::network_changed(epoch) => Err(H2Error::NetworkChanged),
                 res = timeout(remain, self.open_host(epoch, &host, &base_domain, cancel.clone())) => {
                     match res {
                         Ok(inner) => inner,
                         Err(_) => {
-                            self.record_domain_failure(epoch, &base_domain, None);
+                            self.record_domain_failure(epoch, &host, None);
                             Err(H2Error::Timeout("h2_preflight_budget".into()))
                         }
                     }
                 }
             };
             match open_res {
-                Ok(lane) => {
-                    self.record_domain_success(epoch, &base_domain);
+                Ok((lane, fresh_proof)) => {
+                    if trace::network() != epoch {
+                        return Err(H2Error::NetworkChanged);
+                    }
+                    self.record_domain_success(epoch, &host);
+                    if fresh_proof {
+                        record_h2_success(
+                            epoch,
+                            dc,
+                            &host,
+                            open_started.elapsed(),
+                            &H2BridgeStats {
+                                protocol_response_verified: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
                     return Ok(lane);
                 }
                 Err(H2Error::Cancelled) => return Err(H2Error::Cancelled),
@@ -1052,14 +1303,23 @@ impl H2Pool {
         host: &str,
         base_domain: &str,
         cancel: CancellationToken,
-    ) -> Result<Arc<H2Lane>, H2Error> {
+    ) -> Result<(Arc<H2Lane>, bool), H2Error> {
         let slot = {
             let mut state = self.state.lock();
             if Self::epoch_gen(epoch) < Self::epoch_gen(state.highest_epoch) {
                 return Err(H2Error::NetworkChanged);
             }
-            if Self::epoch_gen(epoch) > Self::epoch_gen(state.highest_epoch) || state.highest_epoch == 0 {
+            if Self::epoch_gen(epoch) > Self::epoch_gen(state.highest_epoch)
+                || state.highest_epoch == 0
+            {
                 state.highest_epoch = epoch;
+            }
+            if state.slots.len() >= MAX_H2_SLOTS
+                && !state
+                    .slots
+                    .contains_key(&(epoch, host.to_ascii_lowercase()))
+            {
+                return Err(H2Error::BudgetExhausted);
             }
             state
                 .slots
@@ -1073,19 +1333,16 @@ impl H2Pool {
             g = slot.lock() => g,
         };
         let now = Instant::now();
-        let cooling = guard.failed_until.or_else(|| {
-            guard
-                .lane
-                .as_ref()
-                .and_then(|l| *l.failed_until.lock())
-        });
+        let cooling = guard
+            .failed_until
+            .or_else(|| guard.lane.as_ref().and_then(|l| *l.failed_until.lock()));
         if cooling.is_some_and(|until| until > now) {
             return Err(H2Error::Transport("h2_domain_cooling".into()));
         }
         if let Some(lane) = &guard.lane {
             if lane.is_alive() {
                 lane.touch();
-                return Ok(lane.clone());
+                return Ok((lane.clone(), false));
             }
         }
         guard.lane = None;
@@ -1094,18 +1351,18 @@ impl H2Pool {
             Ok(lane) => {
                 guard.failed_until = None;
                 guard.lane = Some(lane.clone());
-                Ok(lane)
+                Ok((lane, true))
             }
             Err(err) => {
                 let cd = match &err {
                     H2Error::RateLimited { retry_after } => {
                         let d = retry_after.unwrap_or(DOMAIN_FAIL_COOLDOWN);
-                        self.record_domain_failure(epoch, base_domain, Some(d));
+                        self.record_domain_failure(epoch, host, Some(d));
                         d
                     }
                     H2Error::Cancelled | H2Error::NetworkChanged => Duration::ZERO,
                     _ => {
-                        self.record_domain_failure(epoch, base_domain, None);
+                        self.record_domain_failure(epoch, host, None);
                         DOMAIN_FAIL_COOLDOWN
                     }
                 };
@@ -1143,6 +1400,19 @@ struct H2DiagState {
 
 static H2_DIAG: Lazy<Mutex<H2DiagState>> = Lazy::new(|| Mutex::new(H2DiagState::default()));
 
+impl H2DiagState {
+    fn select_route(&mut self, epoch: u64, dc: i32, host: &str) {
+        if self.epoch != epoch || self.last_dc != dc || self.last_host != host {
+            *self = Self {
+                epoch,
+                last_dc: dc,
+                last_host: host.to_owned(),
+                ..Default::default()
+            };
+        }
+    }
+}
+
 pub(crate) fn record_h2_success(
     epoch: u64,
     dc: i32,
@@ -1150,12 +1420,15 @@ pub(crate) fn record_h2_success(
     latency: Duration,
     stats: &H2BridgeStats,
 ) {
-    let mut diag = H2_DIAG.lock();
-    if diag.epoch != epoch {
-        *diag = H2DiagState { epoch, ..Default::default() };
+    // A verified synthetic preflight has no client packets. A plain EOF
+    // without data or proof cannot clear a previous failure.
+    if epoch != trace::network()
+        || (stats.packets_received == 0 && !stats.protocol_response_verified)
+    {
+        return;
     }
-    diag.last_dc = dc;
-    diag.last_host = host.to_string();
+    let mut diag = H2_DIAG.lock();
+    diag.select_route(epoch, dc, host);
     diag.last_latency_ms = Some(latency.as_millis() as u64);
     diag.last_failure = FailureClass::None;
     diag.consecutive_failures = 0;
@@ -1174,28 +1447,25 @@ pub(crate) fn record_h2_success(
 
 pub(crate) fn record_h2_failure(epoch: u64, dc: i32, host: &str, err: &H2Error) {
     let class = err.failure_class();
-    if class == FailureClass::None {
+    if epoch != trace::network()
+        || matches!(err, H2Error::BudgetExhausted | H2Error::Closed)
+        || class == FailureClass::None
+    {
         return;
     }
     let mut diag = H2_DIAG.lock();
-    if diag.epoch != epoch {
-        *diag = H2DiagState { epoch, ..Default::default() };
-    }
-    diag.last_dc = dc;
-    if !host.is_empty() {
-        diag.last_host = host.to_string();
-    }
+    diag.select_route(epoch, dc, host);
     diag.last_failure = class;
     diag.consecutive_failures = diag.consecutive_failures.saturating_add(1);
     let cd = match err {
         H2Error::RateLimited { retry_after } => retry_after.unwrap_or(DOMAIN_FAIL_COOLDOWN),
         _ => DOMAIN_FAIL_COOLDOWN,
     };
-    diag.cooldown_until = Some(Instant::now() + cd);
+    diag.cooldown_until = diag.cooldown_until.max(Some(Instant::now() + cd));
 }
 
 pub(crate) fn diagnostics_json(epoch: u64, now: Instant) -> serde_json::Value {
-    let diag = H2_DIAG.lock();
+    let diag = H2_DIAG.lock().clone();
     let active = GLOBAL_H2_POOL.active_connections(epoch);
     let active_lanes = GLOBAL_H2_POOL.active_lanes(epoch);
     let same_epoch = diag.epoch == epoch;
@@ -1224,10 +1494,11 @@ pub(crate) fn diagnostics_json(epoch: u64, now: Instant) -> serde_json::Value {
     };
     serde_json::json!({
         "transport": "CfH2Media",
-        "endpoint": if same_epoch { crate::trace::allowlisted_host(&diag.last_host) } else { "" },
+        "port":443,
+        "endpoint": if same_epoch && !diag.last_host.is_empty() { crate::trace::allowlisted_host(&diag.last_host) } else { "" },
         "enabled": h2_media_enabled(),
         "secure": true,
-        "available": h2_media_enabled() && cooldown_rem.is_zero(),
+        "available": h2_media_enabled() && same_epoch && last_ok_age_s.is_some() && cooldown_rem.is_zero() && GLOBAL_H2_POOL.has_live_lane(epoch,&diag.last_host),
         "last_protocol_response_age_s": last_ok_age_s,
         "evidence_age_s": last_ok_age_s,
         "verified_responses": if same_epoch { diag.verified_responses } else { 0 },
@@ -1267,11 +1538,12 @@ async fn read_plain<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-pub async fn read_mtproto_packet<R: AsyncRead + Unpin>(
+async fn read_mtproto_packet<R: AsyncRead + Unpin>(
     reader: &mut R,
     decryptor: &mut TrackedStream,
     proto_int: u32,
-) -> Result<Bytes, H2Error> {
+    lane_bytes: &Arc<Semaphore>,
+) -> Result<Upload, H2Error> {
     let mut header = [0u8; 4];
     let length = if proto_int == PROTO_ABRIDGED_INT {
         read_plain(reader, decryptor, &mut header[..1])
@@ -1305,13 +1577,35 @@ pub async fn read_mtproto_packet<R: AsyncRead + Unpin>(
         )));
     }
 
+    // Reserve before allocating. A peer can advertise a large packet and
+    // trickle its body. The permit follows this allocation through the queue.
+    let budget = lane_bytes
+        .clone()
+        .try_acquire_many_owned(length as u32)
+        .map_err(|_| H2Error::BudgetExhausted)?;
     let mut body = vec![0u8; length];
-    read_plain(reader, decryptor, &mut body)
-        .await
-        .map_err(map_client_eof)?;
+    // Only a declared, incomplete body holds lane capacity. A quiet connection
+    // between packets should wait indefinitely. Reset the budget on each read.
+    let mut offset = 0;
+    while offset < length {
+        let n = timeout(Duration::from_secs(15), reader.read(&mut body[offset..]))
+            .await
+            .map_err(|_| H2Error::Timeout("client_read".into()))?
+            .map_err(map_client_eof)?;
+        if n == 0 {
+            return Err(H2Error::Closed);
+        }
+        offset += n;
+    }
+    decryptor.xor(&mut body);
 
     strip_mtproto_padding(&mut body, proto_int)?;
-    Ok(Bytes::from(body))
+    let expected_res_pq_nonce = extract_req_pq_nonce(&body);
+    Ok(Upload {
+        bytes: Bytes::from(body),
+        expected_res_pq_nonce,
+        budget,
+    })
 }
 
 fn map_client_eof(e: io::Error) -> H2Error {
@@ -1325,7 +1619,9 @@ fn map_client_eof(e: io::Error) -> H2Error {
 pub fn strip_mtproto_padding(body: &mut Vec<u8>, proto_int: u32) -> Result<(), H2Error> {
     if proto_int == PROTO_PADDED_INTERMEDIATE_INT {
         if body.len() < 24 {
-            return Err(H2Error::InvalidPacket("padded packet shorter than 24".into()));
+            return Err(H2Error::InvalidPacket(
+                "padded packet shorter than 24".into(),
+            ));
         }
         let (packet_len, max_pad) = if body[..8] == [0u8; 8] {
             let msg_len = u32::from_le_bytes(body[16..20].try_into().unwrap()) as usize;
@@ -1394,13 +1690,37 @@ pub struct H2BridgeStats {
     pub http_binary_replies: u64,
     pub opaque_encrypted_replies: u64,
     pub protocol_response_verified: bool,
+    pub first_response_ms: Option<u64>,
 }
 
 impl H2BridgeStats {
     fn record_reply(&mut self, reply: &Reply) {
+        if self.first_response_ms.is_none()
+            && matches!(
+                classify_h2_reply(&reply.bytes, reply.expected_res_pq_nonce.as_ref()),
+                H2ReplyClass::VerifiedResPq
+                    | H2ReplyClass::OpaqueEncryptedEnvelope
+                    | H2ReplyClass::PlainEnvelopeUnverified
+            )
+        {
+            self.first_response_ms = Some(u64::from(reply.latency_ms));
+            trace::event(
+                "h2_response",
+                format_args!(
+                    "kind=CfH2Media secure=true port=443 delivered_bytes={} ms={} verified={}",
+                    reply.bytes.len(),
+                    reply.latency_ms,
+                    classify_h2_reply(&reply.bytes, reply.expected_res_pq_nonce.as_ref())
+                        == H2ReplyClass::VerifiedResPq
+                ),
+            );
+        }
         self.packets_received += 1;
         self.bytes_down += reply.bytes.len() as u64;
         self.http_binary_replies += 1;
+        if self.first_response_ms.is_some() {
+            trace::mark_relay();
+        }
         match classify_h2_reply(&reply.bytes, reply.expected_res_pq_nonce.as_ref()) {
             H2ReplyClass::VerifiedResPq => {
                 self.protocol_response_verified = true;
@@ -1415,7 +1735,36 @@ impl H2BridgeStats {
     }
 }
 
+#[cfg(test)]
 pub async fn bridge_h2_media<R, W>(
+    client_read: R,
+    client_write: W,
+    lane: Arc<H2Lane>,
+    proto_int: u32,
+    clt_decryptor: TrackedStream,
+    clt_encryptor: TrackedStream,
+    cancel: CancellationToken,
+) -> Result<H2BridgeStats, H2Error>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut stats = H2BridgeStats::default();
+    bridge_h2_media_counted(
+        client_read,
+        client_write,
+        lane,
+        proto_int,
+        clt_decryptor,
+        clt_encryptor,
+        cancel,
+        &mut stats,
+    )
+    .await?;
+    Ok(stats)
+}
+
+pub async fn bridge_h2_media_counted<R, W>(
     mut client_read: R,
     mut client_write: W,
     lane: Arc<H2Lane>,
@@ -1423,7 +1772,8 @@ pub async fn bridge_h2_media<R, W>(
     mut clt_decryptor: TrackedStream,
     mut clt_encryptor: TrackedStream,
     cancel: CancellationToken,
-) -> Result<H2BridgeStats, H2Error>
+    stats: &mut H2BridgeStats,
+) -> Result<(), H2Error>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -1438,12 +1788,11 @@ where
 
     let upload_task = async move {
         loop {
-            let packet = tokio::select! {
+            let prepared = tokio::select! {
                 _ = upload_cancel.cancelled() => return Err(H2Error::Cancelled),
                 _ = trace::network_changed(epoch) => return Err(H2Error::NetworkChanged),
-                res = read_mtproto_packet(&mut client_read, &mut clt_decryptor, proto_int) => res?,
+                res = read_mtproto_packet(&mut client_read, &mut clt_decryptor, proto_int,&upload_lane.bytes) => res?,
             };
-            let prepared = upload_lane.prepare(packet)?;
             tokio::select! {
                 _ = upload_cancel.cancelled() => return Err(H2Error::Cancelled),
                 _ = trace::network_changed(epoch) => return Err(H2Error::NetworkChanged),
@@ -1455,19 +1804,12 @@ where
     };
 
     let download_task = async move {
-        let mut stats = H2BridgeStats::default();
         let mut pending: FuturesUnordered<_> = FuturesUnordered::new();
-        let receiving = Arc::new(AtomicUsize::new(0));
-        let mut replay_state: Option<(Bytes, Instant, u32)> = None;
-        let mut last_progress = Instant::now();
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return Err(H2Error::Cancelled),
                 _ = trace::network_changed(epoch) => return Err(H2Error::NetworkChanged),
-                maybe_pkt = rx.recv(), if pending.len() < CHANNEL_MAX_REQUESTS - 1 => {
+                maybe_pkt = rx.recv(), if pending.len() < CHANNEL_MAX_REQUESTS => {
                     let Some(upload) = maybe_pkt else {
                         // Client closed write half; drain any in-flight responses cleanly.
                         while let Some(reply_res) = pending.next().await {
@@ -1484,18 +1826,13 @@ where
                                 stats.record_reply(&reply);
                             }
                         }
-                        return Ok(stats);
+                        return Ok(());
                     };
                     stats.packets_sent += 1;
                     stats.bytes_up += upload.bytes.len() as u64;
-                    // Bounded replay only for small encrypted MTProto envelopes (never unencrypted auth).
-                    replay_state = if upload.bytes.len() <= REPLAY_MAX_BYTES && upload.bytes[..8] != [0u8; 8] {
-                        Some((upload.bytes.clone(), Instant::now(), 0))
-                    } else {
-                        None
-                    };
-                    last_progress = Instant::now();
-                    pending.push(lane.clone().post(upload, receiving.clone(), cancel.clone()));
+                    // Opaque MTProto cannot be retried safely here. The client
+                    // owns retries after this request has left its connection.
+                    pending.push(lane.clone().post(upload, cancel.clone()));
                 }
                 maybe_reply = pending.next(), if !pending.is_empty() => {
                     let reply = maybe_reply.unwrap()?;
@@ -1509,21 +1846,6 @@ where
                             &cancel,
                         ).await?;
                         stats.record_reply(&reply);
-                    }
-                    last_progress = Instant::now();
-                }
-                _ = tick.tick(), if pending.len() < CHANNEL_MAX_REQUESTS => {
-                    let delay = if pending.is_empty() { REPLAY_IDLE_DELAY } else { REPLAY_BUSY_DELAY };
-                    if receiving.load(Ordering::Relaxed) == 0 && last_progress.elapsed() >= delay {
-                        if let Some((body, created, attempts)) = &mut replay_state {
-                            if *attempts < REPLAY_MAX_ATTEMPTS && created.elapsed() < REPLAY_MAX_AGE {
-                                if let Ok(upload) = lane.prepare(body.clone()) {
-                                    pending.push(lane.clone().post(upload, receiving.clone(), cancel.clone()));
-                                    *attempts += 1;
-                                    last_progress = Instant::now();
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1556,7 +1878,7 @@ async fn write_encoded_reply<W: AsyncWrite + Unpin>(
     tokio::select! {
         _ = cancel.cancelled() => Err(H2Error::Cancelled),
         _ = trace::network_changed(epoch) => Err(H2Error::NetworkChanged),
-        res = timeout(REQUEST_TIMEOUT, writer.write_all(&encoded)) => {
+        res = timeout(REQUEST_TIMEOUT, crate::proxy::write_client_payload(writer, &encoded)) => {
             res.map_err(|_| H2Error::Timeout("client_write".into()))?
                 .map_err(|_| H2Error::Closed)
         }
@@ -1587,12 +1909,60 @@ mod tests {
     use rcgen::generate_simple_self_signed;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use std::sync::atomic::AtomicU32;
-    use tokio::io::duplex;
+    use tokio::io::{duplex, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
+    #[tokio::test]
+    async fn encoded_reply_flushes_the_last_short_frame() {
+        use futures_util::FutureExt;
+        let (socket, mut peer) = duplex(64);
+        let mut writer = tokio::io::BufWriter::with_capacity(64, socket);
+        let cipher = || new_aes_ctr(&[1; 32], &[2; 16]);
+        let body = [0x42; 12];
+        write_encoded_reply(
+            &mut writer,
+            &mut cipher(),
+            &body,
+            PROTO_INTERMEDIATE_INT,
+            trace::network(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let mut expected = encode_mtproto_reply(&body, PROTO_INTERMEDIATE_INT).unwrap();
+        cipher().xor(&mut expected);
+        let mut delivered = vec![0; expected.len()];
+        peer.read_exact(&mut delivered)
+            .now_or_never()
+            .expect("reply not flushed")
+            .unwrap();
+        assert_eq!(delivered, expected);
+    }
+
+    #[tokio::test]
+    async fn encoded_reply_reports_a_failed_flush() {
+        let (socket, peer) = duplex(64);
+        drop(peer);
+        let mut writer = tokio::io::BufWriter::with_capacity(64, socket);
+        let result = write_encoded_reply(
+            &mut writer,
+            &mut new_aes_ctr(&[1; 32], &[2; 16]),
+            &[0x42; 12],
+            PROTO_INTERMEDIATE_INT,
+            trace::network(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(result, Err(H2Error::Closed)));
+    }
+
     fn loopback_tls_pair(alpn_server: Vec<Vec<u8>>) -> (TlsAcceptor, Arc<rustls::ClientConfig>) {
-        let cert = generate_simple_self_signed(vec!["kws2.test.local".to_string()]).unwrap();
+        let cert = generate_simple_self_signed(vec![
+            "kws2.test.local".to_string(),
+            "kws203.test.local".to_string(),
+        ])
+        .unwrap();
         let cert_der = CertificateDer::from(cert.cert.der().to_vec());
         let key_der = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
 
@@ -1614,7 +1984,10 @@ mod tests {
             .with_no_client_auth();
         client_cfg.alpn_protocols = vec![b"h2".to_vec()];
 
-        (TlsAcceptor::from(Arc::new(server_cfg)), Arc::new(client_cfg))
+        (
+            TlsAcceptor::from(Arc::new(server_cfg)),
+            Arc::new(client_cfg),
+        )
     }
 
     async fn spawn_mock_h2_server(
@@ -1630,13 +2003,20 @@ mod tests {
                 let acceptor = acceptor.clone();
                 let counter = counter.clone();
                 tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else { return; };
-                    let Ok(mut conn) = h2::server::handshake(tls).await else { return; };
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok(mut conn) = h2::server::handshake(tls).await else {
+                        return;
+                    };
                     while let Some(Ok((req, mut respond))) = conn.accept().await {
                         let counter = counter.clone();
                         tokio::spawn(async move {
                             if req.method() == Method::HEAD {
-                                let resp = Response::builder().status(StatusCode::METHOD_NOT_ALLOWED).body(()).unwrap();
+                                let resp = Response::builder()
+                                    .status(StatusCode::METHOD_NOT_ALLOWED)
+                                    .body(())
+                                    .unwrap();
                                 let _ = respond.send_response(resp, true);
                                 return;
                             }
@@ -1659,6 +2039,14 @@ mod tests {
                                 let _ = respond.send_response(resp, true);
                                 return;
                             }
+
+                            if let Some(nonce) = extract_req_pq_nonce(&payload) {
+                                payload =
+                                    crate::proxy::route_policy_tests::build_valid_res_pq_frame(
+                                        &nonce,
+                                    )[4..]
+                                        .to_vec();
+                            }
                             let resp = Response::builder()
                                 .status(StatusCode::OK)
                                 .header("content-length", payload.len())
@@ -1679,16 +2067,29 @@ mod tests {
     fn framing_roundtrip_abridged_intermediate_and_padded() {
         // Encrypted MTProto packet size is 24 + 16*k (40 bytes here).
         let payload = vec![0xAAu8; 40];
-        for proto in [PROTO_ABRIDGED_INT, PROTO_INTERMEDIATE_INT, PROTO_PADDED_INTERMEDIATE_INT] {
+        for proto in [
+            PROTO_ABRIDGED_INT,
+            PROTO_INTERMEDIATE_INT,
+            PROTO_PADDED_INTERMEDIATE_INT,
+        ] {
             let encoded = encode_mtproto_reply(&payload, proto).unwrap();
             let mut dec = new_aes_ctr(&[0x11; 32], &[0x22; 16]);
             let mut enc = new_aes_ctr(&[0x11; 32], &[0x22; 16]);
             let mut wire = encoded.clone();
             enc.xor(&mut wire);
             let mut cursor = std::io::Cursor::new(wire);
-            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            let decoded = rt.block_on(read_mtproto_packet(&mut cursor, &mut dec, proto)).unwrap();
-            assert_eq!(decoded.as_ref(), payload.as_slice());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let budget = Arc::new(Semaphore::new(LANE_MAX_BYTES));
+            let decoded = rt
+                .block_on(read_mtproto_packet(&mut cursor, &mut dec, proto, &budget))
+                .unwrap();
+            assert_eq!(decoded.bytes.as_ref(), payload.as_slice());
+            assert!(budget.available_permits() <= LANE_MAX_BYTES - payload.len());
+            drop(decoded);
+            assert_eq!(budget.available_permits(), LANE_MAX_BYTES);
         }
     }
 
@@ -1715,7 +2116,9 @@ mod tests {
 
         // 2. Production verifying_h2_tls_config rejects self-signed cert
         let (acceptor2, _) = loopback_tls_pair(vec![b"h2".to_vec()]);
-        let addr2 = spawn_mock_h2_server(acceptor2, Duration::ZERO, None, Arc::new(AtomicU32::new(0))).await;
+        let addr2 =
+            spawn_mock_h2_server(acceptor2, Duration::ZERO, None, Arc::new(AtomicU32::new(0)))
+                .await;
         let err2 = connect_loopback_lane_for_test(
             addr2,
             "kws2.test.local",
@@ -1729,6 +2132,251 @@ mod tests {
         assert!(matches!(err2, H2Error::Tls(_)), "got {err2:?}");
     }
 
+    struct LoopbackGuard;
+    impl Drop for LoopbackGuard {
+        fn drop(&mut self) {
+            *H2_TEST_ENDPOINT.lock() = None;
+            reset_h2_state();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn h2_idle_client_keeps_lane_free_and_incomplete_body_returns_permit() {
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let budget = Arc::new(Semaphore::new(MAX_PACKET));
+        let copy = budget.clone();
+        let cipher = || new_aes_ctr(&[0x11; 32], &[0x22; 16]);
+        let task = tokio::spawn(async move {
+            read_mtproto_packet(&mut server, &mut cipher(), PROTO_INTERMEDIATE_INT, &copy).await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(!task.is_finished());
+        assert_eq!(budget.available_permits(), MAX_PACKET);
+        let mut hdr = (MAX_PACKET as u32).to_le_bytes();
+        cipher().xor(&mut hdr);
+        client.write_all(&hdr).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(budget.available_permits(), 0);
+        tokio::time::advance(Duration::from_secs(12)).await;
+        client.write_all(&[1, 2]).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(16)).await;
+        let err = task.await.unwrap().err().unwrap();
+        assert_eq!(err.failure_class(), FailureClass::None);
+        assert!(matches!(err,H2Error::Timeout(s) if s=="client_read"));
+        assert_eq!(budget.available_permits(), MAX_PACKET);
+    }
+
+    #[tokio::test]
+    async fn adaptive_h2_reserves_upload_budget_before_waiting_for_body() {
+        let budget = Arc::new(Semaphore::new(MAX_PACKET - 1));
+        let cipher = || new_aes_ctr(&[0x11; 32], &[0x22; 16]);
+        let mut header = (MAX_PACKET as u32).to_le_bytes();
+        cipher().xor(&mut header);
+        let mut cursor = std::io::Cursor::new(header);
+        let result =
+            read_mtproto_packet(&mut cursor, &mut cipher(), PROTO_INTERMEDIATE_INT, &budget).await;
+        assert!(matches!(result, Err(H2Error::BudgetExhausted)));
+        assert_eq!(budget.available_permits(), MAX_PACKET - 1);
+        budget.add_permits(1);
+        cursor.set_position(0);
+        let result =
+            read_mtproto_packet(&mut cursor, &mut cipher(), PROTO_INTERMEDIATE_INT, &budget).await;
+        assert!(matches!(result, Err(H2Error::Closed)));
+        assert_eq!(budget.available_permits(), MAX_PACKET);
+    }
+
+    #[tokio::test]
+    async fn adaptive_h2_empty_post_after_pin_fails_once_and_diagnostics_do_not_mix_routes() {
+        let _mode = crate::config::TestRouteMode::new(RouteMode::Automatic);
+        let _restore = LoopbackGuard;
+        let (acceptor, cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+        let count = Arc::new(AtomicU32::new(0));
+        let addr = spawn_mock_h2_server(
+            acceptor,
+            Duration::ZERO,
+            Some(StatusCode::OK),
+            count.clone(),
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let epoch = trace::network();
+        let host = "kws2.test.local";
+        let lane = connect_loopback_lane_for_test(addr, host, cfg, epoch, cancel.clone())
+            .await
+            .unwrap();
+        let upload = lane.prepare(Bytes::from(vec![0x11; 40])).unwrap();
+        assert!(matches!(
+            lane.clone().post(upload, cancel).await,
+            Err(H2Error::InvalidPacket(_))
+        ));
+        assert!(!lane.is_alive());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        record_h2_success(
+            epoch,
+            2,
+            host,
+            Duration::from_millis(10),
+            &H2BridgeStats {
+                protocol_response_verified: true,
+                ..Default::default()
+            },
+        );
+        record_h2_failure(epoch, 203, "", &H2Error::Timeout("session_budget".into()));
+        record_h2_success(
+            epoch,
+            2,
+            host,
+            Duration::from_secs(8),
+            &H2BridgeStats::default(),
+        );
+        let diag = diagnostics_json(epoch, Instant::now());
+        assert_eq!(diag["dc"], 203);
+        assert_eq!(diag["endpoint"], "");
+        assert_eq!(diag["verified_responses"], 0);
+        assert!(diag["last_protocol_response_age_s"].is_null());
+        assert_eq!(diag["failure_class"], FailureClass::Timeout.as_str());
+        assert_eq!(diag["available"], false);
+    }
+
+    #[tokio::test]
+    async fn adaptive_h2_rejects_empty_post_and_continues_to_working_media_ws_without_losing_buffered_bytes(
+    ) {
+        let _mode = crate::config::TestRouteMode::new(RouteMode::Automatic);
+        let _restore = LoopbackGuard;
+        let (acceptor, cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+        let count = Arc::new(AtomicU32::new(0));
+        let addr = spawn_mock_h2_server(
+            acceptor,
+            Duration::ZERO,
+            Some(StatusCode::OK),
+            count.clone(),
+        )
+        .await;
+        *H2_TEST_ENDPOINT.lock() = Some((addr, cfg));
+        crate::proxy::route_policy_tests::cold_fallback(2, true).await;
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(
+            GLOBAL_H2_POOL.domain_cooldown_remaining(
+                trace::network(),
+                "kws203.test.local",
+                Instant::now()
+            ) > Duration::ZERO
+        );
+        assert_eq!(
+            GLOBAL_H2_POOL.domain_cooldown_remaining(
+                trace::network(),
+                "kws2.test.local",
+                Instant::now()
+            ),
+            Duration::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_h2_requires_verified_post_multiplexes_and_cancels_the_old_lane() {
+        let _mode = crate::config::TestRouteMode::new(RouteMode::Automatic);
+        let _restore = LoopbackGuard;
+        let (acceptor, cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+        let count = Arc::new(AtomicU32::new(0));
+        let addr = spawn_mock_h2_server(acceptor, Duration::ZERO, None, count.clone()).await;
+        *H2_TEST_ENDPOINT.lock() = Some((addr, cfg));
+        let epoch = trace::change_network(2, 9711, true);
+        let pool = H2Pool::new();
+        let host = "kws2.test.local";
+        let cancel = CancellationToken::new();
+        let (lane, fresh) = pool
+            .open_host(epoch, host, "test.local", cancel.clone())
+            .await
+            .unwrap();
+        let (second, reused_proof) = pool
+            .open_host(epoch, host, "test.local", cancel.clone())
+            .await
+            .unwrap();
+        assert!(fresh && !reused_proof);
+        assert!(Arc::ptr_eq(&lane, &second));
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            1,
+            "a warm lane reuses its proof"
+        );
+        let opaque = Bytes::from(vec![0x11; 40]);
+        let upload = lane.prepare(opaque.clone()).unwrap();
+        let reply = lane.clone().post(upload, cancel.clone()).await.unwrap();
+        assert_eq!(reply.bytes, opaque);
+        drop(reply);
+        let (client, proxy) = duplex(128);
+        let (r, w) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[0x11; 32], &[0x22; 16]);
+        let bridge = tokio::spawn(bridge_h2_media(
+            r,
+            w,
+            second,
+            PROTO_PADDED_INTERMEDIATE_INT,
+            cipher(),
+            cipher(),
+            cancel,
+        ));
+        tokio::task::yield_now().await;
+        let current = trace::change_network(1, 9712, true);
+        assert_eq!(
+            timeout(Duration::from_secs(1), bridge)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err(),
+            H2Error::NetworkChanged
+        );
+        pool.evict_stale_epoch(current);
+        assert_eq!(pool.active_lanes(epoch), 0);
+        assert_eq!(lane.active_sessions(), 0);
+        assert_eq!(lane.requests.available_permits(), LANE_MAX_REQUESTS);
+        assert_eq!(lane.bytes.available_permits(), LANE_MAX_BYTES);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn adaptive_idle_never_reposts_an_opaque_packet() {
+        let (acceptor, cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
+        let count = Arc::new(AtomicU32::new(0));
+        let addr = spawn_mock_h2_server(acceptor, Duration::ZERO, None, count.clone()).await;
+        let cancel = CancellationToken::new();
+        let lane = connect_loopback_lane_for_test(
+            addr,
+            "kws2.test.local",
+            cfg,
+            trace::network(),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let (mut client, proxy) = duplex(1024);
+        let (r, w) = tokio::io::split(proxy);
+        let cipher = || new_aes_ctr(&[1; 32], &[2; 16]);
+        let bridge = tokio::spawn(bridge_h2_media(
+            r,
+            w,
+            lane.clone(),
+            PROTO_INTERMEDIATE_INT,
+            cipher(),
+            cipher(),
+            cancel.clone(),
+        ));
+        let mut frame = encode_mtproto_reply(&[0x55; 40], PROTO_INTERMEDIATE_INT).unwrap();
+        cipher().xor(&mut frame);
+        client.write_all(&frame).await.unwrap();
+        client.read_exact(&mut frame).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        cancel.cancel();
+        assert_eq!(bridge.await.unwrap().unwrap_err(), H2Error::Cancelled);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(lane.requests.available_permits(), LANE_MAX_REQUESTS);
+        assert_eq!(lane.bytes.available_permits(), LANE_MAX_BYTES);
+    }
     #[tokio::test]
     async fn h2_media_upload_download_and_multiplexing() {
         let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
@@ -1827,7 +2475,10 @@ mod tests {
         client.write_all(&frame).await.unwrap();
 
         let err = bridge.await.unwrap().unwrap_err();
-        assert!(matches!(err, H2Error::RateLimited { .. }), "expected 429, got {err:?}");
+        assert!(
+            matches!(err, H2Error::RateLimited { .. }),
+            "expected 429, got {err:?}"
+        );
         assert!(!lane.is_alive(), "429 must mark lane failed/cooling");
 
         // Cancellation test with slow server
@@ -1877,13 +2528,8 @@ mod tests {
     #[tokio::test]
     async fn h2_pool_evicts_stale_epoch_and_prunes_idle_lanes() {
         let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
-        let addr = spawn_mock_h2_server(
-            acceptor,
-            Duration::ZERO,
-            None,
-            Arc::new(AtomicU32::new(0)),
-        )
-        .await;
+        let addr =
+            spawn_mock_h2_server(acceptor, Duration::ZERO, None, Arc::new(AtomicU32::new(0))).await;
         let pool = H2Pool::new();
         let epoch1 = trace::network();
         let lane = connect_loopback_lane_for_test(
@@ -1932,7 +2578,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h2_128_sequential_and_parallel_posts_release_send_streams_without_leak_or_spurious_reset() {
+    async fn h2_128_sequential_and_parallel_posts_release_send_streams_without_leak_or_spurious_reset(
+    ) {
         // Server enforces max_concurrent_streams(16): if SendStream were leaked via
         // mem::forget, the 17th POST would stall/fail waiting for a stream slot.
         let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
@@ -1945,12 +2592,16 @@ mod tests {
 
         let srv = tokio::spawn(async move {
             loop {
-                let Ok((tcp, _)) = listener.accept().await else { break };
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
                 let acceptor = acceptor.clone();
                 let post_count = post_count_srv.clone();
                 let reset_count = reset_count_srv.clone();
                 tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
                     let Ok(mut conn) = h2::server::Builder::new()
                         .max_concurrent_streams(16)
                         .handshake(tls)
@@ -1963,7 +2614,8 @@ mod tests {
                         let reset_count = reset_count.clone();
                         tokio::spawn(async move {
                             if req.method() == Method::HEAD {
-                                let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                                let resp =
+                                    Response::builder().status(StatusCode::OK).body(()).unwrap();
                                 let _ = respond.send_response(resp, true);
                                 return;
                             }
@@ -2008,14 +2660,13 @@ mod tests {
         .unwrap();
 
         // 1. 128 sequential POSTs on a 16-stream-capped H2 connection.
-        let receiving = Arc::new(AtomicUsize::new(0));
         for i in 0u32..128 {
             let mut payload = vec![0xAAu8; 32];
             payload[..4].copy_from_slice(&i.to_le_bytes());
             let upload = lane.prepare(Bytes::from(payload.clone())).unwrap();
             let reply = tokio::time::timeout(
                 Duration::from_secs(5),
-                lane.clone().post(upload, receiving.clone(), CancellationToken::new()),
+                lane.clone().post(upload, CancellationToken::new()),
             )
             .await
             .expect("sequential POST must not hang due to leaked h2 SendStream")
@@ -2023,7 +2674,11 @@ mod tests {
             assert_eq!(reply.bytes, payload);
         }
         assert_eq!(post_count.load(Ordering::Relaxed), 128);
-        assert_eq!(reset_count.load(Ordering::Relaxed), 0, "successful POSTs must not send RST_STREAM");
+        assert_eq!(
+            reset_count.load(Ordering::Relaxed),
+            0,
+            "successful POSTs must not send RST_STREAM"
+        );
 
         // 2. 32 parallel POSTs (exceeds max_concurrent_streams(16), exercises backpressure & release).
         let mut futs = FuturesUnordered::new();
@@ -2032,9 +2687,8 @@ mod tests {
             payload[..4].copy_from_slice(&i.to_le_bytes());
             let upload = lane.prepare(Bytes::from(payload.clone())).unwrap();
             let lane_c = lane.clone();
-            let rec_c = receiving.clone();
             futs.push(async move {
-                let reply = lane_c.post(upload, rec_c, CancellationToken::new()).await.unwrap();
+                let reply = lane_c.post(upload, CancellationToken::new()).await.unwrap();
                 assert_eq!(reply.bytes, payload);
             });
         }
@@ -2072,27 +2726,49 @@ mod tests {
         // Stale epoch_old sweep MUST NOT delete epoch_new's slot!
         pool.evict_stale_epoch(epoch_old);
         assert!(
-            pool.state.lock().slots.contains_key(&(epoch_new, "kws2.new.example".into())),
+            pool.state
+                .lock()
+                .slots
+                .contains_key(&(epoch_new, "kws2.new.example".into())),
             "stale epoch sweep must never delete newer epoch slot"
         );
 
         // Stale open_host for epoch_old must immediately return NetworkChanged without inserting.
         let res = pool
-            .open_host(epoch_old, "kws2.old.example", "old.example", CancellationToken::new())
+            .open_host(
+                epoch_old,
+                "kws2.old.example",
+                "old.example",
+                CancellationToken::new(),
+            )
             .await;
         assert!(matches!(res, Err(H2Error::NetworkChanged)));
-        assert!(!pool.state.lock().slots.contains_key(&(epoch_old, "kws2.old.example".into())));
+        assert!(!pool
+            .state
+            .lock()
+            .slots
+            .contains_key(&(epoch_old, "kws2.old.example".into())));
 
         // Concurrent cancel while waiting on a contended slot mutex must exit promptly.
         let slot_key = (epoch_new, "kws2.contended.example".into());
         let contended = Arc::new(tokio::sync::Mutex::new(LaneSlot::default()));
-        pool.state.lock().slots.insert(slot_key.clone(), contended.clone());
+        pool.state
+            .lock()
+            .slots
+            .insert(slot_key.clone(), contended.clone());
         let _hold = contended.lock().await;
         let cancel = CancellationToken::new();
         let pool_c = pool.clone();
         let cancel_c = cancel.clone();
         let waiter = tokio::spawn(async move {
-            pool_c.open_host(epoch_new, "kws2.contended.example", "contended.example", cancel_c).await
+            pool_c
+                .open_host(
+                    epoch_new,
+                    "kws2.contended.example",
+                    "contended.example",
+                    cancel_c,
+                )
+                .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         cancel.cancel();
@@ -2127,12 +2803,24 @@ mod tests {
         let upload = lane.prepare(Bytes::from(vec![0x42u8; 40])).unwrap();
         let err = lane
             .clone()
-            .post(upload, Arc::new(AtomicUsize::new(0)), CancellationToken::new())
+            .post(upload, CancellationToken::new())
             .await
             .err()
             .expect("expected 429");
         assert!(matches!(err, H2Error::RateLimited { .. }));
 
+        // A second concurrent request cannot shorten a longer explicit 429.
+        let hold = Duration::from_secs(300);
+        let now = Instant::now();
+        lane.mark_failed(hold);
+        lane.mark_failed(Duration::from_secs(30));
+        assert!(lane
+            .failed_until
+            .lock()
+            .is_some_and(|until| until >= now + hold));
+        GLOBAL_H2_POOL.record_domain_failure(epoch, "kws2.test.local", Some(hold));
+        GLOBAL_H2_POOL.record_domain_failure(epoch, "kws2.test.local", None);
+        assert!(GLOBAL_H2_POOL.domain_cooldown_remaining(epoch, "kws2.test.local", now) >= hold);
         // H2 domain cooldown MUST be active for H2...
         assert!(
             !GLOBAL_H2_POOL
@@ -2160,8 +2848,13 @@ mod tests {
 
         // Failure puts domain into H2-specific negative cache.
         pool.record_domain_failure(epoch, "bad.example", Some(Duration::from_secs(30)));
-        let err = pool.try_admit_domain(epoch, "bad.example", now + Duration::from_secs(1)).err();
-        assert!(matches!(err, Some(H2Error::Transport(_))), "cooling domain must fast-skip");
+        let err = pool
+            .try_admit_domain(epoch, "bad.example", now + Duration::from_secs(1))
+            .err();
+        assert!(
+            matches!(err, Some(H2Error::Transport(_))),
+            "cooling domain must fast-skip"
+        );
 
         // After cooldown expires, exactly ONE half-open probe is admitted.
         let after = now + Duration::from_secs(35);
@@ -2178,7 +2871,9 @@ mod tests {
 
         // Success clears the negative cache.
         pool.record_domain_success(epoch, "bad.example");
-        assert!(pool.domain_cooldown_remaining(epoch, "bad.example", after).is_zero());
+        assert!(pool
+            .domain_cooldown_remaining(epoch, "bad.example", after)
+            .is_zero());
     }
 
     #[tokio::test]
@@ -2197,9 +2892,15 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let srv = tokio::spawn(async move {
-                let Ok((tcp, _)) = listener.accept().await else { return };
-                let Ok(tls) = acceptor.accept(tcp).await else { return };
-                let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut conn) = h2::server::handshake(tls).await else {
+                    return;
+                };
                 while let Some(Ok((req, mut respond))) = conn.accept().await {
                     if req.method() == Method::HEAD {
                         let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
@@ -2299,10 +3000,22 @@ mod tests {
             res
         }
 
-        assert!(matches!(run_case(Mode::Post500).await, Err(H2Error::HttpStatus(500))));
-        assert!(matches!(run_case(Mode::HtmlBody).await, Err(H2Error::InvalidPacket(_))));
-        assert!(matches!(run_case(Mode::UnalignedBody).await, Err(H2Error::InvalidPacket(_))));
-        assert!(matches!(run_case(Mode::TransportError404).await, Err(H2Error::Transport(_))));
+        assert!(matches!(
+            run_case(Mode::Post500).await,
+            Err(H2Error::HttpStatus(500))
+        ));
+        assert!(matches!(
+            run_case(Mode::HtmlBody).await,
+            Err(H2Error::InvalidPacket(_))
+        ));
+        assert!(matches!(
+            run_case(Mode::UnalignedBody).await,
+            Err(H2Error::InvalidPacket(_))
+        ));
+        assert!(matches!(
+            run_case(Mode::TransportError404).await,
+            Err(H2Error::Transport(_))
+        ));
 
         // Arbitrary 20-byte body must NEVER set protocol_response_verified = true in diagnostics!
         let stats = run_case(Mode::Arbitrary20ByteBody).await.unwrap();
@@ -2313,14 +3026,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h2_bounded_replay_and_out_of_order_responses() {
+    async fn h2_single_delivery_and_out_of_order_responses() {
         let (acceptor, client_cfg) = loopback_tls_pair(vec![b"h2".to_vec()]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            let Ok((tcp, _)) = listener.accept().await else { return };
-            let Ok(tls) = acceptor.accept(tcp).await else { return };
-            let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(tls) = acceptor.accept(tcp).await else {
+                return;
+            };
+            let Ok(mut conn) = h2::server::handshake(tls).await else {
+                return;
+            };
             let req_num = Arc::new(AtomicU32::new(0));
             while let Some(Ok((req, mut respond))) = conn.accept().await {
                 if req.method() == Method::HEAD {
@@ -2408,10 +3127,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn h2_reply_classification_distinguishes_verified_res_pq_from_junk_and_opaque_encrypted() {
+    async fn h2_reply_classification_distinguishes_verified_res_pq_from_junk_and_opaque_encrypted()
+    {
         let nonce: [u8; 16] = [
-            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-            0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f,
         ];
         let mut req_bare = Vec::with_capacity(40);
         req_bare.extend_from_slice(&0u64.to_le_bytes()); // auth_key_id = 0
@@ -2443,7 +3163,10 @@ mod tests {
 
         // Pure classifier checks for all required classes
         assert_eq!(classify_h2_reply(&[], Some(&nonce)), H2ReplyClass::Empty);
-        assert_eq!(classify_h2_reply(&[0x93; 44], Some(&nonce)), H2ReplyClass::BinaryBody);
+        assert_eq!(
+            classify_h2_reply(&[0x93; 44], Some(&nonce)),
+            H2ReplyClass::BinaryBody
+        );
         assert_eq!(
             classify_h2_reply(&wrong_nonce_res_pq, Some(&nonce)),
             H2ReplyClass::PlainEnvelopeUnverified
@@ -2484,9 +3207,15 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let srv = tokio::spawn(async move {
-                let Ok((tcp, _)) = listener.accept().await else { return };
-                let Ok(tls) = acceptor.accept(tcp).await else { return };
-                let Ok(mut conn) = h2::server::handshake(tls).await else { return };
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut conn) = h2::server::handshake(tls).await else {
+                    return;
+                };
                 while let Some(Ok((req, mut respond))) = conn.accept().await {
                     if req.method() == Method::HEAD {
                         let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
@@ -2500,7 +3229,10 @@ mod tests {
                     let (status, raw): (StatusCode, Vec<u8>) = match fixture {
                         Fixture::Junk44 => (StatusCode::OK, vec![0x93u8; 44]),
                         Fixture::EmptyBody => (StatusCode::OK, Vec::new()),
-                        Fixture::Html200 => (StatusCode::OK, b"<!doctype html><html>denied</html>".to_vec()),
+                        Fixture::Html200 => (
+                            StatusCode::OK,
+                            b"<!doctype html><html>denied</html>".to_vec(),
+                        ),
                         Fixture::WrongNonceResPq => (StatusCode::OK, wrong_nonce.clone()),
                         Fixture::ValidResPq => (StatusCode::OK, valid_res_pq.clone()),
                         Fixture::Terminal404 => (StatusCode::OK, (-404i32).to_le_bytes().to_vec()),
@@ -2643,14 +3375,26 @@ mod tests {
         reset_h2_state();
         let ep = trace::network();
         record_h2_success(ep, 2, "kws2.test.local", Duration::from_millis(25), &s_junk);
-        record_h2_success(ep, 2, "kws2.test.local", Duration::from_millis(25), &s_opaque);
+        record_h2_success(
+            ep,
+            2,
+            "kws2.test.local",
+            Duration::from_millis(25),
+            &s_opaque,
+        );
         let diag_before = diagnostics_json(ep, Instant::now());
         assert_eq!(diag_before["verified_responses"], 0);
         assert_eq!(diag_before["opaque_encrypted_replies"], 1);
         assert_eq!(diag_before["http_binary_replies"], 2);
         assert!(diag_before["last_protocol_response_age_s"].is_null());
 
-        record_h2_success(ep, 2, "kws2.test.local", Duration::from_millis(25), &s_valid);
+        record_h2_success(
+            ep,
+            2,
+            "kws2.test.local",
+            Duration::from_millis(25),
+            &s_valid,
+        );
         let diag_after = diagnostics_json(ep, Instant::now());
         assert_eq!(diag_after["verified_responses"], 1);
         assert!(diag_after["last_protocol_response_age_s"].is_u64());

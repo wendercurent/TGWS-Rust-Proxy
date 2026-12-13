@@ -1,0 +1,3 @@
+<resources>
+    <bool name="turn_probe_available">true</bool>
+</resources>

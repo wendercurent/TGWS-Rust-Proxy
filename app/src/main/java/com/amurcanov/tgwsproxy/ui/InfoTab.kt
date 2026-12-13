@@ -40,7 +40,9 @@ import com.amurcanov.tgwsproxy.LauncherIcon
 import com.amurcanov.tgwsproxy.LogEntry
 import com.amurcanov.tgwsproxy.LogManager
 import com.amurcanov.tgwsproxy.R
+import com.amurcanov.tgwsproxy.RouteMode
 import com.amurcanov.tgwsproxy.SettingsStore
+import com.amurcanov.tgwsproxy.parseProxyPort
 import com.amurcanov.tgwsproxy.UPDATE_CHECK_NEVER
 import com.amurcanov.tgwsproxy.UpdateCheckStatus
 import com.amurcanov.tgwsproxy.UpdateState
@@ -62,9 +64,11 @@ fun InfoTab(settingsStore: SettingsStore) {
     val iconSelection = remember(context) { LauncherIcon.observe(context) }
     val activeIcon by iconSelection.collectAsStateWithLifecycle()
     var changingIcon by remember { mutableStateOf(false) }
-    val savedPort by settingsStore.port.collectAsStateWithLifecycle("1443")
+    val developerMode by settingsStore.developerMode.collectAsStateWithLifecycle(false)
+    val savedPort by settingsStore.port.collectAsStateWithLifecycle(BuildConfig.DEFAULT_PROXY_PORT.toString())
     val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(4)
     val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(true)
+    val savedRouteMode by settingsStore.routeMode.collectAsStateWithLifecycle<RouteMode?>(null)
     val updateState by settingsStore.updateState.collectAsStateWithLifecycle(UpdateState())
     val updateInterval by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS)
     val checking by AppUpdateChecker.checking.collectAsStateWithLifecycle()
@@ -153,8 +157,8 @@ fun InfoTab(settingsStore: SettingsStore) {
                 InfoRow(R.drawable.ic_tabler_lifebuoy, R.string.help, stringResource(R.string.help_subtitle)) { showHelp = true }
                 InfoDivider()
                 InfoRow(R.drawable.ic_tabler_file_description, R.string.build_report, stringResource(R.string.report_subtitle)) {
-                    val logs = if (BuildConfig.DEBUG) LogManager.logs.value else emptyList()
-                    val report = buildSupportReport(savedPort, savedPoolSize, savedCfEnabled, logs, context)
+                    val logs = if (developerMode) LogManager.state.value.entries else emptyList()
+                    val report = buildSupportReport(savedPort, savedPoolSize, savedRouteMode, savedCfEnabled, logs, context)
                     ContextCompat.getSystemService(context, ClipboardManager::class.java)
                         ?.setPrimaryClip(ClipData.newPlainText("TGWS support report", report))
                     Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
@@ -180,7 +184,7 @@ fun InfoTab(settingsStore: SettingsStore) {
                 InfoDivider()
                 val subtitle = when {
                     checking -> stringResource(R.string.update_checking)
-                    availableRelease != null -> stringResource(R.string.update_available_on_github, availableRelease.versionTag)
+                    availableRelease != null -> stringResource(R.string.update_installed, BuildConfig.VERSION_NAME)
                     updateState.status == UpdateCheckStatus.Checked -> stringResource(R.string.update_current)
                     updateState.status == UpdateCheckStatus.NoStableRelease -> stringResource(R.string.update_no_stable_release)
                     updateState.status == UpdateCheckStatus.Failed -> stringResource(R.string.update_failed_retry)
@@ -218,19 +222,8 @@ fun InfoTab(settingsStore: SettingsStore) {
                     )
                 }
                 if (availableRelease != null) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = colors.primaryContainer
-                    ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                stringResource(R.string.update_available_on_github, availableRelease.versionTag),
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            TextButton(onClick = { openUrlInBrowser(context, availableRelease.releaseUrl) }) {
-                                Text(stringResource(R.string.update_details_download))
-                            }
-                        }
+                    UpdateCard(availableRelease.versionTag) {
+                        openUrlInBrowser(context, availableRelease.releaseUrl)
                     }
                 }
             }
@@ -330,15 +323,28 @@ private fun InfoDialog(@StringRes title: Int, onDismiss: () -> Unit, content: @C
     )
 }
 
-private fun buildSupportReport(port: String, poolSize: Int, cfEnabled: Boolean, logs: List<LogEntry>, context: Context): String = buildString {
+private fun buildSupportReport(
+    port: String,
+    poolSize: Int,
+    mode: RouteMode?,
+    cfEnabled: Boolean,
+    logs: List<LogEntry>,
+    context: Context,
+): String = buildString {
     appendLine(context.getString(R.string.report_app_version, BuildConfig.VERSION_NAME))
     appendLine(context.getString(R.string.report_android, Build.VERSION.RELEASE, Build.VERSION.SDK_INT))
     appendLine("ABI: ${Build.SUPPORTED_ABIS.firstOrNull().orEmpty()}")
-    val mode = if (cfEnabled) "Cloudflare" else context.getString(R.string.report_mode_direct)
-    appendLine(context.getString(R.string.report_mode, mode))
+    if (mode != null) {
+        val label = context.getString(mode.label)
+        val choice = if (mode == RouteMode.MANUAL) {
+            val manual = if (cfEnabled) "Cloudflare" else context.getString(R.string.report_mode_direct)
+            "$label ($manual)"
+        } else label
+        appendLine(context.getString(R.string.report_mode, choice))
+    }
     appendLine(context.getString(R.string.report_ws_pool, poolSize))
-    appendLine(context.getString(R.string.report_port, port.trim().ifBlank { "1443" }))
-    if (BuildConfig.DEBUG) {
+    parseProxyPort(port)?.let { appendLine(context.getString(R.string.report_port, it.toString())) }
+    if (logs.isNotEmpty()) {
         append(context.getString(R.string.report_error_count, logs.count { it.priority >= 5 }))
     }
 }

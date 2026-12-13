@@ -1,10 +1,16 @@
 package com.amurcanov.tgwsproxy.ui
 
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.ImeAction
+import com.amurcanov.tgwsproxy.LifecyclePreferences
+import com.amurcanov.tgwsproxy.RouteMode
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.ActivityNotFoundException
-import android.net.Uri
+import androidx.core.net.toUri
 import android.os.PowerManager
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -20,11 +26,8 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -34,8 +37,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -45,19 +46,12 @@ import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.BuildConfig
 import com.amurcanov.tgwsproxy.SettingsStore
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import com.amurcanov.tgwsproxy.parseProxyPort
 import kotlinx.coroutines.launch
-
-private fun generateRandomSecret(): String {
-    val bytes = ByteArray(16)
-    java.security.SecureRandom().nextBytes(bytes)
-    return bytes.joinToString("") { "%02x".format(it) }
-}
 
 fun openTelegram(context: Context, url: String) {
     try {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri())
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
     } catch (_: ActivityNotFoundException) {
@@ -69,13 +63,50 @@ fun openTelegram(context: Context, url: String) {
     }
 }
 
+private data class ProxyDraft(
+    val isDcAuto: Boolean,
+    val dc1Text: String,
+    val dc2Text: String,
+    val dc3Text: String,
+    val dc4Text: String,
+    val dc5Text: String,
+    val dc203Text: String,
+    val dc1mText: String,
+    val dc2mText: String,
+    val dc3mText: String,
+    val dc4mText: String,
+    val dc5mText: String,
+    val dc203mText: String,
+    val experimentalMode: Boolean,
+    val bindIpText: String,
+    val portText: String,
+    val selectedPoolSize: Int,
+    val cfEnabled: Boolean,
+    val customCfDomainEnabled: Boolean,
+    val customCfDomain: String,
+    val selectedBufferKb: Int,
+    val workerDomains: String,
+    val cfPlainWs80: Boolean,
+    val cfWs80Wifi: Boolean,
+    val cfH2Media: Boolean,
+) {
+    suspend fun persist(store: SettingsStore) = store.saveAll(
+        isDcAuto, dc1Text, dc2Text, dc3Text, dc4Text, dc5Text, dc203Text,
+        dc1mText, dc2mText, dc3mText, dc4mText, dc5mText, dc203mText,
+        experimentalMode, bindIpText, portText, selectedPoolSize,
+        cfEnabled, customCfDomainEnabled, customCfDomain,
+        selectedBufferKb, workerDomains, cfPlainWs80, cfWs80Wifi, cfH2Media
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isRunning by ProxyService.isRunning.collectAsStateWithLifecycle()
-    var showSecret by remember { mutableStateOf(false) }
+    val starting by ProxyService.startupInProgress.collectAsStateWithLifecycle()
+    val routeMode by settingsStore.routeMode.collectAsStateWithLifecycle(initialValue = RouteMode.AUTO)
 
     val isReady by settingsStore.isReady.collectAsStateWithLifecycle(initialValue = false)
     val isExperimental by settingsStore.isExperimentalMode.collectAsStateWithLifecycle(initialValue = false)
@@ -93,7 +124,7 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     val savedDc4m by settingsStore.dc4m.collectAsStateWithLifecycle(initialValue = "")
     val savedDc5m by settingsStore.dc5m.collectAsStateWithLifecycle(initialValue = "")
     val savedDc203m by settingsStore.dc203m.collectAsStateWithLifecycle(initialValue = "")
-    val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = "1443")
+    val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = BuildConfig.DEFAULT_PROXY_PORT.toString())
     val savedBindIp by settingsStore.bindIp.collectAsStateWithLifecycle(initialValue = "127.0.0.1")
     val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(initialValue = 4)
     val savedBufferKb by settingsStore.bufferKb.collectAsStateWithLifecycle(initialValue = 256)
@@ -107,7 +138,7 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     val savedCustomDomain by settingsStore.customCfDomain.collectAsStateWithLifecycle(initialValue = "")
     val developerMode by settingsStore.developerMode.collectAsStateWithLifecycle(initialValue = false)
     val autoStartOnBoot by settingsStore.autoStartOnBoot.collectAsStateWithLifecycle(initialValue = false)
-    val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
+    val savedSecretKey by settingsStore.secrets.saved.collectAsStateWithLifecycle(initialValue = "")
 
     if (!isReady) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -147,37 +178,23 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     var cfEnabled by rememberSaveable(savedCfEnabled) { mutableStateOf(savedCfEnabled) }
     var customCfDomainEnabled by rememberSaveable(savedCustomDomainEnabled) { mutableStateOf(savedCustomDomainEnabled) }
     var customCfDomain by rememberSaveable(savedCustomDomain) { mutableStateOf(savedCustomDomain) }
-    var secretKeyText by remember(savedSecretKey) { mutableStateOf(if (savedSecretKey == "LOADING") "" else savedSecretKey) }
-
-    LaunchedEffect(savedSecretKey) {
-        if (savedSecretKey == "") {
-            val generated = generateRandomSecret()
-            secretKeyText = generated
-            settingsStore.saveSecretKey(generated)
-        } else if (savedSecretKey != "LOADING") {
-            secretKeyText = savedSecretKey
-        }
-    }
-
-    var saveJob by remember { mutableStateOf<Job?>(null) }
-
     fun scheduleSave() {
-        saveJob?.cancel()
-        saveJob = scope.launch {
-            delay(300)
-            settingsStore.saveAll(
-                isDcAuto, dc1Text, dc2Text, dc3Text, dc4Text, dc5Text, dc203Text,
-                dc1mText, dc2mText, dc3mText, dc4mText, dc5mText, dc203mText,
-                experimentalMode, bindIpText, portText, selectedPoolSize,
-                cfEnabled, customCfDomainEnabled, customCfDomain, secretKeyText,
-                selectedBufferKb, workerDomains, cfPlainWs80, cfWs80Wifi, cfH2Media
-            )
-        }
+        val draft = ProxyDraft(
+            isDcAuto, dc1Text, dc2Text, dc3Text, dc4Text, dc5Text, dc203Text,
+            dc1mText, dc2mText, dc3mText, dc4mText, dc5mText, dc203mText,
+            experimentalMode, bindIpText, portText, selectedPoolSize,
+            cfEnabled, customCfDomainEnabled, customCfDomain,
+            selectedBufferKb, workerDomains, cfPlainWs80, cfWs80Wifi, cfH2Media
+        )
+        LifecyclePreferences.scheduleSettings(context, draft::persist)
     }
 
     var showIpSetupDialog by rememberSaveable { mutableStateOf(false) }
     var confirmKeyReplacement by rememberSaveable { mutableStateOf(false) }
     val scrollState = rememberScrollState()
+    LaunchedEffect(openWs80RequestId) {
+        if (openWs80RequestId > 0) scrollState.scrollTo(0)
+    }
 
     if (confirmWifiWs80Consent) {
         AlertDialog(
@@ -212,13 +229,10 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
             text = { Text(stringResource(R.string.flight_rotate_secret_body)) },
             confirmButton = {
                 TextButton(
-                    enabled = !isRunning,
+                    enabled = !isRunning && !starting,
                     onClick = {
                         confirmKeyReplacement = false
-                        val newKey = generateRandomSecret()
-                        secretKeyText = newKey
-                        scope.launch { settingsStore.saveSecretKey(newKey) }
-                        scheduleSave()
+                        scope.launch { settingsStore.secrets.rotate() }
                     }
                 ) { Text(stringResource(R.string.flight_rotate_secret_confirm)) }
             },
@@ -270,253 +284,12 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
             )
         }
 
-        AppSectionCard(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(stringResource(R.string.settings_notification), style = MaterialTheme.typography.titleMedium)
-            Text(
-                stringResource(R.string.settings_notification_description),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            TextButton(onClick = {
-                val intent = if (android.os.Build.VERSION.SDK_INT >= 26) {
-                    Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
-                } else {
-                    Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                }
-                try {
-                    context.startActivity(intent)
-                } catch (_: ActivityNotFoundException) {
-                    Toast.makeText(context, R.string.settings_notification_unavailable, Toast.LENGTH_SHORT).show()
-                }
-            }) { Text(stringResource(R.string.settings_notification_system)) }
-        }
-
-        AppSectionCard {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                    Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.connection),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Text(
-                    stringResource(com.amurcanov.tgwsproxy.R.string.local_address_and_port),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)
-                )
-                Surface(
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                    color = androidx.compose.ui.graphics.Color.Transparent
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        androidx.compose.foundation.text.BasicTextField(
-                            value = bindIpText,
-                            onValueChange = { newValue ->
-                                bindIpText = newValue.filter { it.isDigit() || it == '.' }
-                                scheduleSave()
-                            },
-                            modifier = Modifier.weight(1f).padding(horizontal = 16.dp),
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            ),
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
-                        )
-                        
-                        VerticalDivider(
-                            modifier = Modifier.fillMaxHeight().padding(vertical = 8.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                        )
-                        
-                        androidx.compose.foundation.text.BasicTextField(
-                            value = portText,
-                            onValueChange = { 
-                                val filtered = it.filter { char -> char.isDigit() }
-                                if (filtered.length <= 5) { 
-                                    portText = filtered
-                                    scheduleSave() 
-                                } 
-                            },
-                            modifier = Modifier.width(64.dp).padding(horizontal = 8.dp),
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            ),
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                        )
-                    }
-                }
-                OutlinedButton(
-                    onClick = { showIpSetupDialog = true },
-                    enabled = !cfEnabled && !isRunning,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
-                        contentColor = MaterialTheme.colorScheme.primary,
-                        disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
-                    ),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = if (cfEnabled || isRunning) 0.2f else 0.5f))
-                ) {
-                    Icon(Icons.Default.Settings, null, Modifier.size(20.dp))
-                    if (cfEnabled) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(com.amurcanov.tgwsproxy.R.string.auto_cf_enabled), fontWeight = FontWeight.SemiBold)
-                    } else {
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(com.amurcanov.tgwsproxy.R.string.configure_dc_addresses), fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-
-        }
-        AppSectionCard {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Layers, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                    Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.ws_pool),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val poolOptions = listOf(2, 4, 6)
-                    poolOptions.forEach { size ->
-                        PoolChip(
-                            label = "$size",
-                            selected = selectedPoolSize == size,
-                            enabled = !isRunning,
-                            modifier = Modifier.weight(1f).height(48.dp)
-                        ) {
-                            selectedPoolSize = size
-                            scheduleSave()
-                        }
-                    }
-                }
-            }
-
-        }
-        AppSectionCard {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        Icons.Default.VpnKey, null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.secret_key),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                OutlinedTextField(
-                    value = secretKeyText,
-                    onValueChange = {},
-                    readOnly = true,
-                    singleLine = true,
-                    visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    trailingIcon = {
-                        Row {
-                            IconButton(onClick = { showSecret = !showSecret }) {
-                                Icon(
-                                    if (showSecret) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    stringResource(if (showSecret) com.amurcanov.tgwsproxy.R.string.hide_secret
-                                        else com.amurcanov.tgwsproxy.R.string.show_secret)
-                                )
-                            }
-                            IconButton(
-                                onClick = { confirmKeyReplacement = true },
-                                enabled = !isRunning
-                            ) {
-                                Icon(Icons.Default.Refresh, stringResource(com.amurcanov.tgwsproxy.R.string.regenerate_secret),
-                                    tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                    )
-                )
-            }
-
-        }
-        AppSectionCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Cloud, null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.settings_cloudflare),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Switch(
-                    checked = cfEnabled,
-                    onCheckedChange = {
-                        cfEnabled = it
-                        isDcAuto = it
-                        scheduleSave()
-                    },
-                    enabled = !isRunning
-                )
-            }
-
-        }
-        AdvancedRouteCard(
-            running = isRunning,
+        RouteModeCard(routeMode, isRunning || starting) { LifecyclePreferences.setRouteMode(context, it) }
+        BuildSettingsActions()
+        if (routeMode == RouteMode.MANUAL) AdvancedRouteCard(
+            running = isRunning || starting,
             cfEnabled = cfEnabled,
-            bufferKb = selectedBufferKb,
-            onBufferKb = { selectedBufferKb = it; scheduleSave() },
+            onCfEnabled = { cfEnabled = it; isDcAuto = it; scheduleSave() },
             customEnabled = customCfDomainEnabled,
             onCustomEnabled = { customCfDomainEnabled = it; scheduleSave() },
             customDomain = customCfDomain,
@@ -538,6 +311,173 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
             onCfH2Media = { cfH2Media = it; scheduleSave() },
             openWs80RequestId = openWs80RequestId
         )
+        var technical by rememberSaveable { mutableStateOf(false) }
+        AppSectionCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+            SettingsDisclosure(R.string.settings_advanced, R.string.settings_advanced_hint, technical) {
+                technical = !technical
+            }
+        }
+        if (technical) {
+            AppSectionCard {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                        Text(
+                            stringResource(com.amurcanov.tgwsproxy.R.string.connection),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    TgwsField(
+                        value = bindIpText,
+                        onValueChange = { value ->
+                            bindIpText = value.filter { it.isDigit() || it == '.' }
+                            scheduleSave()
+                        },
+                        label = stringResource(R.string.local_address_label),
+                        enabled = !isRunning && !starting,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next)
+                    )
+                    TgwsField(
+                        value = portText,
+                        onValueChange = { value ->
+                            val filtered = value.filter(Char::isDigit)
+                            if (filtered.length <= 5) {
+                                portText = filtered
+                                scheduleSave()
+                            }
+                        },
+                        label = stringResource(R.string.port),
+                        enabled = !isRunning && !starting,
+                        isError = parseProxyPort(portText) == null,
+                        hint = if (parseProxyPort(portText) == null) stringResource(R.string.invalid_port) else null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done)
+                    )
+                    if (routeMode == RouteMode.MANUAL) OutlinedButton(
+                        onClick = { showIpSetupDialog = true },
+                        enabled = !cfEnabled && !isRunning,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(24.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+                            contentColor = MaterialTheme.colorScheme.primary,
+                            disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                        ),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = if (cfEnabled || isRunning) 0.2f else 0.5f))
+                    ) {
+                        Icon(Icons.Default.Settings, null, Modifier.size(20.dp))
+                        if (cfEnabled) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(com.amurcanov.tgwsproxy.R.string.auto_cf_enabled), fontWeight = FontWeight.SemiBold)
+                        } else {
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(com.amurcanov.tgwsproxy.R.string.configure_dc_addresses), fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+            }
+            AppSectionCard {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.Layers, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                        Text(
+                            stringResource(com.amurcanov.tgwsproxy.R.string.ws_pool),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val poolOptions = listOf(2, 4, 6)
+                        poolOptions.forEach { size ->
+                            PoolChip(
+                                label = "$size",
+                                selected = selectedPoolSize == size,
+                                enabled = !isRunning,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                selectedPoolSize = size
+                                scheduleSave()
+                            }
+                        }
+                    }
+                    Text(stringResource(R.string.settings_buffer), style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        stringResource(R.string.settings_buffer_help),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf(128, 256, 512).forEach { size ->
+                            PoolChip(
+                                label = stringResource(R.string.settings_buffer_option, size),
+                                selected = selectedBufferKb == size,
+                                enabled = !isRunning,
+                                modifier = Modifier.weight(1f)
+                            ) { selectedBufferKb = size; scheduleSave() }
+                        }
+                    }
+                }
+
+            }
+            AppSectionCard {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    TgwsField(
+                        value = savedSecretKey,
+                        onValueChange = {},
+                        label = stringResource(R.string.secret_key),
+                        secret = true,
+                        readOnly = true,
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { confirmKeyReplacement = true },
+                                enabled = !isRunning && !starting
+                            ) {
+                                Icon(Icons.Default.Refresh, stringResource(R.string.regenerate_secret))
+                            }
+                        }
+                    )
+                }
+
+            }
+        }
+        AppSectionCard(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(R.string.settings_notification), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.settings_notification_description),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            TextButton(onClick = {
+                val intent = if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)
+                } else {
+                    Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri())
+                }
+                try {
+                    context.startActivity(intent)
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(context, R.string.settings_notification_unavailable, Toast.LENGTH_SHORT).show()
+                }
+            }) { Text(stringResource(R.string.settings_notification_system)) }
+        }
+
         AppSectionCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -564,10 +504,13 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
                 Switch(
                     checked = autoStartOnBoot,
                     onCheckedChange = { enabled ->
-                        scope.launch { settingsStore.saveAutoStartOnBoot(enabled) }
+                        LifecyclePreferences.setAutoStartOnBoot(context, enabled)
                     }
                 )
             }
+            Text(stringResource(R.string.autostart_details), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (autoStartOnBoot) BootStartStatus()
         }
         AppSectionCard {
             Row(
@@ -591,13 +534,70 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
                 Switch(
                     checked = developerMode,
                     onCheckedChange = { enabled ->
-                        scope.launch { settingsStore.saveDeveloperMode(enabled) }
+                        LifecyclePreferences.setDeveloperMode(context, enabled)
                     }
                 )
             }
         }
 
+        if (developerMode) BuildCallsDiagnostics()
         Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun RouteModeCard(mode: RouteMode, running: Boolean, change: (RouteMode) -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    AppSectionCard(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        SettingsDisclosure(R.string.route_mode, mode.label, expanded) { expanded = !expanded }
+        if (expanded) {
+            Column(Modifier.selectableGroup()) {
+                for (choice in RouteMode.entries) {
+                    val checked = choice == mode
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .selectable(
+                                selected = checked, role = Role.RadioButton, enabled = !running,
+                                onClick = { if (!checked) change(choice) }
+                            )
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(checked, onClick = null, enabled = !running)
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text(stringResource(choice.label), style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                stringResource(choice.description),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+            if (running) Text(
+                stringResource(R.string.route_stop_to_change),
+                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary
+            )
+        } else {
+            Text(
+                stringResource(mode.description), modifier = Modifier.padding(horizontal = 4.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsDisclosure(title: Int, hint: Int, expanded: Boolean, toggle: () -> Unit) {
+    TextButton(onClick = toggle, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+        Icon(Icons.Default.Settings, null, Modifier.size(20.dp))
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(stringResource(title), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
     }
 }
 
@@ -605,8 +605,7 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
 private fun AdvancedRouteCard(
     running: Boolean,
     cfEnabled: Boolean,
-    bufferKb: Int,
-    onBufferKb: (Int) -> Unit,
+    onCfEnabled: (Boolean) -> Unit,
     customEnabled: Boolean,
     onCustomEnabled: (Boolean) -> Unit,
     customDomain: String,
@@ -629,24 +628,17 @@ private fun AdvancedRouteCard(
     }
     val customValid = DomainList.normalize(customDomain).any { it.length <= 246 }
     val workerRejected = workerDomains.isNotBlank() && DomainList.normalize(workerDomains).isEmpty()
-    AppSectionCard {
+    AppSectionCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            TextButton(
-                onClick = { expanded = !expanded },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            ) {
-                Icon(Icons.Default.Settings, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    stringResource(R.string.settings_advanced),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.weight(1f))
-                Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, contentDescription = null)
+            SettingsDisclosure(R.string.settings_routes, R.string.settings_routes_hint, expanded) {
+                expanded = !expanded
             }
             if (expanded) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.Cloud, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                    Text(stringResource(R.string.settings_cloudflare), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    Switch(checked = cfEnabled, onCheckedChange = onCfEnabled, enabled = !running)
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(stringResource(R.string.settings_cf_ws80), style = MaterialTheme.typography.titleSmall)
@@ -674,7 +666,7 @@ private fun AdvancedRouteCard(
                     Switch(
                         checked = cfWs80Wifi,
                         onCheckedChange = onCfWs80Wifi,
-                        enabled = !running && cfEnabled
+                        enabled = !running && (cfEnabled || workerDomains.isNotBlank() || cfWs80Wifi)
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -692,30 +684,14 @@ private fun AdvancedRouteCard(
                         enabled = !running && cfEnabled
                     )
                 }
-                if (running && cfEnabled) {
+                if (running) {
                     val context = LocalContext.current
                     OutlinedButton(
                         onClick = { com.amurcanov.tgwsproxy.ProxyController.stop(context) },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text(stringResource(R.string.settings_stop_proxy_to_change))
-                    }
-                }
-                Text(stringResource(R.string.settings_buffer), style = MaterialTheme.typography.titleSmall)
-                Text(
-                    stringResource(R.string.settings_buffer_help),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(128, 256, 512).forEach { size ->
-                        PoolChip(
-                            label = stringResource(R.string.settings_buffer_option, size),
-                            selected = bufferKb == size,
-                            enabled = !running,
-                            modifier = Modifier.weight(1f)
-                        ) { onBufferKb(size) }
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -735,38 +711,19 @@ private fun AdvancedRouteCard(
                         enabled = !running && cfEnabled && (!customEnabled && customValid || customEnabled)
                     )
                 }
-                OutlinedTextField(
-                    value = customDomain,
-                    onValueChange = onCustomDomain,
-                    enabled = !running && cfEnabled,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    label = { Text(stringResource(R.string.settings_custom_cf)) },
-                    supportingText = {
-                        if (customDomain.isNotBlank() && !customValid) {
-                            Text(stringResource(R.string.settings_domains_invalid))
-                        }
-                    },
+                TgwsField(
+                    value = customDomain, onValueChange = onCustomDomain, enabled = !running && cfEnabled,
+                    label = stringResource(R.string.settings_custom_cf),
                     isError = customDomain.isNotBlank() && !customValid,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+                    hint = if (customDomain.isNotBlank() && !customValid) stringResource(R.string.settings_domains_invalid) else null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next)
                 )
-                OutlinedTextField(
-                    value = workerDomains,
-                    onValueChange = onWorkerDomains,
-                    enabled = !running,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    label = { Text(stringResource(R.string.settings_worker_domains)) },
-                    supportingText = {
-                        Text(
-                            if (workerRejected) stringResource(R.string.settings_domains_invalid)
-                            else stringResource(R.string.settings_worker_help)
-                        )
-                    },
+                TgwsField(
+                    value = workerDomains, onValueChange = onWorkerDomains, enabled = !running,
+                    label = stringResource(R.string.settings_worker_domains),
+                    hint = stringResource(if (workerRejected) R.string.settings_domains_invalid else R.string.settings_worker_help),
                     isError = workerRejected,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done)
                 )
             }
         }
@@ -785,7 +742,8 @@ private fun PoolChip(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(24.dp),
-        modifier = modifier.height(48.dp),
+        modifier = modifier.heightIn(min = 48.dp),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
             contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
@@ -849,26 +807,11 @@ private fun IpSetupDialog(
 
                 @Composable
                 fun dcInput(label: String, value: String, update: (String) -> Unit) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            label,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        OutlinedTextField(
-                            value = value,
-                            onValueChange = { onIpChange(it, update) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().height(52.dp),
-                            shape = RoundedCornerShape(24.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                            )
-                        )
-                    }
+                    TgwsField(
+                        value = value, label = label,
+                        onValueChange = { onIpChange(it, update) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next)
+                    )
                 }
 
                 Column(

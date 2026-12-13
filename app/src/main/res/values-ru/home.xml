@@ -1,0 +1,10 @@
+<resources>
+    <string name="route_reason_slow">несколько медленных ответов</string>
+    <string name="route_reason_tls_failed">TLS недоступен</string>
+    <string name="route_h2_media">Cloudflare HTTP/2 · TLS/443</string>
+    <string name="route_media_result">Медиа DC %1$d · %2$s · %3$s</string>
+    <string name="route_media_reply">первый ответ за %1$d мс</string>
+    <string name="route_media_no_reply">нет подтверждённого ответа</string>
+    <string name="field_show">Показать значение</string>
+    <string name="field_hide">Скрыть значение</string>
+</resources>

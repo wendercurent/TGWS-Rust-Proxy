@@ -32,7 +32,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.amurcanov.tgwsproxy.LogEntry
 import com.amurcanov.tgwsproxy.LogManager
-import com.amurcanov.tgwsproxy.LogPrivacy
+import com.amurcanov.tgwsproxy.LogStatus
+import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
 import kotlinx.coroutines.launch
 
@@ -41,42 +42,30 @@ import kotlinx.coroutines.launch
 fun LogsTab(settingsStore: SettingsStore) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val currentLogs by LogManager.logs.collectAsStateWithLifecycle()
+    val state by LogManager.state.collectAsStateWithLifecycle()
 
     val savedInfo by settingsStore.logShowInfo.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_LOG_SHOW_INFO)
     val savedError by settingsStore.logShowError.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_LOG_SHOW_ERROR)
-    val savedNull by settingsStore.logShowNull.collectAsStateWithLifecycle(initialValue = false)
-
-    val nullLogsDisabled = stringResource(com.amurcanov.tgwsproxy.R.string.null_logs_disabled)
-    val filteredLogs = remember(currentLogs, savedInfo, savedError, savedNull, nullLogsDisabled) {
-        if (savedNull) {
-            listOf(LogEntry(
-                key = "null_msg",
-                message = nullLogsDisabled,
-                count = 1,
-                isError = false,
-                priority = 4,
-                isEssential = true
-            ))
-        } else {
-            currentLogs.filter { entry ->
-                entry.isEssential ||
-                (savedInfo && entry.priority == 4) ||
-                (savedError && entry.priority >= 5)
-            }
-        }
+    val all = savedInfo == savedError
+    val filteredLogs = remember(state.entries, savedInfo, savedError) {
+        if (all) state.entries else state.entries.filter { (it.priority >= 5) == savedError }
     }
 
     val listState = rememberLazyListState()
-    var hasInitialScrolled by remember { mutableStateOf(false) }
-
-    LaunchedEffect(filteredLogs.lastOrNull()?.key) {
-        if (filteredLogs.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            if (!hasInitialScrolled || lastVisible >= filteredLogs.lastIndex - 1) {
-                listState.scrollToItem(filteredLogs.size - 1)
-                hasInitialScrolled = true
-            }
+    var followEnd by remember(savedInfo, savedError) { mutableStateOf(true) }
+    // Decide whether to follow when scrolling stops. A single native batch
+    // can append many rows, so the new tail cannot identify the old position.
+    LaunchedEffect(listState, savedInfo, savedError) {
+        var wasScrolling = false
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (wasScrolling && !scrolling) followEnd = !listState.canScrollForward
+            wasScrolling = scrolling
+        }
+    }
+    LaunchedEffect(filteredLogs.lastOrNull()?.key, followEnd) {
+        if (filteredLogs.isEmpty()) followEnd = true
+        else if (followEnd && !listState.isScrollInProgress) {
+            listState.scrollToItem(filteredLogs.lastIndex)
         }
     }
 
@@ -87,33 +76,30 @@ fun LogsTab(settingsStore: SettingsStore) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                stringResource(com.amurcanov.tgwsproxy.R.string.event_log),
-                style = MaterialTheme.typography.headlineMedium,
+                stringResource(R.string.event_log),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Row {
                 IconButton(onClick = { LogManager.clearLogs() }) {
-                    Icon(Icons.Default.Delete, contentDescription = stringResource(com.amurcanov.tgwsproxy.R.string.clear), tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.clear), tint = MaterialTheme.colorScheme.primary)
                 }
-                IconButton(onClick = {
-                    val diag = runCatching { com.amurcanov.tgwsproxy.NativeProxy.routeDiagnostics() }.getOrNull().orEmpty()
+                IconButton(enabled = filteredLogs.isNotEmpty(), onClick = {
                     val header = buildString {
                         appendLine("TG WS Proxy Diagnostic Report")
                         appendLine("Version: ${com.amurcanov.tgwsproxy.BuildConfig.VERSION_NAME} (${com.amurcanov.tgwsproxy.BuildConfig.VERSION_CODE})")
                         appendLine("Android SDK: ${android.os.Build.VERSION.SDK_INT}, ABI: ${android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"}")
                         appendLine("State: ${com.amurcanov.tgwsproxy.ProxyService.connectionState.value}, NetworkAvailable: ${com.amurcanov.tgwsproxy.ProxyService.networkAvailable.value}")
-                        if (diag.isNotBlank()) {
-                            appendLine("Route: ${LogPrivacy.redact(diag)}")
-                        }
                         appendLine("---")
                     }
-                    val body = filteredLogs.joinToString("\n") { "${LogPrivacy.redact(it.message)} (x${it.count})" }
+                    val body = filteredLogs.joinToString("\n") { "${it.message} (x${it.count})" }
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     val clip = ClipData.newPlainText("TgWsProxy Diagnostic Report", header + body)
                     clipboard.setPrimaryClip(clip)
-                    Toast.makeText(context, context.getString(com.amurcanov.tgwsproxy.R.string.copied), Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
                 }) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = stringResource(com.amurcanov.tgwsproxy.R.string.copy), tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Default.ContentCopy, contentDescription = stringResource(R.string.copy), tint = MaterialTheme.colorScheme.primary)
                 }
             }
         }
@@ -122,14 +108,14 @@ fun LogsTab(settingsStore: SettingsStore) {
             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            LogFilterChip("INFO", savedInfo && !savedNull, true, modifier = Modifier.weight(1f)) {
-                scope.launch { settingsStore.saveLogFilters(false, !savedInfo, savedError, false) }
+            LogFilterChip(stringResource(R.string.logs_all), all, true, modifier = Modifier.weight(1f)) {
+                scope.launch { settingsStore.saveLogFilters(false, true, true, false) }
             }
-            LogFilterChip("ERROR", savedError && !savedNull, true, modifier = Modifier.weight(1f)) {
-                scope.launch { settingsStore.saveLogFilters(false, savedInfo, !savedError, false) }
+            LogFilterChip("INFO", !all && savedInfo, true, modifier = Modifier.weight(1f)) {
+                scope.launch { settingsStore.saveLogFilters(false, true, false, false) }
             }
-            LogFilterChip("NULL", savedNull, true, modifier = Modifier.weight(1f)) {
-                scope.launch { settingsStore.saveLogFilters(false, false, false, !savedNull) }
+            LogFilterChip("WARN+", !all && savedError, true, modifier = Modifier.weight(1f)) {
+                scope.launch { settingsStore.saveLogFilters(false, false, true, false) }
             }
         }
         val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.25f
@@ -141,7 +127,32 @@ fun LogsTab(settingsStore: SettingsStore) {
                 .clip(RoundedCornerShape(14.dp))
                 .background(terminalBg)
         ) {
-            LazyColumn(
+            val statusLabel = when {
+                state.status == LogStatus.LOADING -> R.string.logs_loading
+                state.status == LogStatus.FAILED -> R.string.logs_failed
+                state.entries.isEmpty() -> R.string.logs_empty
+                filteredLogs.isEmpty() -> R.string.logs_filtered
+                else -> null
+            }
+            if (statusLabel != null) {
+                Column(
+                    Modifier.align(Alignment.Center).padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (state.status == LogStatus.LOADING) CircularProgressIndicator(color = AppColors.terminalText)
+                    Text(
+                        stringResource(statusLabel),
+                        color = AppColors.terminalText,
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    if (state.status == LogStatus.FAILED) {
+                        FilledTonalButton(onClick = LogManager::retry) {
+                            Text(stringResource(R.string.logs_retry))
+                        }
+                    }
+                }
+            } else LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize().padding(16.dp),
                 contentPadding = PaddingValues(bottom = 12.dp)

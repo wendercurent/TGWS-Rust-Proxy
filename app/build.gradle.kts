@@ -15,16 +15,20 @@ val supportUrl = branding.getProperty("SUPPORT_URL").trim()
 val productionId = branding.getProperty("APPLICATION_ID").trim()
 val production = providers.gradleProperty("tgwsProduction").map(String::toBoolean).getOrElse(false)
 val releasePreview = providers.gradleProperty("tgwsReleasePreview").map(String::toBoolean).getOrElse(false)
-val versionNameDefault = "1.2.0"
-val versionCodeDefault = 1252
+val coreTest = providers.gradleProperty("tgwsCoreTest").map(String::toBoolean).getOrElse(false)
+val versionNameDefault = "1.3.0"
+val versionCodeDefault = 1254
 val releaseVersionCode = providers.gradleProperty("tgwsReleaseVersionCode")
     .map(String::toInt).getOrElse(versionCodeDefault)
 val releaseVersionName = providers.gradleProperty("tgwsReleaseVersionName").getOrElse(versionNameDefault)
 val playAbiVersionCodes = providers.gradleProperty("tgwsPlayAbiVersionCodes")
     .map(String::toBoolean).getOrElse(false)
 val developmentId = "com.amurcanov.tgwsproxy"
+val tgwsNativeDir = file(providers.gradleProperty("tgwsNativeLibsDir")
+    .getOrElse(rootProject.layout.buildDirectory.dir("generated/tgwsNative").get().asFile.absolutePath))
 
 require(!production || !releasePreview) { "Choose either production or unsigned release preview" }
+require(!coreTest || (!production && !releasePreview)) { "tgwsCoreTest requires a debug build" }
 
 if (production) {
     require(releaseVersionCode in 1..2_100_000_000) {
@@ -58,11 +62,13 @@ android {
         versionCode = if (production) releaseVersionCode else versionCodeDefault
         versionName = if (production) releaseVersionName else versionNameDefault
         resValue("string", "app_name", displayName)
+        buildConfigField("int", "DEFAULT_PROXY_PORT", if (coreTest) "21443" else "1443")
         buildConfigField("String", "OWNER_GITHUB_LOGIN", buildStringLiteral(if (production) ownerLogin else ""))
         buildConfigField("String", "RELEASE_REPO", buildStringLiteral(releaseRepo))
         buildConfigField("String", "SUPPORT_URL", buildStringLiteral(if (production) supportUrl else ""))
 
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        testInstrumentationRunner = if (coreTest) "com.amurcanov.tgwsproxy.device.ProfileScreenCheck"
+            else "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -141,7 +147,8 @@ android {
     buildTypes {
         getByName("debug") {
             // Side-by-side with the installed release app. Do not replace it.
-            applicationIdSuffix = ".rustdev"
+            applicationIdSuffix = if (coreTest) ".coretest" else ".rustdev"
+            if (coreTest) resValue("string", "app_name", "$displayName Core Test")
         }
         getByName("release") {
             if (releasePreview) {
@@ -184,9 +191,23 @@ android {
         }
     }
     sourceSets {
+        // The calls feature ships in release and Core Test. Its instrumentation and
+        // in-memory fixtures are separate source sets and are never inputs to an APK.
+        if (coreTest || production || releasePreview) {
+            getByName(if (coreTest) "debug" else "release") {
+                java.directories += "src/coreTest/java"
+                kotlin.directories += "src/coreTest/kotlin"
+                res.directories += "src/coreTest/res"
+                assets.directories += "src/coreTest/assets"
+                manifest.srcFile("src/coreTest/AndroidManifest.xml")
+            }
+            getByName(if (coreTest) "testDebug" else "testRelease").java.directories += "src/coreTestTest/java"
+            if (coreTest) getByName("androidTest").kotlin.directories += "src/coreTestDevice/kotlin"
+        } else {
+            getByName("main").kotlin.directories += "src/standard/kotlin"
+        }
         getByName("main") {
-            jniLibs.setSrcDirs(listOf(providers.gradleProperty("tgwsNativeLibsDir")
-                .getOrElse(rootProject.layout.buildDirectory.dir("generated/tgwsNative").get().asFile.absolutePath)))
+            jniLibs.setSrcDirs(listOf(tgwsNativeDir))
         }
     }
 }
@@ -194,6 +215,26 @@ android {
 androidComponents {
     beforeVariants { variant ->
         variant.enable = if (production || releasePreview) variant.buildType == "release" else variant.buildType == "debug"
+    }
+    onVariants { variant ->
+        val arch = variant.productFlavors.single { it.first == "arch" }.second
+        val libraries = android.productFlavors.getByName(arch).ndk.abiFilters.map { abi ->
+            tgwsNativeDir.resolve("$abi/libtgwsproxy.so")
+        }
+        val variantName = variant.name.replaceFirstChar { it.uppercase() }
+        val verifyNative = tasks.register("verify${variantName}ProxyLibraries") {
+            inputs.files(libraries)
+            doLast {
+                for (library in libraries) {
+                    check(library.isFile && library.length() > 0) {
+                        "Missing proxy library: $library. Build and stage the Rust core before packaging."
+                    }
+                }
+            }
+        }
+        tasks.matching { it.name == "merge${variantName}JniLibFolders" }.configureEach {
+            dependsOn(verifyNative)
+        }
     }
 }
 
