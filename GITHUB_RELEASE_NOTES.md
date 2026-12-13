@@ -1,78 +1,53 @@
-# TGWS Rust Proxy v1.0.0 — Android
+# TGWS Rust Proxy 1.3.0
 
-Локальное Android-приложение для Telegram. Оно поднимает на телефоне MTProto-прокси, а сетевой движок на Rust передаёт трафик через WebSocket.
+В этой версии появились звонки Telegram через личные TURN-профили и автоматический выбор маршрутов для основного прокси. Привычный круг запуска остался на месте.
 
-## О приложении
+**Обновление с 1.2.0.** Скачайте APK и установите поверх приложения. Если не знаете архитектуру телефона, выберите **[Universal](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.0/proxy-universal-release.apk)**. Все три файла подписаны тем же сертификатом, что и 1.2.0. При обновлении штатной версии удалять приложение или очищать данные не нужно. У Core Test отдельное хранилище, его профили не переносятся между пакетами автоматически.
 
-TGWS Rust Proxy работает на самом устройстве. Telegram подключается к локальному адресу `127.0.0.1:1443`. Дальше приложение открывает защищённое WebSocket-соединение напрямую к дата-центру Telegram или, если прямой маршрут не отвечает, через Cloudflare.
+### Что изменилось
 
-## Возможности
+- **Звонки Telegram.** На Android 8+ можно добавить rstream, ExpressTURN или импортировать совместимые данные TURN. Действующий профиль и выбор на следующее подключение показаны отдельно. [Инструкция по настройке](https://github.com/wendercurent/TGWS-Rust-Proxy/blob/v1.3.0/docs/personal-calls.ru.md).
+- **Маршруты.** «Автоматически» предпочитает проверенный TLS. Если связь ухудшается, возможен резерв без внешнего TLS, включая WS/80 и обычный TCP. Шифрование MTProto сохраняется. В «Только TLS» эти маршруты исключены. Ручные параметры доступны отдельно.
+- **Медиа.** Учитываются ответы протокола, повторные задержки и зависшие передачи. Для совместимых медиа-соединений добавлена проверка HTTP/2 перед передачей данных. Доступность зависит от сети.
+- **Интерфейс.** Экран звонков открывается с выбранной темой. Меню профиля и поля ввода получили скругления. В разделе «Информация» обновлена карточка следующего релиза.
+- **Автозапуск и журнал.** Основной прокси может запускаться после перезагрузки и первой разблокировки. Звонки включаются отдельно. В режиме разработчика доступны живые события подключения.
 
-- Включение и выключение прокси с главного экрана.
-- Передача настройки в Telegram кнопкой «Применить в Telegram».
-- Фоновая служба с уведомлением. Служба остаётся работать после сворачивания приложения.
-- Сохранение локального порта после краткого отключения и возврата Wi-Fi.
-- Понятные статусы: «Не подключено», «Подключение…», «Подключено», «Восстановление соединения…», «Нет доступа к сети», «Не удалось подключиться».
-- Автоматический выбор маршрута по ответам в текущей сети и сохранение ручного порядка.
-- Защищённое соединение на порту 443 с проверкой сертификата и имени сервера.
-- Режим разработчика с журналом и копированием отчёта. Секреты, токены, ссылки прокси и IP-адреса в отчёте скрываются.
-- Русский и английский интерфейс, светлая и тёмная тема.
+### Перед первым звонком
 
-Режим Cloudflare через порт 80 сам не включается. Он доступен только после явного согласия и только в мобильной сети.
+Нужны официальный Telegram и личный TURN-профиль. Android попросит разрешение VPN. Если уже работает другой VPN, он может быть заменён. Маршрут ограничен одним клиентом Telegram и выбранными диапазонами IPv4. Через TURN проходят подходящие UDP-пакеты, возможен служебный расход. Счётчик основного прокси и квота провайдера учитываются отдельно.
 
-## Скачать
+### Что проверено
 
-| Файл | Кому подходит |
+Подтверждены установка ARM64 поверх подписанной 1.2.0 на Android 13 и работа звонков по Wi-Fi на тестовой сборке с тем же ядром. В мобильной сети подтверждено подключение к серверу. Двусторонний звук на мобильной сети в этом прогоне не проверялся. На контрольном Wi-Fi для DC203 сработал WS/80. Для внешнего H2 до ответа протокола дойти не удалось. ARM32 и запуск на физическом устройстве с размером страницы 16 КиБ отдельно не проверялись.
+
+### English
+
+TGWS 1.3.0 adds optional Telegram calls with personal TURN profiles, TLS-first automatic routing, a TLS-only mode, a refreshed calls screen, a live event log and improved startup after reboot. Automatic mode may fall back to WS/80 or regular TCP without outer TLS. MTProto encryption remains enabled. The proxy requires Android 5.0 or later. Calls require Android 8.0 or later. Install over 1.2.0 to retain your settings. Choose Universal if unsure.
+
+### APK
+
+| Файл | Архитектура |
 | --- | --- |
-| [proxy-universal-release.apk](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.0.0/proxy-universal-release.apk) | Большинству пользователей |
-| [proxy-arm64-v8a-release.apk](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.0.0/proxy-arm64-v8a-release.apk) | Современным 64-битным ARM-телефонам |
-| [proxy-armeabi-v7a-release.apk](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.0.0/proxy-armeabi-v7a-release.apk) | Старым 32-битным ARM-телефонам |
-| [SHA256SUMS.txt](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.0.0/SHA256SUMS.txt) | Проверка скачанных файлов |
+| `proxy-universal-release.apk` | ARM64 и ARM32 |
+| `proxy-arm64-v8a-release.apk` | arm64-v8a |
+| `proxy-armeabi-v7a-release.apk` | armeabi-v7a |
 
-## Как установить
+Пакет `dev.wendercurent.tgws` · Android 5.0+ · Сборка 1254
 
-1. Скачайте один APK. Если не знаете модель телефона, берите Universal.
-2. Откройте скачанный файл и подтвердите установку. Если Android спросит разрешение на установку из браузера или файлового менеджера, разрешите его для этого источника.
-3. Откройте приложение TGWS Rust.
-4. Нажмите кнопку на главном экране и дождитесь статуса «Подключено».
-5. Нажмите «Применить в Telegram» и подтвердите подключение в Telegram.
-6. Для выключения нажмите кнопку прокси ещё раз.
+versionCode: 1254
 
-## Что нового в v1.0.0
+SHA-256 сертификата подписи
 
-Это первая публичная сборка форка.
+```
+45696cd175178d3c16856b36621ddad9fd0e3a6c6b2b59435e2d4ea022811259
+```
 
-- Локальный MTProto-прокси на Rust и экран управления на Jetpack Compose.
-- Три подписанные сборки: Universal, ARM64 и ARM32. Минимальная версия Android — 5.0.
-- Проверка TLS на порту 443 и запасной маршрут через Cloudflare.
-- Фоновая служба, уведомление и простые статусы соединения.
-- Режим разработчика и очистка чувствительных данных в отчёте.
-- Нативная библиотека ARM64 выровнена по страницам 16 КБ.
+Контрольные суммы APK также доступны в файле `SHA256SUMS.txt`.
 
-## Совместимость
+```
+a97179472f04fe1d3c4531d6add57c3accfefe38ea0bb2a39b306ae76a6fc54a  proxy-arm64-v8a-release.apk
+d4e9ff7cac3eee329b363f776a4830c71fc298466091badb9bdbed898a0c74e6  proxy-armeabi-v7a-release.apk
+c695610c06de6ace82b82faecdfee80a09d23928fd427d6c2f1020603cb9aff4  proxy-universal-release.apk
+```
 
-Android 5.0 и новее. Поддерживаются архитектуры ARM64 и ARM32. Номер версии приложения — 1.0.0, номер сборки — 1250. Пакет: `dev.wendercurent.tgws`.
-
-## Безопасность
-
-Все три APK подписаны одним ключом выпуска. Проверить файл можно по SHA-256 из `SHA256SUMS.txt`. Отпечаток сертификата SHA-256: `45696cd175178d3c16856b36621ddad9fd0e3a6c6b2b59435e2d4ea022811259`.
-
-Подпись показывает, что файл собран владельцем этого репозитория. Она не делает соединение или устройство абсолютно защищёнными. Секрет прокси и ссылку `t.me/proxy` не нужно отправлять посторонним.
-
-## Известные ограничения
-
-- ARM64-сборка проверена на физическом смартфоне с Android 13: установка, запуск, включение и выключение прокси, фоновая служба и восстановление после краткого отключения Wi-Fi.
-- ARM32-сборка на физическом 32-битном устройстве не проверялась.
-- Universal-сборка отдельно на 32-битном устройстве не проверялась.
-- Живой обмен сообщениями и загрузка медиа через пакет `dev.wendercurent.tgws` пока не подтверждены.
-- Поддержка звонков Telegram не заявляется.
-
-## English
-
-TGWS Rust Proxy is an Android app that runs a local Telegram MTProto proxy. The network engine is written in Rust and uses a WebSocket transport, either directly to a Telegram datacenter over verified TLS on port 443 or through Cloudflare when the direct route does not answer.
-
-Download Universal unless you specifically need the ARM64-only or ARM32-only package. Android 5.0 or newer is required. The ARM64 package was tested on a physical Android 13 phone. The ARM32 package was not tested on a physical 32-bit device, live Telegram messaging through this production package is not yet confirmed, and Telegram calls are not claimed.
-
-## Авторы
-
-Оригинальный прокси — [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy), уведомление MIT сохранено. Android-приложение и Rust-код, от которых начат форк, — [amurcanov/tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android). Этот репозиторий распространяется под GPL-3.0.
+[Изменения с 1.2.0](https://github.com/wendercurent/TGWS-Rust-Proxy/compare/v1.2.0...v1.3.0) · [Сообщить о проблеме](https://github.com/wendercurent/TGWS-Rust-Proxy/issues)
