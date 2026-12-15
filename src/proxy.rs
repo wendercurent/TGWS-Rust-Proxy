@@ -741,7 +741,7 @@ pub fn is_http_transport(data: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct WsBridgeSummary {
+struct BridgeSummary {
     close_reason: &'static str,
     bytes_up: u64,
     bytes_down: u64,
@@ -754,7 +754,7 @@ struct WsBridgeSummary {
 }
 
 #[cfg(test)]
-impl WsBridgeSummary {
+impl BridgeSummary {
     fn succeeded(&self) -> bool {
         self.bytes_up > 0 && self.bytes_down >= 32
     }
@@ -883,7 +883,7 @@ async fn bridge_ws_detailed<R, W>(
     cancel_token: CancellationToken,
     probe_timeout: Option<Duration>,
     mut observe: impl FnMut(Evidence),
-) -> WsBridgeSummary
+) -> BridgeSummary
 where
     R: AsyncReadExt + Unpin + Send + 'static,
     W: AsyncWriteExt + Unpin + Send + 'static,
@@ -1020,13 +1020,8 @@ where
                     trace::ReplyClass::TransportError(code) if !transport_error => {
                         transport_error = true;
                         transport_error_code = Some(code);
-                        trace::event(
-                            "transport_error",
-                            format_args!("code={code} after_payload={framed}"),
-                        );
-                        if !framed {
-                            observe(Evidence::TransportError(code));
-                        }
+                        trace::transport_error(code, framed);
+                        observe(Evidence::TransportError(code));
                     }
                     trace::ReplyClass::FramedPayload => {
                         framed = true;
@@ -1187,7 +1182,7 @@ where
     );
     // A competing write may have been cancelled after sending part of a
     // frame. Drop the stream rather than appending a Close to partial bytes.
-    WsBridgeSummary {
+    BridgeSummary {
         close_reason,
         bytes_up: up_bytes as u64,
         bytes_down: down_bytes as u64,
@@ -1271,10 +1266,15 @@ async fn bridge_tcp_observed<CR, CW>(
     cancel_token: CancellationToken,
     first_response_timeout: Option<Duration>,
     mut observe: impl FnMut(Evidence),
-) where
+) -> BridgeSummary
+where
     CR: AsyncReadExt + Unpin + Send + 'static,
     CW: AsyncWriteExt + Unpin + Send + 'static,
 {
+    let started = Instant::now();
+    let mut transport_error_code = None;
+    let mut first_response_ms = None;
+    let mut last_down_at = None;
     let (mut r_read, mut r_write) = remote.split();
     let clock = FirstReplyClock::default();
     let up_bytes = std::sync::atomic::AtomicUsize::new(0);
@@ -1380,18 +1380,13 @@ async fn bridge_tcp_observed<CR, CW>(
             STATS
                 .bytes_upstream_received
                 .fetch_add(n as i64, Ordering::Relaxed);
-            let mut new_transport_error = None;
             let mut complete = false;
             reply.observe(chunk, |class| match class {
                 trace::ReplyClass::TransportError(code) if !transport_error => {
                     transport_error = true;
-                    trace::event(
-                        "transport_error",
-                        format_args!("code={code} after_payload={framed}"),
-                    );
-                    if !framed {
-                        new_transport_error = Some(code);
-                    }
+                    trace::transport_error(code, framed);
+                    transport_error_code = Some(code);
+                    observe(Evidence::TransportError(code));
                 }
                 trace::ReplyClass::FramedPayload => {
                     framed = true;
@@ -1407,9 +1402,6 @@ async fn bridge_tcp_observed<CR, CW>(
                 }
                 _ => {}
             });
-            if let Some(code) = new_transport_error {
-                observe(Evidence::TransportError(code));
-            }
             clt_enc.xor(chunk);
             let before_write = Instant::now();
             let latency = if !reported_response {
@@ -1442,6 +1434,7 @@ async fn bridge_tcp_observed<CR, CW>(
             }
             STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
             delivered += n;
+            last_down_at = Some(Instant::now());
             if transport_error {
                 let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, c_write.shutdown()).await;
                 return Err(TcpClose::TransportError);
@@ -1455,6 +1448,7 @@ async fn bridge_tcp_observed<CR, CW>(
                 && delivered >= 32
             {
                 reported_response = true;
+                first_response_ms = Some(started.elapsed().as_millis() as u64);
                 if let Some(ms) = latency {
                     observe(Evidence::ReplyLatency(ms));
                 }
@@ -1526,6 +1520,17 @@ async fn bridge_tcp_observed<CR, CW>(
             up_bytes.load(Ordering::Relaxed)
         ),
     );
+    BridgeSummary {
+        close_reason: ended,
+        bytes_up: up_bytes.load(Ordering::Relaxed) as u64,
+        bytes_down: delivered as u64,
+        first_response_ms,
+        last_down_age_ms: last_down_at.map(|t| t.elapsed().as_millis() as u64),
+        duration_ms: started.elapsed().as_millis() as u64,
+        has_response: reported_response,
+        sustained: reported_sustained,
+        transport_error_code,
+    }
 }
 
 pub async fn bridge_tcp_stream(
@@ -3084,8 +3089,11 @@ async fn serve_core<R, W>(
             // If a pooled idle socket fails on `relay_init` before any client payload leaves,
             // transparently redial one fresh DirectWss connection (with a fresh relay_init)
             // without dropping the Telegram client or falsely penalizing DirectWss.
-            match upstream {
-                Upstream::WebSocket { mut ws, from_pool } => {
+            let (summary, transport, secure) = match upstream {
+                Upstream::WebSocket {
+                    mut ws,
+                    mut from_pool,
+                } => {
                     if (!ws.secure && route_mode() == RouteMode::TlsOnly)
                         || ws.network != scope.epoch
                         || scope.epoch != trace::network()
@@ -3151,6 +3159,7 @@ async fn serve_core<R, W>(
                                         return;
                                     }
                                     ws = fresh;
+                                    from_pool = false;
                                     relay_init_bytes = fresh_init;
                                     tg_encryptor = fresh_enc;
                                     tg_decryptor = fresh_dec;
@@ -3223,6 +3232,7 @@ async fn serve_core<R, W>(
                     );
                     trace::mark_verified();
                     let ws_secure = ws.secure;
+                    trace::set_channel(dc, is_media, ws_secure, from_pool);
                     trace::event(
                         "relay_init_sent",
                         format_args!(
@@ -3230,7 +3240,7 @@ async fn serve_core<R, W>(
                             candidate.kind
                         ),
                     );
-                    trace::event("route_pinned", format_args!("kind={:?} secure={ws_secure} port={} host={} dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={} busy={} family_budget={}",
+                    trace::event("route_pinned", format_args!("kind={:?} secure={ws_secure} pooled={from_pool} port={} host={} dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={} busy={} family_budget={}",
                         candidate.kind, upstream_ws_port(ws_secure), trace::allowlisted_host(&candidate.host), dial_attempts + 1, tls_ws_failures, route_cooling + family_cooling, busy_count, family_budget));
                     let splitter = if candidate.kind == Route::WorkerWss {
                         None
@@ -3301,53 +3311,15 @@ async fn serve_core<R, W>(
                         },
                     )
                     .await;
-                    if let Some((sid, started_ms, _)) = media_sid {
-                        let transport = match (candidate.kind, ws_secure) {
-                            (Route::DirectWss, _) => "DirectWss",
-                            (Route::CfWss, true) => "CfWss443",
-                            (Route::CfWss, false) => "CfWs80",
-                            (Route::WorkerWss, true) => "WorkerWss443",
-                            (Route::WorkerWss, false) => "WorkerWs80",
-                            (Route::Tcp, _) => "TcpFallback",
-                        };
-                        trace::record_media_session(trace::MediaSessionRecord {
-                            session_id: sid,
-                            started_unix_ms: started_ms,
-                            ended_unix_ms: trace::now_unix_ms(),
-                            epoch: scope.epoch,
-                            dc,
-                            signed_dc,
-                            is_test_dc,
-                            transport,
-                            secure: ws_secure,
-                            endpoint: candidate.host.clone(),
-                            phase: trace::classify_media_phase(
-                                true,
-                                summary.close_reason,
-                                summary.has_response,
-                                summary.sustained,
-                                summary.bytes_down,
-                                dns_failures,
-                                tls_ws_failures,
-                                route_cooling + family_cooling,
-                                0,
-                            ),
-                            close_reason: summary.close_reason,
-                            bytes_up: summary.bytes_up,
-                            bytes_down: summary.bytes_down,
-                            first_response_ms: summary.first_response_ms,
-                            last_down_age_ms: summary.last_down_age_ms,
-                            duration_ms: summary.duration_ms,
-                            has_mtproto_response: summary.has_response,
-                            sustained: summary.sustained,
-                            transport_error_code: summary.transport_error_code,
-                            attempts: dial_attempts + 1,
-                            dns_failures,
-                            tls_ws_failures,
-                            cooling_skips: route_cooling + family_cooling,
-                            reconnect_count: 0,
-                        });
-                    }
+                    let transport = match (candidate.kind, ws_secure) {
+                        (Route::DirectWss, _) => "DirectWss",
+                        (Route::CfWss, true) => "CfWss443",
+                        (Route::CfWss, false) => "CfWs80",
+                        (Route::WorkerWss, true) => "WorkerWss443",
+                        (Route::WorkerWss, false) => "WorkerWs80",
+                        (Route::Tcp, _) => "TcpFallback",
+                    };
+                    (summary, transport, ws_secure)
                 }
                 Upstream::Tcp(mut remote) => {
                     if scope.epoch != trace::network() {
@@ -3376,10 +3348,11 @@ async fn serve_core<R, W>(
                         "relay_init_sent",
                         format_args!("route=Tcp secure=false dc={dc} media={is_media}"),
                     );
-                    trace::event("route_pinned", format_args!("kind=Tcp secure=false port=443 dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={}",
+                    trace::set_channel(dc, is_media, false, false);
+                    trace::event("route_pinned", format_args!("kind=Tcp secure=false pooled=false port=443 dc={dc} media={is_media} test={is_test_dc} attempts={} tls_fail={} cooling={}",
                         dial_attempts + 1, tls_ws_failures, route_cooling + family_cooling));
                     let client_reader = PrependReader::new(pending_client, conn_read);
-                    bridge_tcp_observed(
+                    let summary = bridge_tcp_observed(
                         client_reader,
                         conn_write,
                         remote,
@@ -3404,7 +3377,47 @@ async fn serve_core<R, W>(
                         },
                     )
                     .await;
+                    (summary, "TcpFallback", false)
                 }
+            };
+            if let Some((sid, started_ms, _)) = media_sid {
+                trace::record_media_session(trace::MediaSessionRecord {
+                    session_id: sid,
+                    started_unix_ms: started_ms,
+                    ended_unix_ms: trace::now_unix_ms(),
+                    epoch: scope.epoch,
+                    dc,
+                    signed_dc,
+                    is_test_dc,
+                    transport,
+                    secure,
+                    endpoint: candidate.host.clone(),
+                    phase: trace::classify_media_phase(
+                        true,
+                        summary.close_reason,
+                        summary.has_response,
+                        summary.sustained,
+                        summary.bytes_down,
+                        dns_failures,
+                        tls_ws_failures,
+                        route_cooling + family_cooling,
+                        0,
+                    ),
+                    close_reason: summary.close_reason,
+                    bytes_up: summary.bytes_up,
+                    bytes_down: summary.bytes_down,
+                    first_response_ms: summary.first_response_ms,
+                    last_down_age_ms: summary.last_down_age_ms,
+                    duration_ms: summary.duration_ms,
+                    has_mtproto_response: summary.has_response,
+                    sustained: summary.sustained,
+                    transport_error_code: summary.transport_error_code,
+                    attempts: dial_attempts + 1,
+                    dns_failures,
+                    tls_ws_failures,
+                    cooling_skips: route_cooling + family_cooling,
+                    reconnect_count: 0,
+                });
             }
             return;
         }
@@ -5256,7 +5269,9 @@ pub(crate) mod route_policy_tests {
             assert_eq!(received, reply);
             client.shutdown().await
         };
-        let ((), transfer) = tokio::join!(relay, exchange);
+        let (summary, transfer) = tokio::join!(relay, exchange);
+        assert_eq!(summary.bytes_down, 40);
+        assert!(summary.has_response);
         assert!(
             transfer.is_ok(),
             "upload reply lost: {transfer:?}, evidence={events:?}"
@@ -7035,6 +7050,112 @@ pub(crate) mod route_policy_tests {
                     && !events.contains(&Evidence::Sustained),
                 "case {case_name} must NEVER emit ProtocolResponse/Sustained (would falsely pin BALANCER): {events:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn hotfix_transport_errors_reach_client_and_health_once() {
+        for ws_mode in [false, true] {
+            for late in [false, true] {
+                for code in [-444i32, -403, -429, -404] {
+                    let (mut client, proxy) = tokio::io::duplex(512);
+                    let (read, write) = tokio::io::split(proxy);
+                    let cipher = || new_aes_ctr(&[0; 32], &[0; 16]);
+                    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                    let (remote, accepted) = tokio::join!(
+                        TcpStream::connect(listener.local_addr().unwrap()),
+                        listener.accept()
+                    );
+                    let (ws, ws_peer) = crate::ws::tests::loopback_ws().await;
+                    let mut peer = if ws_mode {
+                        ws_peer
+                    } else {
+                        accepted.unwrap().0
+                    };
+                    let mut events = Vec::new();
+                    let relay = trace::SESSION.scope(trace::Session::new(8, 41), async {
+                        trace::set_protocol(PROTO_PADDED_INTERMEDIATE_INT);
+                        let mut record = |ev| events.push(ev);
+                        if ws_mode {
+                            let summary = bridge_ws_detailed(
+                                read,
+                                write,
+                                ws,
+                                "test".into(),
+                                2,
+                                false,
+                                None,
+                                cipher(),
+                                cipher(),
+                                cipher(),
+                                cipher(),
+                                CancellationToken::new(),
+                                None,
+                                &mut record,
+                            )
+                            .await;
+                            assert_eq!(summary.transport_error_code, Some(code));
+                        } else {
+                            let summary = bridge_tcp_observed(
+                                read,
+                                write,
+                                remote.unwrap(),
+                                cipher(),
+                                cipher(),
+                                cipher(),
+                                cipher(),
+                                CancellationToken::new(),
+                                None,
+                                &mut record,
+                            )
+                            .await;
+                            assert_eq!(summary.transport_error_code, Some(code));
+                            assert_eq!(summary.has_response, late);
+                        }
+                    });
+                    let exercise = async {
+                        client.write_all(&[0x11; 16]).await.unwrap();
+                        let mut req = vec![0; if ws_mode { 22 } else { 16 }];
+                        peer.read_exact(&mut req).await.unwrap();
+                        let mut enc = cipher();
+                        let mut frames = Vec::new();
+                        if late {
+                            let mut valid = vec![0x55; 100];
+                            valid[..4].copy_from_slice(&96u32.to_le_bytes());
+                            frames.push(valid);
+                        }
+                        let mut err = vec![0x22; 16];
+                        err[..4].copy_from_slice(&12u32.to_le_bytes());
+                        err[4..8].copy_from_slice(&code.to_le_bytes());
+                        frames.push(err);
+                        for mut data in frames {
+                            enc.xor(&mut data);
+                            let wire = if ws_mode {
+                                build_frame(OP_BINARY, &data, false)
+                            } else {
+                                data.clone()
+                            };
+                            peer.write_all(&wire).await.unwrap();
+                            let mut echo = vec![0; data.len()];
+                            client.read_exact(&mut echo).await.unwrap();
+                            assert_eq!(echo, data);
+                        }
+                        assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+                    };
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        tokio::join!(relay, exercise)
+                    })
+                    .await
+                    .unwrap();
+                    events.retain(|e| !matches!(e, Evidence::ReplyLatency(_)));
+                    let mut expected = Vec::new();
+                    if late {
+                        expected.push(Evidence::ProtocolResponse);
+                    }
+                    expected.push(Evidence::TransportError(code));
+                    assert_eq!(events, expected, "ws={ws_mode} late={late}");
+                }
+            }
         }
     }
 

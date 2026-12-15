@@ -1509,11 +1509,19 @@ impl Manager {
         }
         let previous_state = state.state(now);
         let mut removed_hint = false;
-        if evidence == Evidence::InvalidEnvelope {
+        // A Telegram proxy rejection invalidates the positive selection evidence,
+        // even following a framed reply. Keep the ordinary failure threshold for
+        // -444 and keep the independent -404 key refresh policy below.
+        if matches!(
+            evidence,
+            Evidence::InvalidEnvelope | Evidence::TransportError(-444)
+        ) {
             state.response = false;
             state.last_protocol_response_at = None;
             state.sustained = 0;
-            state.probation = true;
+            if evidence == Evidence::InvalidEnvelope {
+                state.probation = true;
+            }
             if self
                 .preferred
                 .get(&scope)
@@ -1618,7 +1626,7 @@ impl Manager {
             crate::trace::event(
                 "route_health",
                 format_args!(
-                    "kind={:?} host={} state={new_state:?} evidence={evidence:?}",
+                    "kind={:?} host={} previous={previous_state:?} state={new_state:?} evidence={evidence:?}",
                     candidate.kind,
                     crate::trace::allowlisted_host(&candidate.host)
                 ),
@@ -2899,6 +2907,27 @@ mod tests {
         assert_eq!(diag["exhausted"][0]["dc"], 1);
         assert_eq!(diag["exhausted"][0]["reason"], "family_cooling");
         assert_eq!(diag["exhausted"][0]["attempts"], 0);
+    }
+
+    #[test]
+    fn hotfix_444_revokes_only_matching_preference_and_allows_recovery() {
+        let now = Instant::now();
+        let main = key(9, false, false);
+        let media = key(9, true, false);
+        let a = route(Route::CfWss, "kws2.example.org");
+        let mut routes = manager();
+        for scope in [main, media] {
+            routes.start(scope, &a, now).unwrap();
+            routes.record(scope, &a, Evidence::ProtocolResponse, None, now);
+            routes.record(scope, &a, Evidence::Sustained, None, now);
+        }
+        routes.record(main, &a, Evidence::TransportError(-444), None, now);
+        assert!(!routes.preferred.contains_key(&main));
+        assert!(routes.preferred.contains_key(&media));
+        assert!(!routes.health[&(main, a.clone())].response);
+        assert!(routes.health[&(main, a.clone())].cooldown.is_none());
+        routes.record(main, &a, Evidence::ProtocolResponse, None, now);
+        assert!(routes.preferred.contains_key(&main));
     }
 
     #[test]

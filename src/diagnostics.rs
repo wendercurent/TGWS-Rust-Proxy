@@ -56,6 +56,7 @@ fn summarize(message: &str) -> Option<String> {
         "network_changed"
         | "mtproto_init"
         | "route_mode"
+        | "route_health"
         | "route_preferred"
         | "candidate_plan"
         | "candidate_failed"
@@ -101,6 +102,11 @@ fn summarize(message: &str) -> Option<String> {
             | "dns_fail" | "tls_ws_fail" | "cooling" | "family_budget" => {
                 value.len() <= 10 && value.parse::<i64>().is_ok()
             }
+            "previous" | "state" => matches!(
+                value,
+                "Unknown" | "Probing" | "Healthy" | "Degraded" | "Cooldown" | "Unavailable"
+            ),
+            "pooled" | "after_payload" => matches!(value, "true" | "false"),
             "media" => matches!(value, "true" | "false" | "0" | "1"),
             "secure" | "verified" | "test" | "automatic" | "handover" | "resp" | "sustained" => {
                 matches!(value, "true" | "false")
@@ -226,6 +232,34 @@ fn summarize(message: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotfix_error_context_is_bounded_and_redacted() {
+        let line = summarize(
+            "[run=test ordinal=21 epoch=7 network=2] stage=transport_error route=Some(CfWss) \
+             code=-444 after_payload=true dc=2 media=false secure=true pooled=false host=private token=private",
+        )
+        .unwrap();
+        for field in [
+            "ordinal=21",
+            "epoch=7",
+            "network=2",
+            "route=CfWss",
+            "code=-444",
+            "after_payload=true",
+            "dc=2",
+            "media=false",
+            "secure=true",
+            "pooled=false",
+        ] {
+            assert!(line.contains(field), "{field}");
+        }
+        assert!(!line.contains("private"));
+        assert!(line.len() <= 240);
+        let change =
+            summarize("stage=route_health previous=Healthy state=Cooldown host=private").unwrap();
+        assert_eq!(change, "stage=route_health previous=Healthy state=Cooldown");
+    }
 
     #[test]
     fn bounded_opt_in_feed_preserves_route_and_timing_without_identity_or_secrets() {

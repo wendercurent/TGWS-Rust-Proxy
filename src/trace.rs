@@ -159,6 +159,7 @@ pub(crate) struct Session {
     opened: Instant,
     network: u64,
     route: Cell<Option<Route>>,
+    channel: Cell<Option<(i32, bool, bool, bool)>>,
     attempt: Cell<u32>,
     proto: Cell<u32>,
 }
@@ -175,6 +176,7 @@ impl Session {
             opened: Instant::now(),
             network: network(),
             route: Cell::new(None),
+            channel: Cell::new(None),
             attempt: Cell::new(0),
             proto: Cell::new(0),
         }
@@ -236,6 +238,31 @@ pub(crate) fn set_route(route: Route) {
     let _ = SESSION.try_with(|s| s.route.set(Some(route)));
 }
 
+pub(crate) fn set_channel(dc: i32, media: bool, secure: bool, pooled: bool) {
+    let _ = SESSION.try_with(|s| s.channel.set(Some((dc, media, secure, pooled))));
+}
+
+pub(crate) fn transport_error(code: i32, after_payload: bool) {
+    let _ = SESSION.try_with(|s| {
+        if let Some((dc, media, secure, pooled)) = s.channel.get() {
+            s.log(
+                false,
+                "transport_error",
+                format_args!(
+                    "code={code} after_payload={after_payload} dc={dc} media={media} \
+                     secure={secure} pooled={pooled}"
+                ),
+            );
+        } else {
+            s.log(
+                false,
+                "transport_error",
+                format_args!("code={code} after_payload={after_payload}"),
+            );
+        }
+    });
+}
+
 pub(crate) fn set_protocol(proto: u32) {
     let _ = SESSION.try_with(|s| s.proto.set(proto));
 }
@@ -292,6 +319,9 @@ pub(crate) enum ReplyClass {
 // The observer never allocates or buffers an MTProto message. Beyond this
 // conservative bound it stops classifying and leaves relay bytes untouched.
 const MAX_OBSERVED_PAYLOAD: usize = 16 * 1024 * 1024;
+// Android ConnectionsManager::onConnectionDataReceived reads a control
+// word for records up to 24 + 32 bytes. Never inspect a larger body.
+const SHORT_RECORD_MAX: usize = 56;
 const PADDED_CONTROL_MAX: usize = 19;
 
 struct RecordBody {
@@ -343,7 +373,7 @@ impl ReplyObserver {
             if let Some(body) = &mut self.body {
                 let consumed = body.remaining.min(input.len());
                 let offset = body.len - body.remaining;
-                if body.len <= PADDED_CONTROL_MAX && offset < body.control_prefix.len() {
+                if body.len <= SHORT_RECORD_MAX && offset < body.control_prefix.len() {
                     let copy = consumed.min(body.control_prefix.len() - offset);
                     body.control_prefix[offset..offset + copy].copy_from_slice(&input[..copy]);
                 }
@@ -389,9 +419,7 @@ impl ReplyObserver {
             }
             self.header_used = 0;
             let word = u32::from_le_bytes(self.header);
-            if (abridged && self.header[0] >= 0x80)
-                || (self.proto == PROTO_INTERMEDIATE_INT && word & 0x8000_0000 != 0)
-            {
+            if (abridged && self.header[0] >= 0x80) || (!abridged && word & 0x8000_0000 != 0) {
                 self.report(ReplyClass::QuickAck, &mut visit);
                 continue;
             }
@@ -420,6 +448,12 @@ impl ReplyObserver {
     }
 
     fn classify_body(&self, body: RecordBody) -> ReplyClass {
+        // Match Telegram Android even when the error has nonstandard padding.
+        if body.len <= SHORT_RECORD_MAX {
+            if let code @ (-404 | -403 | -429 | -444) = i32::from_le_bytes(body.control_prefix) {
+                return ReplyClass::TransportError(code);
+            }
+        }
         let control_max = if self.proto == PROTO_PADDED_INTERMEDIATE_INT {
             PADDED_CONTROL_MAX
         } else {
@@ -436,7 +470,6 @@ impl ReplyObserver {
             -1 if self.proto == PROTO_PADDED_INTERMEDIATE_INT && (8..=16).contains(&body.len) => {
                 ReplyClass::QuickAck
             }
-            code @ (-404 | -403 | -429 | -444) => ReplyClass::TransportError(code),
             _ => ReplyClass::ShortUnknown,
         }
     }
@@ -579,7 +612,7 @@ pub(crate) fn record_media_session(mut record: MediaSessionRecord) {
                 && prev.ended_unix_ms >= window_start
         })
         .count() as u32;
-    crate::linfo!(
+    crate::ldebug!(
         "stage=media_diag sid={} ts_start_ms={} ts_end_ms={} signed_dc={} test={} net={} gen={} transport={} secure={} host={} phase={} reason={} up={} down={} first_resp_ms={:?} last_down_age_ms={:?} dur_ms={} resp={} sustained={} err_code={:?} attempts={} dns_fail={} tls_ws_fail={} cooling={} reconnects={}",
         record.session_id,
         record.started_unix_ms,
@@ -731,10 +764,42 @@ mod tests {
     }
 
     #[test]
+    fn hotfix_dd_ack_and_short_control_match_android_boundaries() {
+        for len in [4usize, 12, 19, 20, 32, 56] {
+            let mut input = 0x80000009u32.to_le_bytes().to_vec();
+            input.extend((len as u32).to_le_bytes());
+            input.extend((-444i32).to_le_bytes());
+            input.resize(8 + len, 0x55);
+            let mut reply = ReplyObserver::new(PROTO_PADDED_INTERMEDIATE_INT);
+            let got: Vec<_> = input
+                .chunks(3)
+                .flat_map(|part| observe(&mut reply, part))
+                .collect();
+            assert_eq!(
+                got,
+                [ReplyClass::QuickAck, ReplyClass::TransportError(-444)]
+            );
+        }
+        let mut input = 57u32.to_le_bytes().to_vec();
+        input.extend((-444i32).to_le_bytes());
+        input.resize(61, 1);
+        assert_eq!(
+            observe(
+                &mut ReplyObserver::new(PROTO_PADDED_INTERMEDIATE_INT),
+                &input
+            ),
+            [ReplyClass::FramedPayload]
+        );
+    }
+
+    #[test]
     fn oversized_or_invalid_envelope_cannot_verify_the_route() {
         let mut reply = ReplyObserver::new(PROTO_PADDED_INTERMEDIATE_INT);
         assert_eq!(
-            observe(&mut reply, &u32::MAX.to_le_bytes()),
+            observe(
+                &mut reply,
+                &((MAX_OBSERVED_PAYLOAD + 1) as u32).to_le_bytes()
+            ),
             [ReplyClass::InvalidEnvelope]
         );
         assert!(observe(&mut reply, &ERROR).is_empty());
