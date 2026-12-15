@@ -235,6 +235,23 @@ public final class CallRouteService extends VpnService {
         return true;
     }
 
+    private void promote(long ticket, boolean personal) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        String channel = "tgws_core_test_calls";
+        nm.createNotificationChannel(
+            new NotificationChannel(channel, "Испытание звонков", NotificationManager.IMPORTANCE_LOW));
+        Intent stop = new Intent(this, CallRouteService.class).setAction(STOP).putExtra("ticket", ticket);
+        PendingIntent action =
+            PendingIntent.getService(this, (int) ticket, stop, PendingIntent.FLAG_IMMUTABLE);
+        startForeground(NOTICE,
+            new Notification.Builder(this, channel)
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentTitle(personal ? "TGWS · звонки Telegram" : "TGWS · проверка маршрута Telegram")
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "Остановить", action).build())
+                .build());
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         long ticket = intent == null ? 0 : intent.getLongExtra("ticket", 0);
@@ -250,7 +267,18 @@ public final class CallRouteService extends VpnService {
             return START_NOT_STICKY;
         }
         if (r == null || r.ticket != ticket || r.closed) {
-            if (own == null && r == null)
+            // Cancellation can win before Android delivers startForegroundService.
+            // Always discharge that start without attaching a VPN or touching a newer owner.
+            if (own == null && intent != null && ticket != 0) {
+                try {
+                    promote(ticket, false);
+                } catch (RuntimeException denied) {
+                    Log.w("TGWSCallRoute", "Cancelled start could not enter foreground");
+                } finally {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                }
+            }
+            if (r == null || (r.ticket == ticket && r.closed && own == null))
                 stopSelfResult(startId);
             return START_NOT_STICKY;
         }
@@ -258,21 +286,10 @@ public final class CallRouteService extends VpnService {
             return START_NOT_STICKY;
         own = r;
         try {
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            String channel = "tgws_core_test_calls";
-            nm.createNotificationChannel(
-                new NotificationChannel(channel, "Испытание звонков", NotificationManager.IMPORTANCE_LOW));
-            Intent stop = new Intent(this, CallRouteService.class).setAction(STOP).putExtra("ticket", ticket);
-            PendingIntent action =
-                PendingIntent.getService(this, (int) ticket, stop, PendingIntent.FLAG_IMMUTABLE);
-            startForeground(NOTICE,
-                new Notification.Builder(this, channel)
-                    .setSmallIcon(android.R.drawable.stat_notify_sync)
-                    .setContentTitle(r.personal ? "TGWS · звонки Telegram" : "TGWS · проверка маршрута Telegram")
-                    .setOngoing(true)
-                    .addAction(new Notification.Action.Builder(null, "Остановить", action).build())
-                    .build());
+            promote(ticket, r.personal);
             if (!r.attach(this)) {
+                own = null;
+                stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelfResult(startId);
                 return START_NOT_STICKY;
             }
@@ -317,7 +334,6 @@ public final class CallRouteService extends VpnService {
         volatile String phase = "Настройка TURN…";
         private final Runnable deadline = () -> end("time");
         private CallRouteService owner;
-        private ParcelFileDescriptor tun;
         private Relay relay;
         private boolean disposed;
         private final Runnable handoffExpiry = () -> {
@@ -399,13 +415,6 @@ public final class CallRouteService extends VpnService {
                 routed = false;
                 MAIN.removeCallbacks(deadline);
                 MAIN.removeCallbacks(recheckValidation);
-                if (tun != null) {
-                    try {
-                        tun.close();
-                    } catch (IOException ignored) {
-                    }
-                    tun = null;
-                }
                 outbound.clear();
                 inbound.clear();
                 phase = "Маршрут выключен · " + description(why);
@@ -459,6 +468,9 @@ public final class CallRouteService extends VpnService {
         @Override
         public void run() {
             ConnectivityManager cm = owner.getSystemService(ConnectivityManager.class);
+            // Only this worker may close the descriptor used by poll/read/write.
+            // end() requests cancellation via closed. Poll is bounded to 50 ms.
+            ParcelFileDescriptor tun = null;
             boolean physicalRegistered = false, defaultRegistered = false;
             try {
                 NetworkRequest request = new NetworkRequest.Builder()
@@ -500,11 +512,17 @@ public final class CallRouteService extends VpnService {
                 Thread send = new Thread(() -> sendPackets(opened), "telegram-udp-send");
                 send.setDaemon(true);
                 send.start();
-                readTun();
+                readTun(tun.getFileDescriptor());
             } catch (Exception e) {
                 end(reason(e, "relay"));
             } finally {
                 end("closed");
+                if (tun != null) {
+                    try {
+                        tun.close();
+                    } catch (IOException ignored) {
+                    }
+                }
                 if (physicalRegistered) unregister(cm, physicalChanges);
                 if (defaultRegistered) unregister(cm, defaultChanges);
                 if (relay != null)
@@ -542,13 +560,7 @@ public final class CallRouteService extends VpnService {
             }
         }
 
-        private void readTun() throws Exception {
-            FileDescriptor fd;
-            synchronized (this) {
-                if (closed || tun == null)
-                    return;
-                fd = tun.getFileDescriptor();
-            }
+        private void readTun(FileDescriptor fd) throws Exception {
             StructPollfd entry = new StructPollfd();
             entry.fd = fd;
             StructPollfd[] fds = {entry};
@@ -560,7 +572,7 @@ public final class CallRouteService extends VpnService {
                     next = inbound.poll();
                 entry.events = (short) (OsConstants.POLLIN | (next == null ? 0 : OsConstants.POLLOUT));
                 try {
-                    if (Os.poll(fds, 50) == 0)
+                    if (Os.poll(fds, 50) == 0 || closed)
                         continue;
                     if ((entry.revents & (OsConstants.POLLERR | OsConstants.POLLHUP | OsConstants.POLLNVAL))
                         != 0)
