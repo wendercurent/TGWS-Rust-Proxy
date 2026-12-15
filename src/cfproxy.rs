@@ -100,8 +100,19 @@ pub fn prune_cfproxy_429_cooldowns(epoch: u64) {
     prune_dns_state(epoch);
 }
 
+// Runtime domains already contain the actual DNS name. Only the built-in
+// and downloaded lists use the legacy encoded .com representation.
+fn rate_limit_key(domain: &str) -> String {
+    let name = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if crate::config::is_valid_domain(&name) {
+        name
+    } else {
+        String::new()
+    }
+}
+
 pub fn clear_cfproxy_429_cooldown(epoch: u64, domain: &str) {
-    let d = normalize_cf_domain(domain);
+    let d = rate_limit_key(domain);
     if d.is_empty() {
         return;
     }
@@ -155,7 +166,7 @@ pub fn next_cfproxy_429_cooldown_delay(prev: &Cfproxy429State, retry_after: Dura
 }
 
 pub fn mark_cfproxy_429_cooldown(epoch: u64, domain: &str, err: &WsError) {
-    let d = normalize_cf_domain(domain);
+    let d = rate_limit_key(domain);
     if d.is_empty() {
         return;
     }
@@ -191,7 +202,7 @@ pub fn mark_cfproxy_429_cooldown(epoch: u64, domain: &str, err: &WsError) {
 }
 
 pub fn cfproxy_429_cooldown_remaining(epoch: u64, domain: &str) -> Duration {
-    let d = normalize_cf_domain(domain);
+    let d = rate_limit_key(domain);
     if d.is_empty() {
         return Duration::ZERO;
     }
@@ -1563,6 +1574,25 @@ mod rate_limit_tests {
         );
         assert!(configured_user_domains("not a domain").is_empty());
         assert!(configured_user_domains("a.example.com, b.example.com").len() == 2);
+    }
+
+    #[test]
+    fn hotfix_custom_domain_rate_limit_is_scoped() {
+        let epoch = crate::trace::network();
+        let limited = WsError::Handshake(crate::ws::WsHandshakeError {
+            status_code: 429,
+            status_line: String::new(),
+            headers: HashMap::from([("retry-after".to_owned(), "15".to_owned())]),
+            location: String::new(),
+        });
+        for host in ["edge.example.org", "edge.example.com", "edge.example.co.uk"] {
+            mark_cfproxy_429_cooldown(epoch, &format!("{}.", host.to_uppercase()), &limited);
+            assert!(cfproxy_429_cooldown_remaining(epoch, host) > Duration::from_secs(10));
+            assert!(cfproxy_429_cooldown_remaining(epoch + 8, host).is_zero());
+            assert!(cfproxy_429_cooldown_remaining(epoch, "other.example.org").is_zero());
+            clear_cfproxy_429_cooldown(epoch, host);
+            assert!(cfproxy_429_cooldown_remaining(epoch, host).is_zero());
+        }
     }
 
     #[test]
