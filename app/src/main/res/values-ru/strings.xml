@@ -216,4 +216,7 @@
     <string name="status_user_failed_hint">Попробуйте включить снова или проверьте настройки сети</string>
     <string name="settings_developer_mode">Режим разработчика</string>
     <string name="settings_developer_mode_help">Показывает расширенные логи, диагностику маршрута и копирование отчёта</string>
+    <string name="invalid_bind_ip">Введите IPv4, например 127.0.0.1. До сохранения действует прежний адрес.</string>
+    <string name="external_bind_warning">Прокси может быть доступен другим устройствам. Для работы только на телефоне укажите 127.0.0.1.</string>
+    <string name="confirm_external_bind">Разрешить доступ по сети на %1$s</string>
 </resources>

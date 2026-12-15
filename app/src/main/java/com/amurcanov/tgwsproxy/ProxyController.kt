@@ -15,17 +15,18 @@ object ProxyController {
         if (!LifecyclePreferences.awaitPending()) return false
         val settingsStore = SettingsStore(context)
         settingsStore.migrateLegacyDefaults()
-        val portText = settingsStore.port.first()
-        val port = parseProxyPort(portText)
-        if (port == null) {
+        settingsStore.secrets.getOrCreate()
+        val listener = settingsStore.listenerSettings()
+        val port = listener.port
+        val bindIp = listener.host
+        if (port == null || !validBindIp(bindIp)) {
             if (showInvalidPortToast) {
-                Toast.makeText(context, context.getString(R.string.invalid_port), Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, if (port == null) R.string.invalid_port else R.string.invalid_bind_ip, Toast.LENGTH_SHORT).show()
             }
             ProxyTileSync.requestSync(context)
             return false
         }
 
-        val bindIp = settingsStore.bindIp.first()
         val isExperimental = settingsStore.isExperimentalMode.first()
         val manual = settingsStore.routeMode.first() == RouteMode.MANUAL
         val isDcAuto = !manual || settingsStore.isDcAuto.first()
@@ -38,7 +39,7 @@ object ProxyController {
         val cfEnabled = settingsStore.cfproxyEnabled.first()
         val customCfDomainEnabled = settingsStore.customCfDomainEnabled.first()
         val customCfDomain = settingsStore.customCfDomain.first().trim()
-        val secretKey = settingsStore.secrets.getOrCreate()
+        val secretKey = listener.secret
 
         val parsedIps = buildList {
             if (!isDcAuto) {

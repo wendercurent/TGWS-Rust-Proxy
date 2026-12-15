@@ -46,6 +46,8 @@ import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.BuildConfig
 import com.amurcanov.tgwsproxy.SettingsStore
+import com.amurcanov.tgwsproxy.isLocalBind
+import com.amurcanov.tgwsproxy.validBindIp
 import com.amurcanov.tgwsproxy.parseProxyPort
 import kotlinx.coroutines.launch
 
@@ -167,6 +169,7 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
     var dc203mText by rememberSaveable(savedDc203m) { mutableStateOf(savedDc203m) }
 
     var portText by rememberSaveable(savedPort) { mutableStateOf(savedPort) }
+    var acceptedBindIp by rememberSaveable(savedBindIp) { mutableStateOf(savedBindIp) }
     var bindIpText by rememberSaveable(savedBindIp) { mutableStateOf(savedBindIp) }
     var selectedPoolSize by rememberSaveable(savedPoolSize) { mutableIntStateOf(savedPoolSize) }
     var selectedBufferKb by rememberSaveable(savedBufferKb) { mutableIntStateOf(savedBufferKb) }
@@ -182,7 +185,7 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
         val draft = ProxyDraft(
             isDcAuto, dc1Text, dc2Text, dc3Text, dc4Text, dc5Text, dc203Text,
             dc1mText, dc2mText, dc3mText, dc4mText, dc5mText, dc203mText,
-            experimentalMode, bindIpText, portText, selectedPoolSize,
+            experimentalMode, acceptedBindIp, portText, selectedPoolSize,
             cfEnabled, customCfDomainEnabled, customCfDomain,
             selectedBufferKb, workerDomains, cfPlainWs80, cfWs80Wifi, cfH2Media
         )
@@ -232,7 +235,7 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
                     enabled = !isRunning && !starting,
                     onClick = {
                         confirmKeyReplacement = false
-                        scope.launch { settingsStore.secrets.rotate() }
+                        LifecyclePreferences.rotateSecret(context)
                     }
                 ) { Text(stringResource(R.string.flight_rotate_secret_confirm)) }
             },
@@ -335,13 +338,28 @@ fun SettingsTab(settingsStore: SettingsStore, openWs80RequestId: Int = 0) {
                     TgwsField(
                         value = bindIpText,
                         onValueChange = { value ->
-                            bindIpText = value.filter { it.isDigit() || it == '.' }
-                            scheduleSave()
+                            bindIpText = value.trim()
+                            if (isLocalBind(bindIpText)) {
+                                acceptedBindIp = bindIpText
+                                scheduleSave()
+                            }
                         },
                         label = stringResource(R.string.local_address_label),
+                        isError = !validBindIp(bindIpText),
+                        hint = when {
+                            !validBindIp(bindIpText) -> stringResource(R.string.invalid_bind_ip)
+                            !isLocalBind(bindIpText) -> stringResource(R.string.external_bind_warning)
+                            else -> null
+                        },
                         enabled = !isRunning && !starting,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next)
                     )
+                    if (validBindIp(bindIpText) && !isLocalBind(bindIpText) && bindIpText != acceptedBindIp) {
+                        TextButton(enabled = !isRunning && !starting, onClick = {
+                            acceptedBindIp = bindIpText
+                            scheduleSave()
+                        }) { Text(stringResource(R.string.confirm_external_bind, bindIpText)) }
+                    }
                     TgwsField(
                         value = portText,
                         onValueChange = { value ->

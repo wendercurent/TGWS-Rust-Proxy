@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "proxy_settings")
@@ -97,6 +98,19 @@ class SettingsStore(private val context: Context) {
     val dc4m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc4m")] ?: "" }
     val dc5m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc5m")] ?: "" }
     val dc203m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc203m")] ?: "" }
+    internal class ListenerSettings(val host: String, val port: Int?, val secret: String) {
+        fun link() = telegramProxyLink(host, port, secret)
+    }
+
+    internal suspend fun listenerSettings(): ListenerSettings {
+        val snapshot = context.dataStore.data.first()
+        return ListenerSettings(
+            snapshot[Keys.BIND_IP] ?: "127.0.0.1",
+            parseProxyPort(snapshot[Keys.PORT] ?: BuildConfig.DEFAULT_PROXY_PORT.toString()),
+            secrets.read(snapshot)
+        )
+    }
+
     val port: Flow<String> = context.dataStore.data.map { it[Keys.PORT] ?: BuildConfig.DEFAULT_PROXY_PORT.toString() }
     val bindIp: Flow<String> = context.dataStore.data.map { it[Keys.BIND_IP] ?: "127.0.0.1" }
     val poolSize: Flow<Int> = context.dataStore.data.map { it[Keys.POOL_SIZE] ?: 4 }
@@ -271,7 +285,7 @@ class SettingsStore(private val context: Context) {
             it[stringPreferencesKey("dc5m")] = dc5m
             it[stringPreferencesKey("dc203m")] = dc203m
             it[Keys.IS_EXPERIMENTAL_MODE] = isExperimental
-            it[Keys.BIND_IP] = bindIp
+            if (validBindIp(bindIp)) it[Keys.BIND_IP] = bindIp
             if (parseProxyPort(port) != null) it[Keys.PORT] = port
             it[Keys.POOL_SIZE] = poolSize
             it[Keys.CFPROXY_ENABLED] = cfproxyEnabled

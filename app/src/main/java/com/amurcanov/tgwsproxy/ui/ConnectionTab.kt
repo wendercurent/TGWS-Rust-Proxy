@@ -44,7 +44,8 @@ import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.RouteMode
 import com.amurcanov.tgwsproxy.SettingsStore
 import com.amurcanov.tgwsproxy.parseProxyPort
-import com.amurcanov.tgwsproxy.telegramProxyLink
+import com.amurcanov.tgwsproxy.LifecyclePreferences
+import com.amurcanov.tgwsproxy.validBindIp
 import com.amurcanov.tgwsproxy.Ws80SuggestionTarget
 import com.amurcanov.tgwsproxy.R
 import kotlinx.coroutines.CancellationException
@@ -138,7 +139,6 @@ fun ConnectionTab(
         else -> null
     }
 
-    val proxyUrl = activeProxyLink ?: telegramProxyLink(savedBindIp, parseProxyPort(savedPort), savedSecretKey)
     val fallbackError = stringResource(R.string.notification_start_failed)
 
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -180,7 +180,11 @@ fun ConnectionTab(
                                 val dispatched = ProxyController.startFromSavedSettings(context, showInvalidPortToast = true)
                                 if (!dispatched) {
                                     dispatchError = context.getString(
-                                        if (parseProxyPort(savedPort) == null) R.string.invalid_port else R.string.preference_write_failed
+                                        when {
+                                            parseProxyPort(savedPort) == null -> R.string.invalid_port
+                                            !validBindIp(savedBindIp) -> R.string.invalid_bind_ip
+                                            else -> R.string.preference_write_failed
+                                        }
                                     )
                                 } else if (withTimeoutOrNull(7000) {
                                         combine(ProxyService.startupInProgress, ProxyService.isRunning, ProxyService.startupError) {
@@ -207,11 +211,11 @@ fun ConnectionTab(
             ) {
                 Button(
                     onClick = {
-                        val url = activeProxyLink ?: return@Button
+                        val url = ProxyService.activeProxyLink.value ?: return@Button
                         if (applyMode == "packages") applyToTelegramPackages(context, url)
                         else openTelegram(context, url)
                     },
-                    enabled = ready,
+                    enabled = ready && !stopping,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -237,18 +241,36 @@ fun ConnectionTab(
                     ) { applyMode = "link" }
                     IconButton(
                         modifier = Modifier.size(48.dp),
-                        enabled = proxyUrl != null,
+                        enabled = !dispatching && !starting && !stopping && (ready || savedSecretKey.isNotEmpty()),
                         onClick = {
-                            val url = proxyUrl ?: return@IconButton
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                            val clip = android.content.ClipData.newPlainText("Proxy", url)
-                            if (android.os.Build.VERSION.SDK_INT >= 24) {
-                                clip.description.extras = android.os.PersistableBundle().apply {
-                                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                            lifecycleOwner.lifecycleScope.launch {
+                                val url = try {
+                                    ProxyService.activeProxyLink.value ?: run {
+                                        if (!LifecyclePreferences.awaitPending()) return@run null
+                                        val saved = settingsStore.listenerSettings().link()
+                                        ProxyService.activeProxyLink.value ?: saved.takeUnless {
+                                            ProxyService.startupInProgress.value || ProxyService.isRunning.value
+                                        }
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    null
                                 }
+                                if (url == null || stopping || dispatching) {
+                                    Toast.makeText(context, R.string.preference_write_failed, Toast.LENGTH_SHORT).show()
+                                    return@launch
+                                }
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                val clip = android.content.ClipData.newPlainText("Proxy", url)
+                                if (android.os.Build.VERSION.SDK_INT >= 24) {
+                                    clip.description.extras = android.os.PersistableBundle().apply {
+                                        putBoolean("android.content.extra.IS_SENSITIVE", true)
+                                    }
+                                }
+                                clipboard.setPrimaryClip(clip)
+                                Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
                             }
-                            clipboard.setPrimaryClip(clip)
-                            Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
                         }
                     ) {
                         Icon(Icons.Default.ContentCopy, stringResource(R.string.copy_proxy_link),

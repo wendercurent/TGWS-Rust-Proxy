@@ -10,7 +10,8 @@ import kotlinx.coroutines.flow.map
 
 internal class ProxySecrets(private val store: DataStore<Preferences>) {
     private val key = stringPreferencesKey("secret_key")
-    val saved = store.data.map { it[key].orEmpty() }
+    fun read(snapshot: Preferences) = snapshot[key].orEmpty()
+    val saved = store.data.map(::read)
 
     suspend fun getOrCreate(): String {
         val committed = store.edit { preferences ->
@@ -35,8 +36,20 @@ internal class ProxySecrets(private val store: DataStore<Preferences>) {
 internal fun isValidProxySecret(value: String): Boolean =
     value.length == 32 && value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 
+internal fun validBindIp(host: String): Boolean {
+    if (host == "::1") return true
+    val parts = host.split('.')
+    return parts.size == 4 && parts.all {
+        it.length in 1..3 && (it.length == 1 || it.first() != '0') &&
+            it.all { c -> c in '0'..'9' } && it.toInt() <= 255
+    }
+}
+
+internal fun isLocalBind(host: String) = validBindIp(host) && (host.startsWith("127.") || host == "::1")
+
 internal fun telegramProxyLink(host: String, port: Int?, secret: String): String? {
     if (port == null || port !in 1..65535 || !isValidProxySecret(secret)) return null
-    val server = URLEncoder.encode(host.trim().ifEmpty { "127.0.0.1" }, "UTF-8")
+    if (!validBindIp(host)) return null
+    val server = URLEncoder.encode(if (host == "0.0.0.0") "127.0.0.1" else host, "UTF-8")
     return "https://t.me/proxy?server=$server&port=$port&secret=dd$secret"
 }

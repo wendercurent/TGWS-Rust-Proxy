@@ -216,4 +216,7 @@
     <string name="status_user_failed_hint">Try starting again or check network settings</string>
     <string name="settings_developer_mode">Developer mode</string>
     <string name="settings_developer_mode_help">Shows advanced logs, route diagnostics, and report export</string>
+    <string name="invalid_bind_ip">Enter a valid IPv4 address, e.g. 127.0.0.1. The previous address is kept until saved.</string>
+    <string name="external_bind_warning">Other devices may access this proxy. Use 127.0.0.1 for this phone only.</string>
+    <string name="confirm_external_bind">Allow network access on %1$s</string>
 </resources>

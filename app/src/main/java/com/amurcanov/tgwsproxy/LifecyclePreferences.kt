@@ -85,6 +85,12 @@ internal object LifecyclePreferences {
         BootHistory.arm(app, enabled)
     }
 
+    fun rotateSecret(context: Context) = save(context) { settings, _ ->
+        if (!ProxyService.isRunning.value && !ProxyService.startupInProgress.value) {
+            settings.secrets.rotate()
+        }
+    }
+
     fun setDeveloperMode(context: Context, enabled: Boolean) = save(context) { settings, _ ->
         settings.saveDeveloperMode(enabled)
     }
