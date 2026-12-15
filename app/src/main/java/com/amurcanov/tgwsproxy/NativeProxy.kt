@@ -110,12 +110,19 @@ object NativeProxy {
         return try { pointer.getString(0, "UTF-8") } finally { ProxyLibrary.INSTANCE.FreeString(pointer) }
     }
 
-    fun connectionState(): ProxyConnectionState = try {
-        ProxyConnectionState.entries.getOrElse(ProxyLibrary.INSTANCE.GetProxyStatus()) {
+    fun connectionState(): ProxyConnectionState {
+        val library = try {
+            ProxyLibrary.INSTANCE
+        } catch (_: LinkageError) {
+            // An uninitialized singleton could never have called StartProxy in this process.
+            return ProxyConnectionState.STOPPED
+        }
+        return try {
+            ProxyConnectionState.entries.getOrNull(library.GetProxyStatus()) ?: ProxyConnectionState.LISTENING
+        } catch (_: UnsatisfiedLinkError) {
+            // A loaded library without this symbol may still own a listener.
             ProxyConnectionState.LISTENING
         }
-    } catch (_: UnsatisfiedLinkError) {
-        ProxyConnectionState.LISTENING
     }
 
     fun setPoolSize(size: Int) {
@@ -177,15 +184,11 @@ object NativeProxy {
     /** Returns the full secret with correct prefix (dd or ee+domain_hex) */
     fun getSecretWithPrefix(): String? {
         val ptr = ProxyLibrary.INSTANCE.GetSecretWithPrefix() ?: return null
-        val res = ptr.getString(0)
-        ProxyLibrary.INSTANCE.FreeString(ptr)
-        return res
+        return try { ptr.getString(0, "UTF-8") } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }
     }
 
     fun getStats(): String? {
         val ptr = ProxyLibrary.INSTANCE.GetStats() ?: return null
-        val res = ptr.getString(0)
-        ProxyLibrary.INSTANCE.FreeString(ptr)
-        return res
+        return try { ptr.getString(0, "UTF-8") } finally { ProxyLibrary.INSTANCE.FreeString(ptr) }
     }
 }
