@@ -23,6 +23,17 @@ class UpdatePolicyTest {
         .toString()
 
     @Test
+    fun sameNameHotfixNeedsStableTagAndHigherCode() {
+        val client = GitHubUpdateClient(repo) {
+            UpdateHttpResponse(200, release(tag = "1.3.0", body = "Hotfix 1\nversionCode: 1255"))
+        }
+        val update = requireNotNull(client.check().release)
+        assertTrue(isUpdateAvailable("1.3.0", 1254, update.versionTag, update.versionCode))
+        assertFalse(isUpdateAvailable("1.3.0", 1255, update.versionTag, update.versionCode))
+        assertFalse(isUpdateAvailable("1.3.0", 1254, "v1.3.0-hotfix1", 1255))
+    }
+
+    @Test
     fun versionsCompareNumericallyAndIgnoreUnstableTags() {
         assertTrue(isNewerVersion("1.0.0", "1.1.0"))
         assertTrue(isNewerVersion("1.1.0", "1.1.1"))

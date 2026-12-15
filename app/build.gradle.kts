@@ -17,7 +17,7 @@ val production = providers.gradleProperty("tgwsProduction").map(String::toBoolea
 val releasePreview = providers.gradleProperty("tgwsReleasePreview").map(String::toBoolean).getOrElse(false)
 val coreTest = providers.gradleProperty("tgwsCoreTest").map(String::toBoolean).getOrElse(false)
 val versionNameDefault = "1.3.0"
-val versionCodeDefault = 1254
+val versionCodeDefault = 1255
 val releaseVersionCode = providers.gradleProperty("tgwsReleaseVersionCode")
     .map(String::toInt).getOrElse(versionCodeDefault)
 val releaseVersionName = providers.gradleProperty("tgwsReleaseVersionName").getOrElse(versionNameDefault)
