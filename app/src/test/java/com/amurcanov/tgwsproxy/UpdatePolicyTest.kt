@@ -23,6 +23,18 @@ class UpdatePolicyTest {
         .toString()
 
     @Test
+    fun stablePatchUpdatesBothPriorReleasesWithoutIntermediateInstall() {
+        val client = GitHubUpdateClient(repo) {
+            UpdateHttpResponse(200, release(tag = "v1.3.1", body = "TGWS 1.3.1\nversionCode: 1256"))
+        }
+        val update = requireNotNull(client.check().release)
+        for ((name, code) in listOf("1.2.0" to 1252, "1.3.0" to 1254, "1.3.0" to 1255)) {
+            assertTrue(isUpdateAvailable(name, code, update.versionTag, update.versionCode))
+        }
+        assertFalse(isUpdateAvailable("1.3.1", 1256, update.versionTag, update.versionCode))
+    }
+
+    @Test
     fun sameNameHotfixNeedsStableTagAndHigherCode() {
         val client = GitHubUpdateClient(repo) {
             UpdateHttpResponse(200, release(tag = "1.3.0", body = "Hotfix 1\nversionCode: 1255"))

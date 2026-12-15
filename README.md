@@ -58,7 +58,7 @@ Android запросит разрешение на локальный VPN и м�
 | [ARM64](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/proxy-arm64-v8a-release.apk) | 64-битный Android, `arm64-v8a` |
 | [ARM32](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/proxy-armeabi-v7a-release.apk) | 32-битный Android, `armeabi-v7a` |
 
-**Обновление.** Установите новый APK поверх предыдущей версии из этого репозитория. Так сохранятся настройки и профили. Проверить обновления можно в разделе **«Информация»**. [Что нового в последнем выпуске](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest) · [SHA-256 файлов](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/SHA256SUMS.txt)
+**Обновление.** С версии 1.2.0 или 1.3.0 можно сразу перейти на последнюю версию. Установите APK поверх приложения из этого репозитория. Так сохранятся настройки и профили. Проверить обновления можно в разделе **«Информация»**. [Что нового в последнем выпуске](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest) · [SHA-256 файлов](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/SHA256SUMS.txt)
 
 ## Частые вопросы
 

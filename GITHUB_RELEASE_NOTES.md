@@ -1,63 +1,34 @@
-**[Скачать TGWS 1.3.0 для Android · Universal APK](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.0/proxy-universal-release.apk)**
+**[Скачать TGWS 1.3.1 для Android · Universal APK](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.1/proxy-universal-release.apk)**
 
-Теперь TGWS автоматически подбирает маршрут для чатов и медиа. Для звонков Telegram можно подключить личный профиль rstream или ExpressTURN.
+В этом обновлении я исправил несколько причин нестабильной работы прокси и сбой при запуске звонков Telegram. Спасибо всем, кто рассказал о проблемах с подключением.
 
-**Обновляетесь с 1.2.0?** Установите APK поверх приложения, чтобы сохранить настройки. Все три APK подписаны тем же сертификатом, что и 1.2.0.
+**С версии 1.2.0 или 1.3.0 можно обновиться сразу.** Скачайте APK и установите его поверх приложения из этого репозитория. Удалять TGWS, заново настраивать прокси или менять секрет не нужно.
 
-### Как начать
+### Что исправлено
 
-Нажмите на круг с самолётиком, дождитесь надписи «Прокси ждёт Telegram» и выберите **«Применить в Telegram»**. Подтвердите подключение в Telegram. Для переписки и загрузки файлов профиль звонков не нужен.
+- **Выбор маршрута.** Раньше TGWS мог продолжать предпочитать маршрут, который сначала ответил, а затем вернул ошибку. Теперь прокси учитывает и такие отказы. При ответе `-444` маршрут теряет преимущество для соответствующего сервера Telegram и типа трафика.
+- **Ссылка для Telegram.** При работающем прокси ссылка соответствует активному адресу, порту и секрету. Если прокси остановлен, TGWS дожидается сохранения настроек перед копированием.
+- **Звонки Telegram.** Исправлен сбой, из-за которого приложение могло закрыться при быстрой отмене запуска звонков. Исправлена остановка сетевого интерфейса после завершения сеанса.
+- **Запуск прокси.** Если не удалось загрузить сетевую библиотеку, служба корректно завершает работу и освобождает ресурсы.
+- **Пользовательские домены.** TGWS соблюдает паузу после ответа HTTP 429 для всех допустимых доменных зон.
 
-### Что нового
+### Что изменилось в настройках
 
-- **Автоматический выбор маршрута на Wi-Fi и в мобильной сети.** TGWS предпочитает проверенный TLS. При проблемах доступны WebSocket на порту 80 и обычный TCP без внешнего TLS. Шифрование MTProto сохраняется. В режиме «Только TLS» эти резервные варианты отключены.
-- **Фото и видео.** TGWS учитывает задержки и обрывы передачи отдельно для разных серверов. Для совместимых медиа-соединений добавлена проверка ответа Telegram через HTTP/2.
-- **Звонки на Android 8.0 и новее.** Можно сохранить несколько TURN-профилей, выбрать следующий и увидеть, какой работает сейчас. Экран звонков открывается в выбранной теме. [Настроить звонки пошагово](https://github.com/wendercurent/TGWS-Rust-Proxy/blob/main/docs/personal-calls.ru.md)
-- **После перезагрузки.** По желанию основной прокси запускается после первой разблокировки, если это разрешено системой. Звонки включаются отдельно.
-- **Обновления и диагностика.** В разделе «Информация» появилась новая карточка обновления. В режиме разработчика можно следить за подключением в журнале событий.
+- При вводе нового адреса, который может сделать прокси доступным другим устройствам, TGWS запрашивает подтверждение. Для работы только на телефоне оставьте `127.0.0.1`.
+- В режиме разработчика журнал показывает, возникла ошибка до первого ответа или уже во время обмена данными. Обновлены библиотеки проверки TLS и обработки JSON.
 
-### Перед первым звонком
+### Если Telegram снова отключит прокси
 
-Нужны официальный Telegram и личный доступ к серверу TURN. Android запросит разрешение VPN и может заменить уже активное VPN-подключение. Маршрут ограничен одним клиентом Telegram и выбранными диапазонами IPv4. На TURN передаются подходящие UDP-пакеты. Служебный обмен тоже может расходовать квоту провайдера.
+Точная причина предупреждения о неправильно настроенном прокси пока неизвестна. Если Telegram отключил прокси, запустите TGWS, нажмите **«Применить в Telegram»** и подтвердите подключение.
+
+Если предупреждение повторится, [сообщите о проблеме](https://github.com/wendercurent/TGWS-Rust-Proxy/issues). Укажите версии Android и Telegram, время сбоя и тип сети. **Не публикуйте ссылку на прокси, секреты, данные TURN или переписку.**
 
 ### Скачать APK
 
-Для прокси нужен Android 5.0 или новее. Если сомневаетесь, какой файл выбрать, скачайте Universal.
+[Universal · ARM64 и ARM32](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.1/proxy-universal-release.apk) · [ARM64](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.1/proxy-arm64-v8a-release.apk) · [ARM32](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.1/proxy-armeabi-v7a-release.apk) · [SHA-256](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.1/SHA256SUMS.txt)
 
-[Universal · ARM64 и ARM32](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.0/proxy-universal-release.apk) · [ARM64](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.0/proxy-arm64-v8a-release.apk) · [ARM32](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.0/proxy-armeabi-v7a-release.apk) · [SHA-256](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.0/SHA256SUMS.txt)
+Если не знаете архитектуру телефона, выберите **Universal**. Все три файла подписаны тем же сертификатом, что и версии 1.2.0 и 1.3.0.
 
-<details>
-<summary>Совместимость и ограничения</summary>
+[Настройка прокси](https://github.com/wendercurent/TGWS-Rust-Proxy#readme) · [Настройка звонков](https://github.com/wendercurent/TGWS-Rust-Proxy/blob/main/docs/personal-calls.ru.md) · [Изменения с 1.3.0](https://github.com/wendercurent/TGWS-Rust-Proxy/compare/v1.3.0...v1.3.1)
 
-Проверено обновление с 1.2.0 на Android 13 ARM64. При подготовке версии разговор по Wi-Fi прошёл успешно. Для мобильной сети подтверждено подключение к серверу, двусторонний звук требует отдельной проверки. Доступность TLS и HTTP/2 зависит от сети. Внешний HTTP/2 для медиа подтвердить не удалось. На физических устройствах с ARM32 и со страницами памяти 16 КиБ версия отдельно не проверялась.
-
-</details>
-
-<details>
-<summary>Подпись и контрольные суммы файлов</summary>
-
-Пакет `dev.wendercurent.tgws` · TGWS Rust 1.3.0
-
-versionCode: 1254
-
-SHA-256 сертификата подписи
-
-```
-45696cd175178d3c16856b36621ddad9fd0e3a6c6b2b59435e2d4ea022811259
-```
-
-Контрольные суммы APK также доступны в файле `SHA256SUMS.txt`.
-
-```
-a97179472f04fe1d3c4531d6add57c3accfefe38ea0bb2a39b306ae76a6fc54a  proxy-arm64-v8a-release.apk
-d4e9ff7cac3eee329b363f776a4830c71fc298466091badb9bdbed898a0c74e6  proxy-armeabi-v7a-release.apk
-c695610c06de6ace82b82faecdfee80a09d23928fd427d6c2f1020603cb9aff4  proxy-universal-release.apk
-```
-
-</details>
-
-### English
-
-TGWS 1.3.0 adds automatic routing for Telegram messages and media, optional Telegram calls with personal TURN profiles, startup after reboot and live diagnostics. Automatic mode prefers verified TLS and may fall back to WS/80 or regular TCP without outer TLS. MTProto encryption remains enabled. Choose TLS-only mode to exclude those fallbacks. Install over 1.2.0 to keep your settings. [Download the universal APK](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/download/v1.3.0/proxy-universal-release.apk)
-
-[Изменения с 1.2.0](https://github.com/wendercurent/TGWS-Rust-Proxy/compare/v1.2.0...v1.3.0) · [Сообщить о проблеме](https://github.com/wendercurent/TGWS-Rust-Proxy/issues)
+versionCode: 1256
