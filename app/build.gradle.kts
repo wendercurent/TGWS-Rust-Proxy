@@ -1,3 +1,4 @@
+import com.android.build.api.artifact.SingleArtifact
 import java.util.Properties
 
 plugins {
@@ -16,8 +17,8 @@ val productionId = branding.getProperty("APPLICATION_ID").trim()
 val production = providers.gradleProperty("tgwsProduction").map(String::toBoolean).getOrElse(false)
 val releasePreview = providers.gradleProperty("tgwsReleasePreview").map(String::toBoolean).getOrElse(false)
 val coreTest = providers.gradleProperty("tgwsCoreTest").map(String::toBoolean).getOrElse(false)
-val versionNameDefault = "1.3.1"
-val versionCodeDefault = 1256
+val versionNameDefault = "1.3.2"
+val versionCodeDefault = 1257
 val releaseVersionCode = providers.gradleProperty("tgwsReleaseVersionCode")
     .map(String::toInt).getOrElse(versionCodeDefault)
 val releaseVersionName = providers.gradleProperty("tgwsReleaseVersionName").getOrElse(versionNameDefault)
@@ -212,12 +213,35 @@ android {
     }
 }
 
+// Keep Gradle's internal filenames intact. Stage only production artifacts
+// under the actual release version, including a tgwsReleaseVersionName override.
+val stageGithubRelease = if (production && !playAbiVersionCodes) {
+    tasks.register<Copy>("stageGithubRelease") {
+        group = "distribution"
+        description = "Collect versioned Universal, ARM64 and ARM32 APKs for GitHub."
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+        into(layout.projectDirectory.dir("release/$releaseVersionName"))
+    }
+} else null
+
 androidComponents {
     beforeVariants { variant ->
         variant.enable = if (production || releasePreview) variant.buildType == "release" else variant.buildType == "debug"
     }
     onVariants { variant ->
         val arch = variant.productFlavors.single { it.first == "arch" }.second
+        stageGithubRelease?.configure {
+            val label = when (arch) {
+                "arm64" -> "ARM64"
+                "arm32" -> "ARM32"
+                "universal" -> "Universal"
+                else -> error("Unknown GitHub APK architecture: $arch")
+            }
+            from(variant.artifacts.get(SingleArtifact.APK)) {
+                include("*.apk")
+                rename { "TGWS-$releaseVersionName-$label.apk" }
+            }
+        }
         val libraries = android.productFlavors.getByName(arch).ndk.abiFilters.map { abi ->
             tgwsNativeDir.resolve("$abi/libtgwsproxy.so")
         }

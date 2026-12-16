@@ -23,15 +23,19 @@ class UpdatePolicyTest {
         .toString()
 
     @Test
-    fun stablePatchUpdatesBothPriorReleasesWithoutIntermediateInstall() {
+    fun stablePatchOffersTheReleasePageRegardlessOfApkNames() {
         val client = GitHubUpdateClient(repo) {
-            UpdateHttpResponse(200, release(tag = "v1.3.1", body = "TGWS 1.3.1\nversionCode: 1256"))
+            val body = "[Universal](https://github.com/$repo/releases/download/v1.3.2/TGWS-1.3.2-Universal.apk)\nversionCode: 1257"
+            UpdateHttpResponse(200, release(tag = "v1.3.2", body = body))
         }
         val update = requireNotNull(client.check().release)
-        for ((name, code) in listOf("1.2.0" to 1252, "1.3.0" to 1254, "1.3.0" to 1255)) {
+        assertEquals("https://github.com/$repo/releases/tag/v1.3.2", update.releaseUrl)
+        assertEquals(1257, update.versionCode)
+        val previous = listOf("1.2.0" to 1252, "1.3.0" to 1254, "1.3.0" to 1255, "1.3.1" to 1256)
+        for ((name, code) in previous) {
             assertTrue(isUpdateAvailable(name, code, update.versionTag, update.versionCode))
         }
-        assertFalse(isUpdateAvailable("1.3.1", 1256, update.versionTag, update.versionCode))
+        assertFalse(isUpdateAvailable("1.3.2", 1257, update.versionTag, update.versionCode))
     }
 
     @Test
