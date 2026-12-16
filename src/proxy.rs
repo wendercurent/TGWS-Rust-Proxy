@@ -121,30 +121,17 @@ pub fn resolve_fallback_target(dc: i32, is_media: bool, is_test: bool) -> String
     }
 }
 
-pub fn ws_domains(dc: i32, is_media: bool) -> Vec<String> {
-    let mut effective_dc = dc;
-    if let Some(o) = DC_OVERRIDES.get(&dc) {
-        effective_dc = *o;
-    }
-    if is_media {
-        // A media auth key on the main kwsN name completes WSS and then
-        // returns MTProto transport -404. Device traces: signed DC -4 on
-        // kws4 delivered 12 bytes and closed; the same DC on kws4-1 moved
-        // megabytes. Voice notes and round videos use this media role.
-        vec![format!("kws{}-1.web.telegram.org", effective_dc)]
-    } else {
-        vec![format!("kws{}.web.telegram.org", effective_dc)]
-    }
+/// A matching resPQ nonce proves reachability, not the backend's DC or role.
+/// A main connection on the media-only -1 host can fail later with -444.
+/// Keep the signed relay DC independent of the legacy DC203 hostname alias.
+pub(crate) fn direct_ws_host(dc: i32, media: bool) -> String {
+    let effective_dc = DC_OVERRIDES.get(&dc).copied().unwrap_or(dc);
+    let suffix = if media { "-1" } else { "" };
+    format!("kws{effective_dc}{suffix}.web.telegram.org")
 }
 
-fn direct_ws_domains(key: DcKey, target: &str, secure: bool) -> Vec<String> {
-    let mut hosts = ws_domains(key.dc, key.is_media != 0);
-    // On the inherited direct target the first-party -1 hostname returned
-    // nonce-matched resPQ with a positive DC4 init. Keep that role unchanged.
-    if secure && key == DcKey::new(4, false, false) && target == SHARED_DIRECT_WSS_IP {
-        hosts.push("kws4-1.web.telegram.org".to_owned());
-    }
-    hosts
+pub fn ws_domains(dc: i32, is_media: bool) -> Vec<String> {
+    vec![direct_ws_host(dc, is_media)]
 }
 
 pub fn ws_path_for(is_test: bool) -> &'static str {
@@ -1667,6 +1654,10 @@ async fn acquire_candidate(
     let media = scope.dc.is_media != 0;
     match candidate.kind {
         Route::DirectWss => {
+            // Both a foreground dial and a recovery probe must match before pool checkout.
+            if candidate.host != direct_ws_host(dc, media) {
+                return Err(WsError::Other("direct_dc_role_mismatch".into()));
+            }
             if scope.dc.is_test == 0 && candidate.secure {
                 if let Some(ws) = pools.ws.get(dc, media, Some(&candidate.host)).await {
                     if scope.epoch == trace::network() {
@@ -2159,11 +2150,12 @@ fn route_candidates(scope: Scope) -> Vec<Candidate> {
     let ws80_fallback = offers_ws_reserve(scope.epoch) && secure;
     let mut candidates = Vec::new();
     if let Some(target) = resolve_configured_target(dc_key) {
-        candidates.extend(
-            direct_ws_domains(dc_key, &target, secure)
-                .into_iter()
-                .map(|host| Candidate::new(Route::DirectWss, host, target.clone(), secure)),
-        );
+        candidates.push(Candidate::new(
+            Route::DirectWss,
+            direct_ws_host(dc, media),
+            target,
+            secure,
+        ));
     }
     let fallback = resolve_fallback_target(dc, media, test);
     if !test {
@@ -3720,33 +3712,68 @@ pub(crate) mod route_policy_tests {
     use super::*;
 
     #[test]
-    fn alternate_positive_dc4_hostname_is_scoped_to_verified_direct_candidate() {
-        let main = DcKey::new(4, false, false);
-        let media = DcKey::new(4, true, false);
-        assert_eq!(
-            direct_ws_domains(main, SHARED_DIRECT_WSS_IP, true),
-            ["kws4.web.telegram.org", "kws4-1.web.telegram.org"]
-        );
-        assert_eq!(
-            direct_ws_domains(media, SHARED_DIRECT_WSS_IP, true),
-            ["kws4-1.web.telegram.org"]
-        );
-        assert_eq!(
-            direct_ws_domains(DcKey::new(4, false, true), SHARED_DIRECT_WSS_IP, true),
-            ["kws4.web.telegram.org"]
-        );
-        assert_eq!(
-            direct_ws_domains(main, "192.0.2.4", true),
-            ["kws4.web.telegram.org"]
-        );
-        assert_eq!(
-            direct_ws_domains(main, SHARED_DIRECT_WSS_IP, false),
-            ["kws4.web.telegram.org"]
-        );
-        assert_eq!(
-            direct_ws_domains(DcKey::new(2, false, false), SHARED_DIRECT_WSS_IP, true),
-            ["kws2.web.telegram.org"]
-        );
+    fn direct_candidates_never_cross_main_and_media_roles() {
+        struct Restore(HashMap<i32, String>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *DC_OPT.write() = std::mem::take(&mut self.0);
+            }
+        }
+        let _restore = Restore(DC_OPT.read().clone());
+        for target in [SHARED_DIRECT_WSS_IP, "192.0.2.4"] {
+            *DC_OPT.write() = apply_default_dc_redirects(HashMap::from([(4, target.to_owned())]));
+            for mode in [RouteMode::Automatic, RouteMode::TlsOnly, RouteMode::Manual] {
+                let _mode = TestRouteMode::new(mode);
+                for epoch in [9, 18] {
+                    for test in [false, true] {
+                        for (dc, media, expected) in [
+                            (4, false, "kws4.web.telegram.org"),
+                            (4, true, "kws4-1.web.telegram.org"),
+                            (2, false, "kws2.web.telegram.org"),
+                            (2, true, "kws2-1.web.telegram.org"),
+                        ] {
+                            let scope = Scope {
+                                dc: DcKey::new(dc, media, test),
+                                epoch,
+                            };
+                            let plan = route_candidates(scope);
+                            let hosts: Vec<_> = plan
+                                .iter()
+                                .filter(|c| c.kind == Route::DirectWss)
+                                .map(|c| c.host.as_str())
+                                .collect();
+                            assert_eq!(hosts, [expected], "{scope:?} {mode:?} target={target}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_direct_routes_are_rejected_before_pool_or_network_use() {
+        let pools = ProxyPools::new(CancellationToken::new());
+        for (dc, media, invalid_host) in [
+            (4, false, "kws4-1.web.telegram.org"),
+            (4, true, "kws4.web.telegram.org"),
+            (2, false, "kws4.web.telegram.org"),
+        ] {
+            let scope = Scope {
+                dc: DcKey::new(dc, media, false),
+                epoch: trace::network(),
+            };
+            let candidate = Candidate::new(
+                Route::DirectWss,
+                invalid_host.into(),
+                "127.0.0.1".into(),
+                true,
+            );
+            assert!(matches!(
+                acquire_candidate(&pools, scope, &candidate, WS_PATH).await,
+                Err(WsError::Other(reason)) if reason == "direct_dc_role_mismatch"
+            ));
+        }
+        assert!(pools.ws.slots.lock().await.is_empty());
     }
 
     pub(super) fn client_init(secret: &[u8; 16], signed_dc: i16) -> [u8; 64] {

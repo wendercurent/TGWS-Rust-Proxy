@@ -287,8 +287,12 @@ fn read_hints(path: &std::path::Path, now: u64) -> Vec<Hint> {
             cache
                 .hints
                 .into_iter()
+                .filter(|hint| {
+                    hint.valid_until > now
+                        && hint.valid_until <= now + CACHE_TTL
+                        && hint.host == crate::proxy::direct_ws_host(hint.dc, hint.media)
+                })
                 .take(MAX_HINTS)
-                .filter(|hint| hint.valid_until > now && hint.valid_until <= now + CACHE_TTL)
                 .collect()
         })
         .unwrap_or_default()
@@ -2421,7 +2425,7 @@ mod tests {
     }
 
     #[test]
-    fn hint_file_rejects_expiry_and_unknown_schema() {
+    fn hint_file_rejects_wrong_role_expiry_and_unknown_schema() {
         let dir = std::env::temp_dir().join(format!("tgws-hints-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hints.json");
@@ -2433,7 +2437,15 @@ mod tests {
             host: "kws2-1.web.telegram.org".into(),
             valid_until: now + CACHE_TTL,
         };
-        flush_hint_snapshot(path.clone(), &Mutex::new(Some(vec![hint])));
+        // An older build could save a media-only hostname for a main DC4 stream.
+        let stale = Hint {
+            dc: 4,
+            media: false,
+            host: "kws4-1.web.telegram.org".into(),
+            ..hint.clone()
+        };
+        flush_hint_snapshot(path.clone(), &Mutex::new(Some(vec![stale, hint])));
+        assert_eq!(read_hints(&path, now)[0].host, "kws2-1.web.telegram.org");
         assert_eq!(read_hints(&path, now).len(), 1);
         assert!(read_hints(&path, now + CACHE_TTL).is_empty());
         std::fs::write(&path, br#"{"version":99,"hints":[]}"#).unwrap();

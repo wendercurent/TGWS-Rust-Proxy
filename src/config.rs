@@ -383,6 +383,14 @@ pub fn normalize_domain_pool(domains: &[String]) -> Vec<String> {
     out
 }
 
+pub(crate) fn worker_domains(raw: &str) -> Vec<String> {
+    let mut hosts = normalize_domain_pool(&coerce_domain_list_str(raw));
+    // A Telegram web frontend ignores a Worker's dst parameter. Treating it
+    // as a Worker would bypass direct DC/role selection in manual mode.
+    hosts.retain(|host| host != "web.telegram.org" && !host.ends_with(".web.telegram.org"));
+    hosts
+}
+
 /// proxy/config.py::coerce_domain_list — строка или список через , ; пробелы.
 pub fn coerce_domain_list_str(value: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
@@ -716,6 +724,16 @@ pub fn now_monotonic() -> f64 {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn worker_list_cannot_reintroduce_a_fixed_telegram_frontend() {
+        assert_eq!(
+            worker_domains(
+                "KWS4-1.WEB.Telegram.org, kws2.web.telegram.org; web.telegram.org worker.example WORKER.EXAMPLE"
+            ),
+            ["worker.example"]
+        );
+    }
 
     #[test]
     fn plaintext_port_80_is_opt_in() {

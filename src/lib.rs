@@ -605,7 +605,7 @@ pub extern "C" fn SetTcpFallbackEnabled(enabled: c_int) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn SetCfWorkerDomains(c_domains: *const c_char) {
     let raw = cstr_to_string(c_domains);
-    *CF_WORKER_DOMAINS.write() = normalize_domain_pool(&coerce_domain_list_str(&raw));
+    *CF_WORKER_DOMAINS.write() = worker_domains(&raw);
 }
 
 /// # Safety
