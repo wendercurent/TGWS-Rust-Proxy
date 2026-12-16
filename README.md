@@ -3,18 +3,18 @@
 Если Telegram зависает на «Соединение…» или не загружает видео, **TGWS Rust Proxy** сам подберёт маршрут на Wi-Fi и в мобильной сети. Прокси работает на телефоне. Для чатов и файлов не нужны свой сервер и VPN.
 
 <p align="center">
-  <a href="https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/proxy-universal-release.apk"><img src="docs/download-android.svg" width="308" alt="Скачать TGWS для Android — универсальный APK"></a>
+  <a href="https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest"><img src="docs/download-android.svg" width="308" alt="Скачать TGWS для Android из последнего выпуска"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest">Все APK и SHA-256</a> ·
+  <a href="#какой-apk-скачать">Какой APK выбрать</a> ·
   <a href="docs/personal-calls.ru.md">Звонки</a> ·
   <a href="https://github.com/wendercurent/TGWS-Rust-Proxy/issues">Помощь</a>
 </p>
 
 ## Как подключить Telegram
 
-1. [Скачайте универсальный APK](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/proxy-universal-release.apk) и установите его на телефоне с Android 5.0 или новее.
+1. [Откройте последний выпуск](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest), скачайте **Universal** и установите APK на телефоне с Android 5.0 или новее.
 2. Запустите **TGWS Rust** и нажмите на круг с самолётиком. Дождитесь надписи **«Прокси ждёт Telegram»**.
 3. Нажмите **«Применить в Telegram»** и подтвердите подключение в Telegram. Для проверки откройте фото в чате.
 
@@ -50,15 +50,15 @@ Android запросит разрешение на локальный VPN и м�
 
 ## Какой APK скачать
 
-Если не знаете архитектуру телефона, выберите **Universal**. Откройте скачанный файл. Android может попросить разрешить установку из этого источника. После установки разрешение можно отозвать.
+В [последнем выпуске](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest) выберите один APK. Если не знаете архитектуру телефона, скачайте **Universal**. Версия и вариант указаны в имени файла. Откройте скачанный файл. Android может попросить разрешить установку из этого источника. После установки разрешение можно отозвать.
 
-| Скачать APK | Для какого устройства |
+| Вариант | Для какого устройства |
 | --- | --- |
-| [Universal](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/proxy-universal-release.apk) | Телефоны и планшеты с ARM64 или ARM32 |
-| [ARM64](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/proxy-arm64-v8a-release.apk) | 64-битный Android, `arm64-v8a` |
-| [ARM32](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/proxy-armeabi-v7a-release.apk) | 32-битный Android, `armeabi-v7a` |
+| **Universal** | Телефоны и планшеты с ARM64 или ARM32 |
+| **ARM64** | 64-битный Android, `arm64-v8a` |
+| **ARM32** | 32-битный Android, `armeabi-v7a` |
 
-**Обновление.** С версии 1.2.0 или 1.3.0 можно сразу перейти на последнюю версию. Установите APK поверх приложения из этого репозитория. Так сохранятся настройки и профили. Проверить обновления можно в разделе **«Информация»**. [Что нового в последнем выпуске](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest) · [SHA-256 файлов](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/SHA256SUMS.txt)
+**Обновление.** Промежуточные версии устанавливать не нужно. Установите APK поверх приложения из этого репозитория. Так сохранятся настройки и профили. Проверить обновления можно в разделе **«Информация»**. [Изменения, APK и контрольные суммы SHA-256](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest)
 
 ## Частые вопросы
 
@@ -92,7 +92,7 @@ Android запросит разрешение на локальный VPN и м�
 
 ## Telegram proxy for Android
 
-TGWS Rust Proxy runs a local Telegram MTProto proxy on Android. It automatically selects routes for Telegram messages, photos and videos over Wi-Fi and mobile data. Chat traffic needs no system VPN or self-hosted server. Optional Telegram calls use a personal TURN profile and a local VPN scoped to one official Telegram client and selected IPv4 networks. [Download the Android APK](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest/download/proxy-universal-release.apk) · [Release notes](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest)
+TGWS Rust Proxy runs a local Telegram MTProto proxy on Android. It automatically selects routes for Telegram messages, photos and videos over Wi-Fi and mobile data. Chat traffic needs no system VPN or self-hosted server. Optional Telegram calls use a personal TURN profile and a local VPN scoped to one official Telegram client and selected IPv4 networks. [Latest release and Android APKs](https://github.com/wendercurent/TGWS-Rust-Proxy/releases/latest)
 
 ## О проекте
 
